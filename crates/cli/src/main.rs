@@ -34,6 +34,8 @@ usage: rli -m <model.gguf> [options]
       --draft-tokens <n>    tokens the draft guesses a pass (default 4)
   -t, --threads <n>         CPU threads (default: one per logical core)
       --info               print model metadata and exit
+      --embed <texts.txt>   print each line's embedding (mean of the final hidden states, CPU),
+                            one line of space-separated floats per input line, and exit
 ";
 
 struct Args {
@@ -43,6 +45,7 @@ struct Args {
     system: Option<String>,
     ctx: usize,
     info: bool,
+    embed: Option<String>,
     gpu_layers: Option<usize>,
     repack: bool,
     coarse_acts: bool,
@@ -62,6 +65,7 @@ fn parse_args() -> Result<Args, String> {
         system: None,
         ctx: 4096,
         info: false,
+        embed: None,
         gpu_layers: None,
         repack: false,
         coarse_acts: false,
@@ -94,6 +98,7 @@ fn parse_args() -> Result<Args, String> {
                     .push(stop.ok_or("--stop needs non-empty text")?)
             }
             "--info" => a.info = true,
+            "--embed" => a.embed = Some(it.next().ok_or("--embed needs a file")?),
             "-n" | "--max-tokens" => a.params.max_tokens = num(&flag, it.next())?,
             "-c" | "--ctx" => a.ctx = num(&flag, it.next())?,
             "--temp" => s.temperature = num(&flag, it.next())?,
@@ -172,6 +177,20 @@ fn run(a: Args) -> Result<(), String> {
     }
     if a.info {
         print_info(&engine);
+        return Ok(());
+    }
+    if let Some(path) = &a.embed {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+        for (i, line) in text.lines().enumerate() {
+            let tokens = engine.tokenizer.encode(line, engine.tokenizer.add_bos, false);
+            let e = engine
+                .model
+                .embed(&tokens)
+                .ok_or_else(|| format!("{path}:{}: no embedding (empty line, or a Qwen4 model)", i + 1))?;
+            let row: Vec<String> = e.iter().map(|x| format!("{x:.6}")).collect();
+            writeln!(out, "{}", row.join(" ")).map_err(|e| e.to_string())?;
+        }
         return Ok(());
     }
     let mut sess = engine.new_session(a.ctx);

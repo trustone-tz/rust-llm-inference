@@ -830,3 +830,23 @@ fn speculative_sampling_keeps_the_models_distribution() {
         "the draft alone: chi-square {stat:.1}, critical {crit:.1}"
     );
 }
+
+/// Every row of a prompt's hidden states equals the last row of the prompt cut there (the model
+/// is causal), so running all rows through the last layer gives the states the one-row path
+/// computes; the embedding is their mean.
+#[test]
+fn hidden_states_of_every_row_match_the_prompt_cut_there() {
+    let m = load(&model_path("llama", 4, 2, false), 0);
+    let p: Vec<u32> = prompt().into_iter().take(40).collect();
+    let all = m.hidden_states(&p).expect("hidden states");
+    assert_eq!(all.len(), p.len() * D);
+    for i in [0, 1, 17, 39] {
+        let cut = m.hidden_states(&p[..=i]).expect("hidden states");
+        let d = max_diff(&all[i * D..(i + 1) * D], &cut[i * D..]);
+        assert!(d < 1e-4, "row {i} differs by {d}");
+    }
+    let e = m.embed(&p).expect("embedding");
+    let mean: Vec<f32> = (0..D).map(|j| all.iter().skip(j).step_by(D).sum::<f32>() / p.len() as f32).collect();
+    assert!(max_diff(&e, &mean) < 1e-5);
+    assert!(m.embed(&[]).is_none());
+}

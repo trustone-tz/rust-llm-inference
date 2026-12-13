@@ -768,6 +768,49 @@ impl Model {
         self.embd.rows
     }
 
+    /// The final hidden state of every token of `tokens` (after the output norm, row-major,
+    /// `tokens.len() * n_embd`), run as a fresh prompt on the CPU whatever accelerator is
+    /// attached. None for Qwen4 or an empty prompt.
+    pub fn hidden_states(&self, tokens: &[u32]) -> Option<Vec<f32>> {
+        if self.qwen4.is_some() || tokens.is_empty() {
+            return None;
+        }
+        let n_embd = self.cfg.n_embd;
+        let mut sess = self.new_session(tokens.len());
+        let embd = self.mat(&self.embd);
+        let mut xs = vec![0.0; tokens.len() * n_embd];
+        for (x, &t) in xs.chunks_exact_mut(n_embd).zip(tokens) {
+            embd.dequantize_row_into(t as usize, x);
+            apply_scale(&self.embd, x);
+        }
+        crate::pool().install(|| {
+            for (i, chunk) in xs.chunks_mut(CPU_CHUNK * n_embd).enumerate() {
+                let rows = chunk.len() / n_embd;
+                self.cpu_layers(&mut sess, chunk, i * CPU_CHUNK, 0, rows);
+            }
+        });
+        let mut out = vec![0.0; xs.len()];
+        for (o, r) in out.chunks_exact_mut(n_embd).zip(xs.chunks_exact(n_embd)) {
+            ops::rmsnorm(o, r, &self.output_norm, self.cfg.rms_eps);
+        }
+        Some(out)
+    }
+
+    /// The mean of [`Model::hidden_states`] over the tokens: a zero-shot sentence embedding.
+    pub fn embed(&self, tokens: &[u32]) -> Option<Vec<f32>> {
+        let h = self.hidden_states(tokens)?;
+        let n_embd = self.cfg.n_embd;
+        let mut mean = vec![0.0; n_embd];
+        for row in h.chunks_exact(n_embd) {
+            for (m, x) in mean.iter_mut().zip(row) {
+                *m += x;
+            }
+        }
+        let n = tokens.len() as f32;
+        mean.iter_mut().for_each(|m| *m /= n);
+        Some(mean)
+    }
+
     pub(crate) fn mat(&self, w: &Weight) -> QMatrix<'_> {
         let bytes = match w.offset.checked_sub(self.gguf.data_len()) {
             Some(at) => &self.owned[at..at + w.n_bytes()],
