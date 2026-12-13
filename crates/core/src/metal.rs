@@ -113,7 +113,10 @@ const FEW_SIMDGROUPS: usize = 8;
 /// the head sizes that kernel is compiled for; other sizes and f32 caches take the general one.
 const ATTN_STAGED_HEADS: u32 = 4;
 const ATTN_STAGED_DIMS: [usize; 5] = [16, 32, 64, 96, 128];
-const OTHER_KERNELS: [&str; 58] = [
+const OTHER_KERNELS: [&str; 61] = [
+    "layernorm",
+    "gelu_bias",
+    "mix",
     "index_pool",
     "index_scores",
     "index_topk",
@@ -650,6 +653,12 @@ pub struct Heads {
     pub row: usize,
     pub head: usize,
     pub off: usize,
+}
+#[repr(C)]
+struct MixParams {
+    n: u32,
+    alpha: f32,
+    beta: f32,
 }
 #[repr(C)]
 struct EltParams {
@@ -1817,6 +1826,75 @@ impl Batch<'_> {
             n.div_ceil(ELT_THREADS),
             ELT_THREADS,
         );
+    }
+
+    /// LayerNorms `rows` consecutive rows of `n` from `x` into `out` (may alias): centred,
+    /// scaled to unit variance, times `w`, plus `bias` (GPT-NeoX).
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm(
+        &mut self,
+        x: At<'_>,
+        out: At<'_>,
+        w: &GpuBuf,
+        bias: &GpuBuf,
+        rows: usize,
+        n: usize,
+        eps: f32,
+    ) {
+        assert!(rows >= 1 && x.1 + rows * n <= x.0.len && out.1 + rows * n <= out.0.len);
+        assert!(n <= w.len && n <= bias.len);
+        self.bind(0, x);
+        self.bind(1, out);
+        self.bind(2, w.into());
+        self.bind(3, bias.into());
+        self.params(
+            4,
+            &NormParams {
+                n: n as u32,
+                eps,
+                stride: n as u32,
+                period: 1,
+            },
+        );
+        let threads = (n / 2).next_multiple_of(32).clamp(32, REDUCE_THREADS);
+        self.dispatch(self.gpu.other("layernorm"), rows, threads);
+    }
+
+    /// `a[i] = gelu(a[i] + bias[i % m])` over `n` values: `n / m` rows of a biased MLP.
+    pub fn gelu_bias(&mut self, a: At<'_>, bias: At<'_>, m: usize, n: usize) {
+        assert!(n.is_multiple_of(m) && a.1 + n <= a.0.len && bias.1 + m <= bias.0.len);
+        self.bind(0, a);
+        self.bind(1, bias);
+        self.params(
+            2,
+            &EltParams {
+                n: n as u32,
+                alpha: 0.0,
+                m: m as u32,
+            },
+        );
+        self.dispatch(
+            self.gpu.other("gelu_bias"),
+            n.div_ceil(ELT_THREADS),
+            ELT_THREADS,
+        );
+    }
+
+    /// `a = alpha * a + beta * b` over `n` values; with `alpha` 0, `a = beta * b` whatever `a`
+    /// held.
+    pub fn mix(&mut self, a: At<'_>, b: At<'_>, alpha: f32, beta: f32, n: usize) {
+        assert!(a.1 + n <= a.0.len && b.1 + n <= b.0.len);
+        self.bind(0, a);
+        self.bind(1, b);
+        self.params(
+            2,
+            &MixParams {
+                n: n as u32,
+                alpha,
+                beta,
+            },
+        );
+        self.dispatch(self.gpu.other("mix"), n.div_ceil(ELT_THREADS), ELT_THREADS);
     }
 
     /// `w` values of each of `m` tokens' `nh` heads from `src` laid out as `from` into `dst`

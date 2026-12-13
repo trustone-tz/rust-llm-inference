@@ -1,5 +1,6 @@
 //! Scores a model the same way whatever its tokenizer, for comparing models across
-//! architectures (CPU, greedy, no sampling).
+//! architectures (greedy, no sampling). On the CPU, or every layer on the GPU with
+//! `RLI_GPU=1` in the environment.
 //!
 //! usage: score bpb <model.gguf> <docs.jsonl>...
 //!        score mc <model.gguf> <evals-dir> <task,...> [limit]
@@ -57,7 +58,10 @@ impl Ctx {
     fn load(path: &str) -> Res<Ctx> {
         let g = rli_gguf::Gguf::open(path)?;
         let tok = Tokenizer::from_gguf(&g)?;
-        let m = Model::load(g)?;
+        let mut m = Model::load(g)?;
+        if std::env::var_os("RLI_GPU").is_some_and(|v| v == "1") {
+            rli_models::backend::attach(&mut m, usize::MAX).map_err(|e| e.0)?;
+        }
         let eos = tok.eos.ok_or("model has no end-of-text token")?;
         let (vocab, window) = (m.n_vocab(), m.cfg.n_ctx_train.min(2048));
         Ok(Ctx {

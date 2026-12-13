@@ -1167,6 +1167,26 @@ kernel void rmsnorm(device const float* x [[buffer(0)]], device float* out [[buf
     for (uint i = tid; i < p.n; i += tgs) o[i] = xr[i] * scale * wr[i];
 }
 
+// LayerNorm (GPT-NeoX): as `rmsnorm`, centred first and with a bias; rows `stride` apart.
+kernel void layernorm(device const float* x [[buffer(0)]], device float* out [[buffer(1)]],
+                      device const float* w [[buffer(2)]], device const float* bias [[buffer(3)]],
+                      constant NormParams& p [[buffer(4)]],
+                      uint row [[threadgroup_position_in_grid]], uint tid [[thread_position_in_threadgroup]],
+                      uint tgs [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float red[32];
+    device const float* xr = x + ulong(row) * p.stride;
+    device float* o = out + ulong(row) * p.stride;
+    uint n_sg = (tgs + 31) / 32;
+    float s = 0;
+    for (uint i = tid; i < p.n; i += tgs) s += xr[i];
+    float mean = tg_reduce_sum(s, red, lane, sg, n_sg) / float(p.n);
+    float v = 0;
+    for (uint i = tid; i < p.n; i += tgs) { float d = xr[i] - mean; v += d * d; }
+    float scale = 1.0f / sqrt(tg_reduce_sum(v, red, lane, sg, n_sg) / float(p.n) + p.eps);
+    for (uint i = tid; i < p.n; i += tgs) o[i] = (xr[i] - mean) * scale * w[i] + bias[i];
+}
+
 struct EltParams { uint n; float alpha; uint m; };
 
 // Moves `w` values per (token, head) between layouts: dst[t * out_row + h * out_head + out_off
@@ -1295,6 +1315,32 @@ kernel void scatter_axpy(device float* dst [[buffer(0)]], device const float* sr
 kernel void axpy(device float* a [[buffer(0)]], device const float* b [[buffer(1)]],
                  constant EltParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     ELT4(F4(a, i) = float4(F4(a, i)) + p.alpha * float4(CF4(b, i)), a[e] += p.alpha * b[e])
+}
+
+// The error function to within 1.5e-7 (Abramowitz and Stegun 7.1.26), as the CPU's `ops::erf`:
+// Metal has none.
+inline float erf_as(float x) {
+    float t = 1.0f / (1.0f + 0.3275911f * fabs(x));
+    float poly = t * (0.254829592f + t * (-0.284496736f + t * (1.421413741f + t * (-1.453152027f + t * 1.061405429f))));
+    return copysign(1.0f - poly * exp(-x * x), x);
+}
+
+// a[i] = gelu(a[i] + b[i % m]), the exact GELU: a biased MLP's activation (GPT-NeoX).
+kernel void gelu_bias(device float* a [[buffer(0)]], device const float* b [[buffer(1)]],
+                      constant EltParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.n) {
+        float v = a[i] + b[i % p.m];
+        a[i] = 0.5f * v * (1.0f + erf_as(v * 0.70710678f));
+    }
+}
+
+struct MixParams { uint n; float alpha; float beta; };
+
+// a = alpha * a + beta * b; with alpha 0, a copy of beta * b whatever a held (MiniGPT's value
+// residual).
+kernel void mix(device float* a [[buffer(0)]], device const float* b [[buffer(1)]],
+                constant MixParams& p [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (i < p.n) a[i] = (p.alpha == 0.0f ? 0.0f : p.alpha * a[i]) + p.beta * b[i];
 }
 
 kernel void swiglu(device float* g [[buffer(0)]], device const float* u [[buffer(1)]],

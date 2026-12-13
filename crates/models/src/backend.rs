@@ -81,12 +81,14 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
     if layers == 0 {
         return Ok(());
     }
-    // Spark's sliding windows, per-layer rotations, head gates and GeGLU, and MiniGPT's value
-    // residual, and GPT-NeoX's LayerNorms and parallel residual, have no GPU kernels yet.
-    if matches!(
-        model.cfg.arch,
-        crate::config::Arch::Spark2_5 | crate::config::Arch::MiniGpt | crate::config::Arch::GptNeox
-    ) {
+    use crate::config::Arch;
+    // Spark's sliding windows, per-layer rotations, head gates and GeGLU have no GPU kernels;
+    // MiniGPT's value residual and GPT-NeoX's LayerNorms and parallel residual have Metal ones
+    // only.
+    let metal = cfg!(all(feature = "metal", target_os = "macos"));
+    if model.cfg.arch == Arch::Spark2_5
+        || (!metal && matches!(model.cfg.arch, Arch::MiniGpt | Arch::GptNeox))
+    {
         return Err(BackendError(format!(
             "{} has no GPU kernels yet",
             model.cfg.arch_name

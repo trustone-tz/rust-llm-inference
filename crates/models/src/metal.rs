@@ -28,6 +28,13 @@ mod qwen4;
 struct GpuLayer {
     attn_norm: GpuBuf,
     ffn_norm: GpuBuf,
+    /// LayerNorm biases (GPT-NeoX): the norms are LayerNorms when present.
+    attn_norm_b: Option<GpuBuf>,
+    ffn_norm_b: Option<GpuBuf>,
+    bo: Option<GpuBuf>,
+    /// The GELU MLP's biases (`Ffn::Gelu`).
+    b_up: Option<GpuBuf>,
+    b_down: Option<GpuBuf>,
     bq: Option<GpuBuf>,
     bk: Option<GpuBuf>,
     bv: Option<GpuBuf>,
@@ -59,6 +66,8 @@ struct Scratch {
     /// This pass's K and V rows in f32, before they are stored into the cache.
     k: GpuBuf,
     v: GpuBuf,
+    /// The first layer's values of this pass's rows, which later layers mix in (MiniGPT).
+    v0: GpuBuf,
     att: GpuBuf,
     /// Latent attention: each token's queries against the cache row and the attention output,
     /// both a cache row per head, and two buffers of every head's rows, head after head.
@@ -163,6 +172,7 @@ impl Scratch {
             q: gpu.alloc(cap * c.q_dim()),
             k: gpu.alloc(cap * c.kv_dim()),
             v: gpu.alloc(cap * c.kv_dim()),
+            v0: gpu.alloc(cap * c.kv_dim()),
             att: gpu.alloc(cap * c.q_dim()),
             qr: gpu.alloc(cap * c.n_head * row),
             ao: gpu.alloc(cap * c.n_head * row),
@@ -190,6 +200,7 @@ struct Metal {
     max_ff: usize,
     layers: Vec<GpuLayer>,
     output_norm: GpuBuf,
+    output_norm_b: Option<GpuBuf>,
     rope_freqs: Option<GpuBuf>,
     covers_all: bool,
     kv_dim: usize,
@@ -212,7 +223,7 @@ struct Metal {
 fn experts_of(f: &Ffn) -> Vec<&Expert> {
     match f {
         Ffn::Dense(e) => vec![e],
-        Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
+        Ffn::Gelu { .. } => unreachable!("ffn_weights handles the GELU MLP"),
         Ffn::Moe {
             experts,
             shared,
@@ -233,6 +244,24 @@ fn mm(b: &mut Batch<'_>, w: &Weight, x: At<'_>, y: At<'_>, n: usize) {
 /// `resid += x W^T` for `n` rows.
 fn mm_add(b: &mut Batch<'_>, w: &Weight, x: At<'_>, resid: At<'_>, n: usize) {
     b.matmul_add(w.ty, w.rows, w.cols, w.offset, x, resid, n);
+}
+
+/// LayerNorm when there is a bias, else RMSNorm, of `rows` rows of `n`.
+#[allow(clippy::too_many_arguments)]
+fn norm(
+    b: &mut Batch<'_>,
+    x: At<'_>,
+    out: At<'_>,
+    w: &GpuBuf,
+    bias: Option<&GpuBuf>,
+    rows: usize,
+    n: usize,
+    eps: f32,
+) {
+    match bias {
+        Some(bias) => b.layernorm(x, out, w, bias, rows, n, eps),
+        None => b.rmsnorm(x, out, w, rows, n, eps),
+    }
 }
 
 /// SwiGLU FFN of `n` rows of `x` into `out`.
@@ -266,6 +295,7 @@ impl Metal {
         };
         let mut b = self.gpu.batch();
         b.half = self.kv_half;
+        let value_residual = model.layers.iter().any(|l| l.v_mix.is_some());
         for (l, (layer, g)) in model.layers.iter().zip(&self.layers).enumerate() {
             if l == 1 && n == 1 {
                 b.start(); // a token's first layer runs while the others are queued
@@ -281,10 +311,12 @@ impl Metal {
             };
             let lo = n - m;
             let x_at = At(&s.x, lo * n_embd);
-            b.rmsnorm(
+            norm(
+                &mut b,
                 At(&s.x, 0),
                 At(&s.xb, 0),
                 &g.attn_norm,
+                g.attn_norm_b.as_ref(),
                 n,
                 n_embd,
                 c.rms_eps,
@@ -321,6 +353,13 @@ impl Metal {
                     }
                 }
                 b.free = false;
+                // Value residual: layer 0 keeps its values, later layers mix them in.
+                if value_residual && l == 0 {
+                    b.mix(At(&s.v0, 0), v_at, 0.0, 1.0, n * kv_dim);
+                }
+                if let Some([a, w0]) = layer.v_mix {
+                    b.mix(v_at, At(&s.v0, 0), a, w0, n * kv_dim);
+                }
                 if let Some(w) = g.q_norm.as_ref().filter(|_| m > 0) {
                     b.rmsnorm(At(&s.q, 0), At(&s.q, 0), w, m * c.n_head, hd, c.rms_eps);
                 }
@@ -373,8 +412,21 @@ impl Metal {
                 }
             }
             let n = m;
+            let ffn_norm = |b: &mut Batch<'_>| {
+                let nb = g.ffn_norm_b.as_ref();
+                norm(b, x_at, At(&s.xb, 0), &g.ffn_norm, nb, n, n_embd, c.rms_eps);
+            };
+            // A parallel block's MLP reads its input, before the attention output is added.
+            if c.arch.parallel_residual() {
+                ffn_norm(&mut b);
+            }
             mm_add(&mut b, &layer.wo, At(&s.att, 0), x_at, n);
-            b.rmsnorm(x_at, At(&s.xb, 0), &g.ffn_norm, n, n_embd, c.rms_eps);
+            if let Some(bo) = &g.bo {
+                b.add_bcast(x_at, bo.into(), n_embd, n * n_embd);
+            }
+            if !c.arch.parallel_residual() {
+                ffn_norm(&mut b);
+            }
             match &layer.ffn {
                 Ffn::Dense(e)
                     if n == 1 && Batch::has_matvec_swiglu(e.gate.ty) && e.up.ty == e.gate.ty =>
@@ -391,7 +443,14 @@ impl Metal {
                     );
                     mm_add(&mut b, &e.down, At(&s.gate, 0), x_at, n);
                 }
-                Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
+                Ffn::Gelu { up, down, .. } => {
+                    let (bu, bd) = (g.b_up.as_ref(), g.b_down.as_ref());
+                    let (bu, bd) = (bu.expect("GELU biases"), bd.expect("GELU biases"));
+                    mm(&mut b, up, At(&s.xb, 0), At(&s.up, 0), n);
+                    b.gelu_bias(At(&s.up, 0), bu.into(), up.rows, n * up.rows);
+                    mm_add(&mut b, down, At(&s.up, 0), x_at, n);
+                    b.add_bcast(x_at, bd.into(), n_embd, n * n_embd);
+                }
                 Ffn::Dense(e) => {
                     ffn(&mut b, s, e, At(&s.xb, 0), At(&s.tmp, 0), n);
                     b.add(x_at, At(&s.tmp, 0), n * n_embd);
@@ -424,10 +483,12 @@ impl Metal {
         }
         if rows > 0 {
             let last = At(&s.x, (n - rows) * n_embd);
-            b.rmsnorm(
+            norm(
+                &mut b,
                 last,
                 At(&s.xb, 0),
                 &self.output_norm,
+                self.output_norm_b.as_ref(),
                 rows,
                 n_embd,
                 c.rms_eps,
@@ -1100,8 +1161,6 @@ fn layer_weights(layer: &Layer) -> Vec<&Weight> {
 }
 
 fn ffn_weights(ffn: &Ffn) -> Vec<&Weight> {
-    // Counted when sizing the offload (`fitting_layers`), which runs before `attach` refuses
-    // GPT-NeoX.
     if let Ffn::Gelu { up, down, .. } = ffn {
         return vec![up, down];
     }
@@ -1336,6 +1395,12 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
             c.n_expert
         )));
     }
+    // The value residual's first-layer values live in one pass's scratch.
+    if !covers_all && model.layers.iter().any(|l| l.v_mix.is_some()) {
+        return Err(BackendError(
+            "the value residual needs every layer on the GPU (raise --gpu-layers)".into(),
+        ));
+    }
     // Qwen4's kernels: a DeltaNet thread per key dim, the indexer's keys four values at a time,
     // and its prompts' attention without the one-token fallback other models have.
     if let Some(q) = &c.qwen4
@@ -1369,6 +1434,17 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
         .map(|l| GpuLayer {
             attn_norm: gpu.upload(&l.attn_norm),
             ffn_norm: gpu.upload(&l.ffn_norm),
+            attn_norm_b: opt(&l.attn_norm_b),
+            ffn_norm_b: opt(&l.ffn_norm_b),
+            bo: opt(&l.bo),
+            b_up: match &l.ffn {
+                Ffn::Gelu { b_up, .. } => Some(gpu.upload(b_up)),
+                _ => None,
+            },
+            b_down: match &l.ffn {
+                Ffn::Gelu { b_down, .. } => Some(gpu.upload(b_down)),
+                _ => None,
+            },
             bq: opt(&l.bq),
             bk: opt(&l.bk),
             bv: opt(&l.bv),
@@ -1398,6 +1474,7 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
         max_ff,
         batch: Mutex::new(None),
         output_norm: gpu.upload(&model.output_norm),
+        output_norm_b: opt(&model.output_norm_b),
         rope_freqs: opt(&model.rope_freqs),
         layers: gpu_layers,
         covers_all,
