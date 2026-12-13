@@ -791,7 +791,7 @@ fn run(
                 let e = (experts.as_slice(), shared.as_ref(), ungated.as_deref());
                 moe(c, b, s, out, router, e, g.expert_strides, n, int8, Fed::No);
             }
-            Ffn::Dense(_) => unreachable!("attach takes MoE layers only"),
+            Ffn::Dense(_) | Ffn::Gelu { .. } => unreachable!("attach takes MoE layers only"),
         }
         let rank = layer.hc_ffn.up.cols;
         b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_ffn.down.rows);

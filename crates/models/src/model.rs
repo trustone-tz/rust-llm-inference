@@ -179,6 +179,13 @@ pub(crate) struct Expert {
 
 pub(crate) enum Ffn {
     Dense(Expert),
+    /// A GELU MLP with biases (GPT-NeoX): `down · gelu(up · x + b_up) + b_down`.
+    Gelu {
+        up: Weight,
+        down: Weight,
+        b_up: Vec<f32>,
+        b_down: Vec<f32>,
+    },
     Moe {
         router: Weight,
         experts: Vec<Expert>,
@@ -206,6 +213,11 @@ pub(crate) struct MlaLayer {
 
 pub(crate) struct Layer {
     pub(crate) attn_norm: Vec<f32>,
+    /// LayerNorm biases (GPT-NeoX): with one, a norm is a LayerNorm rather than an RMSNorm.
+    pub(crate) attn_norm_b: Option<Vec<f32>>,
+    pub(crate) ffn_norm_b: Option<Vec<f32>>,
+    /// The attention output projection's bias (GPT-NeoX).
+    pub(crate) bo: Option<Vec<f32>>,
     pub(crate) wq: Weight,
     pub(crate) wk: Weight,
     pub(crate) wv: Weight,
@@ -233,6 +245,7 @@ pub struct Model {
     embd: Weight,
     pub(crate) output: Weight,
     pub(crate) output_norm: Vec<f32>,
+    pub(crate) output_norm_b: Option<Vec<f32>>,
     pub(crate) rope_freqs: Option<Vec<f32>>,
     pub(crate) layers: Vec<Layer>,
     /// Keep activations in f32 for CPU matvecs (slow; used to validate against references).
@@ -588,6 +601,16 @@ impl Model {
             let w = |s: &str| weight(g, &p(s));
             let ffn = if cfg.n_expert > 0 && i >= cfg.n_dense_lead {
                 moe_ffn(g, &p, &cfg)?
+            } else if cfg.arch == Arch::GptNeox {
+                let (up, down) = (w("ffn_up.weight")?, w("ffn_down.weight")?);
+                check_shape(&p("ffn_up"), &up, cfg.n_ff_dense, n_embd)?;
+                check_shape(&p("ffn_down"), &down, n_embd, cfg.n_ff_dense)?;
+                Ffn::Gelu {
+                    up,
+                    down,
+                    b_up: vector(g, &p("ffn_up.bias"), cfg.n_ff_dense)?,
+                    b_down: vector(g, &p("ffn_down.bias"), n_embd)?,
+                }
             } else {
                 let e = Expert {
                     gate: w("ffn_gate.weight")?,
@@ -657,6 +680,9 @@ impl Model {
             };
             layers.push(Layer {
                 attn_norm: vector(g, &p("attn_norm.weight"), n_embd)?,
+                attn_norm_b: opt_vector(g, &p("attn_norm.bias"), n_embd)?,
+                ffn_norm_b: opt_vector(g, &p("ffn_norm.bias"), n_embd)?,
+                bo: opt_vector(g, &p("attn_output.bias"), n_embd)?,
                 wq,
                 wk,
                 wv,
@@ -693,6 +719,7 @@ impl Model {
             Some(_) => Vec::new(),
             None => vector(g, "output_norm.weight", n_embd)?,
         };
+        let output_norm_b = opt_vector(g, "output_norm.bias", n_embd)?;
         let mut rope_freqs = opt_vector(g, "rope_freqs.weight", cfg.rope_dim / 2)?;
         if let Some(y) = &cfg.yarn {
             // A frequency factor divides the frequency.
@@ -712,6 +739,7 @@ impl Model {
             embd,
             output,
             output_norm,
+            output_norm_b,
             rope_freqs,
             layers,
             accel: None,
@@ -791,7 +819,7 @@ impl Model {
         });
         let mut out = vec![0.0; xs.len()];
         for (o, r) in out.chunks_exact_mut(n_embd).zip(xs.chunks_exact(n_embd)) {
-            ops::rmsnorm(o, r, &self.output_norm, self.cfg.rms_eps);
+            self.output_norm(o, r);
         }
         Some(out)
     }
@@ -809,6 +837,17 @@ impl Model {
         let n = tokens.len() as f32;
         mean.iter_mut().for_each(|m| *m /= n);
         Some(mean)
+    }
+
+    /// The final norm of one row: LayerNorm when it has a bias, else RMSNorm.
+    fn output_norm(&self, out: &mut [f32], x: &[f32]) {
+        norm(
+            out,
+            x,
+            &self.output_norm,
+            self.output_norm_b.as_deref(),
+            self.cfg.rms_eps,
+        );
     }
 
     pub(crate) fn mat(&self, w: &Weight) -> QMatrix<'_> {
@@ -834,6 +873,7 @@ impl Model {
             let expert = |e: &Expert| [e.gate, e.up, e.down];
             match &layer.ffn {
                 Ffn::Dense(e) => ws.extend(expert(e)),
+                Ffn::Gelu { up, down, .. } => ws.extend([*up, *down]),
                 Ffn::Moe {
                     router,
                     experts,
@@ -1020,7 +1060,7 @@ impl Model {
         let x = &xs[(n - rows) * n_embd..];
         let mut xb = vec![0.0; rows * n_embd];
         for (o, r) in xb.chunks_exact_mut(n_embd).zip(x.chunks_exact(n_embd)) {
-            ops::rmsnorm(o, r, &self.output_norm, self.cfg.rms_eps);
+            self.output_norm(o, r);
         }
         self.matmul(&self.output, &xb, &mut logits, rows);
         Some(logits)
@@ -1068,10 +1108,10 @@ impl Model {
         let scale = 1.0 / (hd as f32).sqrt();
         // The per-token steps between matmuls run on the pool too: left on one thread they
         // were 7% of a four-thread prompt, with the other three waiting.
-        let norm_rows = |out: &mut [f32], x: &[f32], w: &[f32]| {
+        let norm_rows = |out: &mut [f32], x: &[f32], w: &[f32], b: Option<&[f32]>| {
             out.par_chunks_exact_mut(n_embd)
                 .zip(x.par_chunks_exact(n_embd))
-                .for_each(|(o, r)| ops::rmsnorm(o, r, w, c.rms_eps));
+                .for_each(|(o, r)| norm(o, r, w, b, c.rms_eps));
         };
 
         for (l, layer) in self.layers.iter().enumerate().skip(first) {
@@ -1079,7 +1119,7 @@ impl Model {
             let m = if l + 1 == self.layers.len() { tail } else { n };
             let lo = n - m;
             let tmp = &mut tmp[..m * n_embd];
-            norm_rows(&mut xb, xs, &layer.attn_norm);
+            norm_rows(&mut xb, xs, &layer.attn_norm, layer.attn_norm_b.as_deref());
             if let Some(mla) = &layer.mla {
                 let att = &mut att[..m * att_dim];
                 self.mla_attention(layer, mla, &mut sess.k[l], &xb, pos, lo, att);
@@ -1090,7 +1130,7 @@ impl Model {
                 self.matmul(&layer.wo, att, tmp, m);
                 ops::add_assign(xs, tmp);
                 let xb = &mut xb[..m * n_embd];
-                norm_rows(xb, xs, &layer.ffn_norm);
+                norm_rows(xb, xs, &layer.ffn_norm, None);
                 self.ffn_any(&layer.ffn, xb, tmp, m);
                 ops::add_assign(xs, tmp);
                 continue;
@@ -1176,10 +1216,19 @@ impl Model {
                 });
             let xs = &mut xs[lo * n_embd..];
             self.matmul(&layer.wo, att, tmp, m);
-            ops::add_assign(xs, tmp);
-
+            if let Some(b) = &layer.bo {
+                tmp.chunks_exact_mut(n_embd)
+                    .for_each(|r| ops::add_assign(r, b));
+            }
             let xb = &mut xb[..m * n_embd];
-            norm_rows(xb, xs, &layer.ffn_norm);
+            // A parallel block's MLP reads its input, before the attention output is added.
+            if c.arch.parallel_residual() {
+                norm_rows(xb, xs, &layer.ffn_norm, layer.ffn_norm_b.as_deref());
+                ops::add_assign(xs, tmp);
+            } else {
+                ops::add_assign(xs, tmp);
+                norm_rows(xb, xs, &layer.ffn_norm, layer.ffn_norm_b.as_deref());
+            }
             self.ffn_any(&layer.ffn, xb, tmp, m);
             ops::add_assign(xs, tmp);
         }
@@ -1188,6 +1237,23 @@ impl Model {
     fn ffn_any(&self, ffn: &Ffn, xb: &[f32], out: &mut [f32], m: usize) {
         match ffn {
             Ffn::Dense(e) => self.ffn(e, xb, out, m),
+            Ffn::Gelu {
+                up,
+                down,
+                b_up,
+                b_down,
+            } => {
+                let mut h = vec![0.0; m * up.rows];
+                self.matmul(up, xb, &mut h, m);
+                h.par_chunks_exact_mut(up.rows).for_each(|r| {
+                    r.iter_mut()
+                        .zip(b_up)
+                        .for_each(|(x, b)| *x = ops::gelu(*x + b));
+                });
+                self.matmul(down, &h, out, m);
+                out.chunks_exact_mut(b_down.len())
+                    .for_each(|r| ops::add_assign(r, b_down));
+            }
             Ffn::Moe { .. } => self.moe(ffn, xb, out, m),
         }
     }
@@ -1561,6 +1627,14 @@ fn mla_heads(
 }
 
 /// Multiplies a product of `w` by its tensor scale.
+/// LayerNorm when there is a bias, else RMSNorm.
+fn norm(out: &mut [f32], x: &[f32], w: &[f32], b: Option<&[f32]>, eps: f32) {
+    match b {
+        Some(b) => ops::layernorm(out, x, w, b, eps),
+        None => ops::rmsnorm(out, x, w, eps),
+    }
+}
+
 fn apply_scale(w: &Weight, y: &mut [f32]) {
     if w.scale != 1.0 {
         y.iter_mut().for_each(|v| *v *= w.scale);

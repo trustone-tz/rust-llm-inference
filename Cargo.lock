@@ -365,8 +365,10 @@ dependencies = [
 name = "rli"
 version = "0.3.0"
 dependencies = [
+ "rli-core",
  "rli-gguf",
  "rli-models",
+ "serde_json",
 ]
 
 [[package]]

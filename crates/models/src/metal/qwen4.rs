@@ -656,6 +656,7 @@ fn run(
                 }
             },
             Ffn::Dense(e) => ffn(&mut b, s, e, xb, out, n),
+            Ffn::Gelu { .. } => unreachable!("Qwen4 has no GELU MLP"),
         }
         let rank = layer.hc_ffn.up.cols;
         b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_ffn.down.rows);

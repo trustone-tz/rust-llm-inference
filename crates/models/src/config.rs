@@ -24,6 +24,11 @@ pub enum Arch {
     /// residual, where each layer after the first attends with λ0·v + λ1·v0, v0 being the
     /// first layer's values of the same token and (λ0, λ1) the layer's `attn_v_mix`.
     MiniGpt,
+    /// GPT-NeoX (GGUF `gptneox`; Pythia): LayerNorm with biases, biases on every projection, a
+    /// GELU MLP, partial rotary dims, and a parallel residual: each block adds attention and
+    /// MLP outputs, both computed from the block's input. Written by `rli-convert` with
+    /// separate q, k and v tensors, so llama.cpp's fused-QKV `gptneox` files don't load.
+    GptNeox,
 }
 
 impl Arch {
@@ -38,12 +43,18 @@ impl Arch {
             "spark2_5" => Arch::Spark2_5,
             "qwen4exp" => Arch::Qwen4,
             "minigpt" => Arch::MiniGpt,
+            "gptneox" => Arch::GptNeox,
             other => return Err(Error::Format(format!("unsupported architecture {other:?}"))),
         })
     }
 
     /// Qwen checkpoints keep HF's rotate-half layout; llama GGUFs are permuted to adjacent pairs,
     /// and DeepSeek's and MiniGPT's rotated dims are adjacent pairs in the checkpoint itself.
+    /// Whether a block's MLP reads the block's input rather than the input plus attention.
+    pub fn parallel_residual(self) -> bool {
+        self == Arch::GptNeox
+    }
+
     pub fn neox_rope(self) -> bool {
         !matches!(self, Arch::Llama | Arch::Deepseek2 | Arch::MiniGpt)
     }
@@ -281,8 +292,10 @@ impl Config {
             head_dim,
             n_ff,
             n_ctx_train: opt("context_length").unwrap_or(2048),
+            // GPT-NeoX's LayerNorm epsilon is the same knob.
             rms_eps: g
                 .f32(&key("attention.layer_norm_rms_epsilon"))
+                .or_else(|_| g.f32(&key("attention.layer_norm_epsilon")))
                 .unwrap_or(1e-5),
             rope_theta: g.f32(&key("rope.freq_base")).unwrap_or(10000.0),
             rope_dim: opt("rope.dimension_count").unwrap_or(head_dim),

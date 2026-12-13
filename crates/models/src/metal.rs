@@ -212,6 +212,7 @@ struct Metal {
 fn experts_of(f: &Ffn) -> Vec<&Expert> {
     match f {
         Ffn::Dense(e) => vec![e],
+        Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
         Ffn::Moe {
             experts,
             shared,
@@ -390,6 +391,7 @@ impl Metal {
                     );
                     mm_add(&mut b, &e.down, At(&s.gate, 0), x_at, n);
                 }
+                Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
                 Ffn::Dense(e) => {
                     ffn(&mut b, s, e, At(&s.xb, 0), At(&s.tmp, 0), n);
                     b.add(x_at, At(&s.tmp, 0), n * n_embd);
@@ -1098,6 +1100,11 @@ fn layer_weights(layer: &Layer) -> Vec<&Weight> {
 }
 
 fn ffn_weights(ffn: &Ffn) -> Vec<&Weight> {
+    // Counted when sizing the offload (`fitting_layers`), which runs before `attach` refuses
+    // GPT-NeoX.
+    if let Ffn::Gelu { up, down, .. } = ffn {
+        return vec![up, down];
+    }
     let mut weights = Vec::new();
     if let Ffn::Moe { router, shared, .. } = ffn {
         weights.push(router);

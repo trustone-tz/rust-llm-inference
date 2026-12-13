@@ -82,10 +82,10 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
         return Ok(());
     }
     // Spark's sliding windows, per-layer rotations, head gates and GeGLU, and MiniGPT's value
-    // residual, have no GPU kernels yet.
+    // residual, and GPT-NeoX's LayerNorms and parallel residual, have no GPU kernels yet.
     if matches!(
         model.cfg.arch,
-        crate::config::Arch::Spark2_5 | crate::config::Arch::MiniGpt
+        crate::config::Arch::Spark2_5 | crate::config::Arch::MiniGpt | crate::config::Arch::GptNeox
     ) {
         return Err(BackendError(format!(
             "{} has no GPU kernels yet",

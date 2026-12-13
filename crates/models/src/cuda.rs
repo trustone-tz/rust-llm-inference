@@ -193,6 +193,7 @@ struct Cuda {
 fn experts_of(f: &Ffn) -> Vec<&Expert> {
     match f {
         Ffn::Dense(e) => vec![e],
+        Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
         Ffn::Moe {
             experts,
             shared,
@@ -1141,6 +1142,7 @@ impl Cuda {
                 let n = m;
                 let f = match &layer.ffn {
                     Ffn::Dense(e) => fed(b, &[&e.gate, &e.up], n, int8),
+                    Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
                     Ffn::Moe { experts, .. } => {
                         // As `moe` will read it: grouped stacks take f16.
                         let e = &experts[0];
@@ -1160,6 +1162,7 @@ impl Cuda {
                 b.rmsnorm(x_at, xb, &g.ffn_norm, n, n_embd, eps, f.q(s), f.half(s));
                 match &layer.ffn {
                     Ffn::Dense(e) => ffn(b, s, e, x_at, n, int8, f, true),
+                    Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
                     Ffn::Moe {
                         router,
                         experts,
