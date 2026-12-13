@@ -7,11 +7,15 @@ use std::{collections::HashMap, process::ExitCode};
 
 const USAGE: &str = "\
 usage: rli-convert <hf-dir> <out.gguf> [f16|f32]
+       rli-convert --tokenizer <tokenizer.json> <pre> <out.gguf>
 
 Reads config.json, tokenizer.json and model.safetensors from <hf-dir> (a GPTNeoXForCausalLM:
 Pythia) and writes a GGUF with architecture `gptneox`. Weight matrices are stored as f16 (the
 default) or f32; norms and biases as f32. The fused query-key-value projection is split into
 separate q, k and v tensors, so the file is rli's own layout, not llama.cpp's.
+
+--tokenizer writes only the tokenizer of a byte-level BPE tokenizer.json (GPT-2 and the like),
+with llama.cpp's pre-tokenizer name <pre> (gpt-2, llama-bpe, qwen2, ...), for tokenizer tools.
 ";
 
 type Res<T> = Result<T, String>;
@@ -85,6 +89,92 @@ fn split_qkv(w: &[f32], heads: usize, hd: usize, cols: usize) -> [Vec<f32>; 3] {
     out
 }
 
+/// Writes a byte-level BPE `tokenizer.json` as GGUF tokenizer metadata, with llama.cpp's
+/// pre-tokenizer name `pre`. `rows` pads the vocabulary to the embedding's rows; without it
+/// the vocabulary ends at its highest id.
+fn tokenizer(w: &mut Writer, tok: &Json, rows: Option<usize>, pre: &str) -> Res<()> {
+    // Tokenizer: byte-level BPE. Added tokens are special (control) or user-defined (NeoX's
+    // runs of spaces, matched before BPE as Hugging Face does); rows past the vocabulary
+    // (the embedding is padded to a multiple of 128) are unused.
+    let rows = match rows {
+        Some(r) => r,
+        None => {
+            let ids = tok["model"]["vocab"]
+                .as_object()
+                .ok_or("tokenizer.json: no vocab")?
+                .values();
+            let added = tok["added_tokens"]
+                .as_array()
+                .ok_or("tokenizer.json: no added_tokens")?
+                .iter()
+                .map(|t| &t["id"]);
+            ids.chain(added)
+                .filter_map(Json::as_u64)
+                .max()
+                .ok_or("tokenizer.json: empty vocab")? as usize
+                + 1
+        }
+    };
+    let mut tokens: Vec<Option<(String, i32)>> = vec![None; rows];
+    for (s, id) in tok["model"]["vocab"]
+        .as_object()
+        .ok_or("tokenizer.json: no vocab")?
+    {
+        let id = id.as_u64().ok_or("tokenizer.json: bad id")? as usize;
+        *tokens
+            .get_mut(id)
+            .ok_or(format!("token id {id} past {rows} rows"))? = Some((s.clone(), 1));
+    }
+    for at in tok["added_tokens"]
+        .as_array()
+        .ok_or("tokenizer.json: no added_tokens")?
+    {
+        let id = at["id"].as_u64().ok_or("added token without id")? as usize;
+        let ty = if at["special"] == true { 3 } else { 4 };
+        let s = at["content"]
+            .as_str()
+            .ok_or("added token without content")?
+            .to_string();
+        *tokens
+            .get_mut(id)
+            .ok_or(format!("token id {id} past {rows} rows"))? = Some((s, ty));
+    }
+    let (strs, types): (Vec<_>, Vec<_>) = tokens
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| t.unwrap_or_else(|| (format!("<|unused_{i}|>"), 5)))
+        .map(|(s, ty)| (Value::String(s), Value::I32(ty)))
+        .unzip();
+    let merges: Vec<Value> = tok["model"]["merges"]
+        .as_array()
+        .ok_or("tokenizer.json: no merges")?
+        .iter()
+        .map(|m| match m {
+            Json::String(s) => Ok(Value::String(s.clone())),
+            Json::Array(p) => Ok(Value::String(format!(
+                "{} {}",
+                p[0].as_str().unwrap_or(""),
+                p[1].as_str().unwrap_or("")
+            ))),
+            _ => Err("tokenizer.json: bad merge".to_string()),
+        })
+        .collect::<Res<_>>()?;
+    let eos = tok["added_tokens"]
+        .as_array()
+        .and_then(|a| a.iter().find(|t| t["content"] == "<|endoftext|>"))
+        .and_then(|t| t["id"].as_u64())
+        .ok_or("tokenizer.json: no <|endoftext|>")?;
+    w.kv("tokenizer.ggml.model", Value::String("gpt2".into()))
+        .kv("tokenizer.ggml.pre", Value::String(pre.into()))
+        .kv("tokenizer.ggml.tokens", Value::Array(strs))
+        .kv("tokenizer.ggml.token_type", Value::Array(types))
+        .kv("tokenizer.ggml.merges", Value::Array(merges))
+        .kv("tokenizer.ggml.bos_token_id", Value::U32(eos as u32))
+        .kv("tokenizer.ggml.eos_token_id", Value::U32(eos as u32))
+        .kv("tokenizer.ggml.add_bos_token", Value::Bool(false));
+    Ok(())
+}
+
 fn convert(dir: &str, out: &str, half: bool) -> Res<()> {
     let read_json = |f: &str| -> Res<Json> {
         let p = format!("{dir}/{f}");
@@ -143,69 +233,10 @@ fn convert(dir: &str, out: &str, half: bool) -> Res<()> {
         .kv(&a("rope.dimension_count"), Value::U32(rot as u32))
         .kv(&a("rope.freq_base"), Value::F32(theta));
 
-    // Tokenizer: byte-level BPE. Added tokens are special (control) or user-defined (NeoX's
-    // runs of spaces, matched before BPE as Hugging Face does); rows past the vocabulary
-    // (the embedding is padded to a multiple of 128) are unused.
     let tok = read_json("tokenizer.json")?;
     let n_vocab = take("gpt_neox.embed_in.weight")?;
     let rows = n_vocab.0[0];
-    let mut tokens: Vec<Option<(String, i32)>> = vec![None; rows];
-    for (s, id) in tok["model"]["vocab"]
-        .as_object()
-        .ok_or("tokenizer.json: no vocab")?
-    {
-        let id = id.as_u64().ok_or("tokenizer.json: bad id")? as usize;
-        *tokens
-            .get_mut(id)
-            .ok_or(format!("token id {id} past {rows} rows"))? = Some((s.clone(), 1));
-    }
-    for at in tok["added_tokens"]
-        .as_array()
-        .ok_or("tokenizer.json: no added_tokens")?
-    {
-        let id = at["id"].as_u64().ok_or("added token without id")? as usize;
-        let ty = if at["special"] == true { 3 } else { 4 };
-        let s = at["content"]
-            .as_str()
-            .ok_or("added token without content")?
-            .to_string();
-        *tokens
-            .get_mut(id)
-            .ok_or(format!("token id {id} past {rows} rows"))? = Some((s, ty));
-    }
-    let (strs, types): (Vec<_>, Vec<_>) = tokens
-        .into_iter()
-        .enumerate()
-        .map(|(i, t)| t.unwrap_or_else(|| (format!("<|unused_{i}|>"), 5)))
-        .map(|(s, ty)| (Value::String(s), Value::I32(ty)))
-        .unzip();
-    let merges: Vec<Value> = tok["model"]["merges"]
-        .as_array()
-        .ok_or("tokenizer.json: no merges")?
-        .iter()
-        .map(|m| match m {
-            Json::String(s) => Ok(Value::String(s.clone())),
-            Json::Array(p) => Ok(Value::String(format!(
-                "{} {}",
-                p[0].as_str().unwrap_or(""),
-                p[1].as_str().unwrap_or("")
-            ))),
-            _ => Err("tokenizer.json: bad merge".to_string()),
-        })
-        .collect::<Res<_>>()?;
-    let eos = tok["added_tokens"]
-        .as_array()
-        .and_then(|a| a.iter().find(|t| t["content"] == "<|endoftext|>"))
-        .and_then(|t| t["id"].as_u64())
-        .ok_or("tokenizer.json: no <|endoftext|>")?;
-    w.kv("tokenizer.ggml.model", Value::String("gpt2".into()))
-        .kv("tokenizer.ggml.pre", Value::String("gpt-2".into()))
-        .kv("tokenizer.ggml.tokens", Value::Array(strs))
-        .kv("tokenizer.ggml.token_type", Value::Array(types))
-        .kv("tokenizer.ggml.merges", Value::Array(merges))
-        .kv("tokenizer.ggml.bos_token_id", Value::U32(eos as u32))
-        .kv("tokenizer.ggml.eos_token_id", Value::U32(eos as u32))
-        .kv("tokenizer.ggml.add_bos_token", Value::Bool(false));
+    tokenizer(&mut w, &tok, Some(rows), "gpt-2")?;
 
     let mat = |w: &mut Writer, name: &str, rows: usize, cols: usize, v: &[f32]| {
         assert_eq!(v.len(), rows * cols, "{name}");
@@ -312,6 +343,25 @@ fn convert(dir: &str, out: &str, half: bool) -> Res<()> {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, json, pre, out] = args.as_slice()
+        && flag == "--tokenizer"
+    {
+        let r = std::fs::read_to_string(json)
+            .map_err(|e| format!("{json}: {e}"))
+            .and_then(|t| serde_json::from_str::<Json>(&t).map_err(|e| format!("{json}: {e}")))
+            .and_then(|tok| {
+                let mut w = Writer::new();
+                tokenizer(&mut w, &tok, None, pre)?;
+                w.write(out).map_err(|e| format!("{out}: {e}"))
+            });
+        return match r {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("rli-convert: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (dir, out, half) = match args.as_slice() {
         [d, o] => (d, o, true),
         [d, o, t] if t == "f16" || t == "f32" => (d, o, t == "f16"),
