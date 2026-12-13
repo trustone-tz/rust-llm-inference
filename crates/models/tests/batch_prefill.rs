@@ -846,7 +846,9 @@ fn hidden_states_of_every_row_match_the_prompt_cut_there() {
         assert!(d < 1e-4, "row {i} differs by {d}");
     }
     let e = m.embed(&p).expect("embedding");
-    let mean: Vec<f32> = (0..D).map(|j| all.iter().skip(j).step_by(D).sum::<f32>() / p.len() as f32).collect();
+    let mean: Vec<f32> = (0..D)
+        .map(|j| all.iter().skip(j).step_by(D).sum::<f32>() / p.len() as f32)
+        .collect();
     assert!(max_diff(&e, &mean) < 1e-5);
     assert!(m.embed(&[]).is_none());
 }

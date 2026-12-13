@@ -183,11 +183,15 @@ fn run(a: Args) -> Result<(), String> {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
         let mut out = std::io::BufWriter::new(std::io::stdout().lock());
         for (i, line) in text.lines().enumerate() {
-            let tokens = engine.tokenizer.encode(line, engine.tokenizer.add_bos, false);
-            let e = engine
-                .model
-                .embed(&tokens)
-                .ok_or_else(|| format!("{path}:{}: no embedding (empty line, or a Qwen4 model)", i + 1))?;
+            let tokens = engine
+                .tokenizer
+                .encode(line, engine.tokenizer.add_bos, false);
+            let e = engine.model.embed(&tokens).ok_or_else(|| {
+                format!(
+                    "{path}:{}: no embedding (empty line, or a Qwen4 model)",
+                    i + 1
+                )
+            })?;
             let row: Vec<String> = e.iter().map(|x| format!("{x:.6}")).collect();
             writeln!(out, "{}", row.join(" ")).map_err(|e| e.to_string())?;
         }
