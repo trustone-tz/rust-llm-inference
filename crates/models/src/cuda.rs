@@ -33,6 +33,13 @@ const SCORE_BUDGET: usize = 1 << 25;
 struct GpuLayer {
     attn_norm: GpuBuf,
     ffn_norm: GpuBuf,
+    /// LayerNorm biases (GPT-NeoX): the norms are LayerNorms when present.
+    attn_norm_b: Option<GpuBuf>,
+    ffn_norm_b: Option<GpuBuf>,
+    bo: Option<GpuBuf>,
+    /// The GELU MLP's biases (`Ffn::Gelu`).
+    b_up: Option<GpuBuf>,
+    b_down: Option<GpuBuf>,
     bq: Option<GpuBuf>,
     bk: Option<GpuBuf>,
     bv: Option<GpuBuf>,
@@ -52,6 +59,8 @@ struct Scratch {
     x: GpuBuf,
     xb: GpuBuf,
     q: GpuBuf,
+    /// The first layer's values of this pass's tokens, which later layers mix in (MiniGPT).
+    v0: GpuBuf,
     att: GpuBuf,
     tmp: GpuBuf,
     gate: GpuBuf,
@@ -114,6 +123,7 @@ impl Scratch {
             x: gpu.alloc(n * c.n_embd),
             xb: gpu.alloc(n * c.n_embd),
             q: gpu.alloc(n * c.q_dim()),
+            v0: gpu.alloc(n * c.kv_dim()),
             att: gpu.alloc(n * c.q_dim()),
             tmp: gpu.alloc(n * (k + 1) * c.n_embd),
             // A dense FFN keeps its up activations after its gate ones.
@@ -169,6 +179,7 @@ struct Cuda {
     gpu: Gpu,
     layers: Vec<GpuLayer>,
     output_norm: GpuBuf,
+    output_norm_b: Option<GpuBuf>,
     rope_freqs: Option<GpuBuf>,
     covers_all: bool,
     /// No offloaded layer is routed on the CPU, so prompts can run as batches.
@@ -193,7 +204,8 @@ struct Cuda {
 fn experts_of(f: &Ffn) -> Vec<&Expert> {
     match f {
         Ffn::Dense(e) => vec![e],
-        Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
+        // Its matrices are `gelu_mats`.
+        Ffn::Gelu { .. } => vec![],
         Ffn::Moe {
             experts,
             shared,
@@ -204,6 +216,32 @@ fn experts_of(f: &Ffn) -> Vec<&Expert> {
             .chain(shared.as_ref().map(|(_, e)| e))
             .chain(ungated.as_deref())
             .collect(),
+    }
+}
+
+/// The GELU MLP's matrices (GPT-NeoX), which aren't an `Expert`.
+fn gelu_mats(f: &Ffn) -> Vec<&Weight> {
+    match f {
+        Ffn::Gelu { up, down, .. } => vec![up, down],
+        _ => vec![],
+    }
+}
+
+/// LayerNorm when there is a bias, else RMSNorm; as [`Batch::rmsnorm`].
+#[allow(clippy::too_many_arguments)]
+fn norm(
+    b: &mut Batch<'_>,
+    x: At<'_>,
+    out: At<'_>,
+    (w, bias): (&GpuBuf, Option<&GpuBuf>),
+    rows: usize,
+    n: usize,
+    eps: f32,
+    (quant, half): (Option<&GpuQ>, Option<&GpuHalf>),
+) {
+    match bias {
+        Some(bias) => b.layernorm(x, out, (w, bias), rows, n, eps, quant, half),
+        None => b.rmsnorm(x, out, w, rows, n, eps, quant, half),
     }
 }
 
@@ -1030,6 +1068,7 @@ impl Cuda {
             pos_dev: dev.then_some((&s.pos, pos)),
             store: None,
         };
+        let value_residual = model.layers.iter().any(|l| l.v_mix.is_some());
         let queue = |b: &mut Batch<'_>| {
             b.set_fp4_acts(model.fp4_acts && int8);
             for (l, (layer, g)) in model.layers.iter().zip(&self.layers).enumerate() {
@@ -1068,16 +1107,8 @@ impl Cuda {
                     let (qkv, outs) = (&qkv[skip..], &outs[skip..]);
                     // A kernel whose result feeds int8 matrices quantizes it on the way out.
                     let f = fed(b, qkv, n, int8);
-                    b.rmsnorm(
-                        At(&s.x, 0),
-                        xb,
-                        &g.attn_norm,
-                        n,
-                        n_embd,
-                        eps,
-                        f.q(s),
-                        f.half(s),
-                    );
+                    let w = (&g.attn_norm, g.attn_norm_b.as_ref());
+                    norm(b, At(&s.x, 0), xb, w, n, n_embd, eps, (f.q(s), f.half(s)));
                     mm_each(b, s, qkv, xb, outs, n, int8, f);
                     for (t, bias, len) in [
                         (At(&s.q, 0), &g.bq, c.q_dim()),
@@ -1087,6 +1118,13 @@ impl Cuda {
                         if let Some(bias) = bias {
                             b.add_bias(t, bias, n * len);
                         }
+                    }
+                    // Value residual: layer 0 keeps its values, later layers mix them in.
+                    if value_residual && l == 0 {
+                        b.mix(At(&s.v0, 0), v_at, 0.0, 1.0, n * kv_dim);
+                    }
+                    if let Some([a, w0]) = layer.v_mix {
+                        b.mix(v_at, At(&s.v0, 0), a, w0, n * kv_dim);
                     }
                     match (&g.q_norm, &g.k_norm) {
                         (Some(wq), Some(wk)) if Batch::has_norm_rope(hd) => {
@@ -1126,6 +1164,12 @@ impl Cuda {
                     if m == 0 {
                         break;
                     }
+                    // A parallel block's MLP reads the layer's input: normed here, before the
+                    // attention's quantized output takes the scratch its own would use.
+                    if c.arch.parallel_residual() {
+                        let w = (&g.ffn_norm, g.ffn_norm_b.as_ref());
+                        norm(b, x_at, xb, w, m, n_embd, eps, (None, None));
+                    }
                     // The attention's quantized copy starts at row 0, so it serves only when the
                     // output projection takes every row.
                     let f = match lo == 0 && hd.is_multiple_of(32) {
@@ -1138,11 +1182,14 @@ impl Cuda {
                     let n = m;
                     let att = At(&s.att, lo * c.q_dim());
                     mm_add(b, s, &layer.wo, att, x_at, n, int8, f);
+                    if let Some(bo) = &g.bo {
+                        b.add_bias(x_at, bo, n * n_embd);
+                    }
                 }
                 let n = m;
                 let f = match &layer.ffn {
                     Ffn::Dense(e) => fed(b, &[&e.gate, &e.up], n, int8),
-                    Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
+                    Ffn::Gelu { up, .. } => fed(b, &[up], n, int8),
                     Ffn::Moe { experts, .. } => {
                         // As `moe` will read it: grouped stacks take f16.
                         let e = &experts[0];
@@ -1159,10 +1206,24 @@ impl Cuda {
                         }
                     }
                 };
-                b.rmsnorm(x_at, xb, &g.ffn_norm, n, n_embd, eps, f.q(s), f.half(s));
+                // Already normed by a parallel block, without the quantized copy.
+                let f = match c.arch.parallel_residual() {
+                    true => Fed::No,
+                    false => {
+                        let w = (&g.ffn_norm, g.ffn_norm_b.as_ref());
+                        norm(b, x_at, xb, w, n, n_embd, eps, (f.q(s), f.half(s)));
+                        f
+                    }
+                };
                 match &layer.ffn {
                     Ffn::Dense(e) => ffn(b, s, e, x_at, n, int8, f, true),
-                    Ffn::Gelu { .. } => unreachable!("attach refuses GPT-NeoX"),
+                    Ffn::Gelu { up, down, .. } => {
+                        let h = At(&s.gate, 0);
+                        mm_each(b, s, &[up], xb, &[h], n, int8, f);
+                        b.gelu_bias(h, g.b_up.as_ref().expect("GELU biases"), n * up.rows);
+                        mm_add(b, s, down, h, x_at, n, int8, Fed::No);
+                        b.add_bias(x_at, g.b_down.as_ref().expect("GELU biases"), n * n_embd);
+                    }
                     Ffn::Moe {
                         router,
                         experts,
@@ -1206,16 +1267,8 @@ impl Cuda {
                 let last = At(&s.x, (n - rows) * n_embd);
                 let (xb, out) = (At(&s.xb, 0), [&model.output]);
                 let f = fed(b, &out, rows, int8);
-                b.rmsnorm(
-                    last,
-                    xb,
-                    &self.output_norm,
-                    rows,
-                    n_embd,
-                    c.rms_eps,
-                    f.q(s),
-                    f.half(s),
-                );
+                let w = (&self.output_norm, self.output_norm_b.as_ref());
+                norm(b, last, xb, w, rows, n_embd, c.rms_eps, (f.q(s), f.half(s)));
                 mm_each(b, s, &out, xb, &[At(&s.logits, 0)], rows, int8, f);
             }
         };
@@ -1443,6 +1496,7 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
         for e in experts_of(&layer.ffn) {
             weights.extend([&e.gate, &e.up, &e.down]);
         }
+        weights.extend(gelu_mats(&layer.ffn));
     }
     if covers_all {
         weights.push(&model.output);
@@ -1488,8 +1542,15 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
         .iter()
         .flat_map(|f| experts_of(f))
         .map(|e| e.gate.rows)
+        .chain(ffns.iter().flat_map(|f| gelu_mats(f)).map(|w| w.rows))
         .max()
         .unwrap_or(0);
+    // The value residual's first-layer values live in one pass's scratch.
+    if !covers_all && model.layers.iter().any(|l| l.v_mix.is_some()) {
+        return Err(BackendError(
+            "the value residual needs every layer on the GPU (raise --gpu-layers)".into(),
+        ));
+    }
     let opt = |v: &Option<Vec<f32>>| v.as_ref().map(|v| gpu.upload(v));
     let gpu_layers: Vec<GpuLayer> = model
         .layers
@@ -1498,6 +1559,17 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
         .map(|l| GpuLayer {
             attn_norm: gpu.upload(&l.attn_norm),
             ffn_norm: gpu.upload(&l.ffn_norm),
+            attn_norm_b: opt(&l.attn_norm_b),
+            ffn_norm_b: opt(&l.ffn_norm_b),
+            bo: opt(&l.bo),
+            b_up: match &l.ffn {
+                Ffn::Gelu { b_up, .. } => Some(gpu.upload(b_up)),
+                _ => None,
+            },
+            b_down: match &l.ffn {
+                Ffn::Gelu { b_down, .. } => Some(gpu.upload(b_down)),
+                _ => None,
+            },
             bq: opt(&l.bq),
             bk: opt(&l.bk),
             bv: opt(&l.bv),
@@ -1551,6 +1623,7 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
             [&l.wq, &l.wk, &l.wv, &l.wo]
                 .into_iter()
                 .chain(e.flat_map(|e| [&e.gate, &e.up, &e.down]))
+                .chain(gelu_mats(&l.ffn))
         })
         .map(|w| w.rows * w.cols)
         .max()
@@ -1572,12 +1645,9 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
         Some(_) => Some(qwen4::attach(&gpu, model, n)?),
         None => None,
     };
-    let batchable = model
-        .layers
-        .iter()
-        .take(n)
-        .zip(&gpu_layers)
-        .all(|(l, g)| matches!(l.ffn, Ffn::Dense(_)) || g.expert_strides.is_some());
+    let batchable = model.layers.iter().take(n).zip(&gpu_layers).all(|(l, g)| {
+        matches!(l.ffn, Ffn::Dense(_) | Ffn::Gelu { .. }) || g.expert_strides.is_some()
+    });
     let accel = Cuda {
         q4,
         // Qwen4 has none: its output head mixes the streams.
@@ -1585,6 +1655,7 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
             true => gpu.alloc(1),
             false => gpu.upload(&model.output_norm),
         },
+        output_norm_b: opt(&model.output_norm_b),
         rope_freqs: opt(&model.rope_freqs),
         layers: gpu_layers,
         covers_all,

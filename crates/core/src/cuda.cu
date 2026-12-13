@@ -3637,6 +3637,27 @@ extern "C" __global__ void rmsnorm(const float* x, ulong x_off, float* out, ulon
     }
 }
 
+// LayerNorm (GPT-NeoX): as `rmsnorm`, centred first and with a bias; `quant` likewise.
+extern "C" __global__ void layernorm(const float* x, ulong x_off, float* out, ulong out_off,
+                                     const float* w, const float* bias, uint n, float eps,
+                                     signed char* xq, float* xd, float* xs, uint quant) { PDL_WAIT();
+    __shared__ float red[32];
+    const float* xr = x + x_off + (ulong)blockIdx.x * n;
+    float* o = out + out_off + (ulong)blockIdx.x * n;
+    float s = 0;
+    for (uint i = threadIdx.x; i < n; i += blockDim.x) s += xr[i];
+    float mean = block_sum(s, red) / (float)n;
+    float v = 0;
+    for (uint i = threadIdx.x; i < n; i += blockDim.x) { float d = xr[i] - mean; v += d * d; }
+    float scale = rsqrtf(block_sum(v, red) / (float)n + eps);
+    for (uint i = threadIdx.x; i < n; i += blockDim.x) {
+        float y = (xr[i] - mean) * scale * w[i] + bias[i];
+        o[i] = y;
+        if (quant == 1) quant_block(y, ((ulong)blockIdx.x * n + i) / 32, xq, xd, xs);
+        if (quant == 2) ((unsigned short*)xq)[(ulong)blockIdx.x * n + i] = f2h(y);
+    }
+}
+
 // Moves w values per (token, head) between layouts: dst[t * out_row + h * out_head + out_off + j]
 // = src[t * in_row + h * in_head + in_off + j], for m tokens of nh heads.
 extern "C" __global__ void copy_heads(const float* src, ulong src_off, float* dst, ulong dst_off,
@@ -3876,6 +3897,23 @@ extern "C" __global__ void zero_rows(float* a, ulong a_off, uint ldy, uint base,
 extern "C" __global__ void add_bias(float* a, ulong a_off, const float* b, uint n, uint m) { PDL_WAIT();
     uint i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) a[a_off + i] += b[i % m];
+}
+
+// a (n values, rows of m) = gelu(a + b) with b (m values) on every row: the exact GELU of a
+// biased MLP (GPT-NeoX).
+extern "C" __global__ void gelu_bias(float* a, ulong a_off, const float* b, uint n, uint m) { PDL_WAIT();
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float v = a[a_off + i] + b[i % m];
+        a[a_off + i] = 0.5f * v * (1.0f + erff(v * 0.70710678f));
+    }
+}
+
+// a = alpha * a + beta * b; with alpha 0, beta * b whatever a held (MiniGPT's value residual).
+extern "C" __global__ void mix(float* a, ulong a_off, const float* b, ulong b_off, uint n,
+                               float alpha, float beta) { PDL_WAIT();
+    uint i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) a[a_off + i] = (alpha == 0.0f ? 0.0f : alpha * a[a_off + i]) + beta * b[b_off + i];
 }
 
 // `quant` as for rmsnorm.

@@ -140,7 +140,10 @@ const GEMM_PARTS_WIDE: usize = 32;
 const GEMM_BLOCKS_MIN: usize = 256;
 /// Fewest tokens the f16 GEMM is used for.
 pub const GEMM_MIN_TOKENS: usize = 129;
-const OTHER_KERNELS: [&str; 40] = [
+const OTHER_KERNELS: [&str; 43] = [
+    "layernorm",
+    "gelu_bias",
+    "mix",
     "hc_spread",
     "delta_norm",
     "index_pool",
@@ -2822,6 +2825,44 @@ impl<'a> Batch<'a> {
         self.launch(a, grid(rows, threads));
     }
 
+    /// LayerNorms `rows` consecutive rows of `n` from `x` into `out` (may alias): centred, scaled
+    /// to unit variance, times `w`, plus `bias` (GPT-NeoX). `quant` and `half` as for
+    /// [`Batch::rmsnorm`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn layernorm(
+        &mut self,
+        x: At<'_>,
+        out: At<'_>,
+        (w, bias): (&GpuBuf, &GpuBuf),
+        rows: usize,
+        n: usize,
+        eps: f32,
+        quant: Option<&GpuQ>,
+        half: Option<&GpuHalf>,
+    ) {
+        assert!(x.1 + rows * n <= x.0.len() && out.1 + rows * n <= out.0.len());
+        assert!(n <= w.len() && n <= bias.len());
+        let (quant, mode) = Self::half_out(quant, half, rows * n);
+        let (x_off, o_off, n_u) = (x.1 as u64, out.1 as u64, n as u32);
+        let (q, _) = self.quant_out(quant, rows * n, n);
+        let mut a = self.call(self.gpu.other("layernorm"));
+        a.arg(&x.0.0)
+            .arg(&x_off)
+            .arg(&out.0.0)
+            .arg(&o_off)
+            .arg(&w.0)
+            .arg(&bias.0)
+            .arg(&n_u)
+            .arg(&eps);
+        match half {
+            Some(h) => a.arg(&h.0),
+            None => a.arg(&q.q),
+        };
+        a.arg(&q.d).arg(&q.s).arg(&mode);
+        let threads = (n.next_multiple_of(32) as u32).min(REDUCE_THREADS);
+        self.launch(a, grid(rows, threads));
+    }
+
     /// The mode a kernel that writes its `n` results quantized (1) or as f16 (2) takes, and
     /// `quant` if that is the one it writes: `half` comes first.
     fn half_out<'c>(
@@ -3485,6 +3526,32 @@ impl<'a> Batch<'a> {
         let (a_off, n_u, m_u) = (a.1 as u64, n as u32, m as u32);
         let mut l = self.call(self.gpu.other("add_bias"));
         l.arg(&a.0.0).arg(&a_off).arg(&bias.0).arg(&n_u).arg(&m_u);
+        self.launch(l, grid(n.div_ceil(ELT_THREADS), ELT_THREADS as u32));
+    }
+
+    /// `a = gelu(a + bias)` over `n` values, `bias` on every row: a biased MLP's activation.
+    pub fn gelu_bias(&mut self, a: At<'_>, bias: &GpuBuf, n: usize) {
+        let m = bias.len();
+        assert!(a.1 + n <= a.0.len() && n.is_multiple_of(m));
+        let (a_off, n_u, m_u) = (a.1 as u64, n as u32, m as u32);
+        let mut l = self.call(self.gpu.other("gelu_bias"));
+        l.arg(&a.0.0).arg(&a_off).arg(&bias.0).arg(&n_u).arg(&m_u);
+        self.launch(l, grid(n.div_ceil(ELT_THREADS), ELT_THREADS as u32));
+    }
+
+    /// `a = alpha * a + beta * b` over `n` values; with `alpha` 0, `a = beta * b` whatever `a`
+    /// held.
+    pub fn mix(&mut self, a: At<'_>, b: At<'_>, alpha: f32, beta: f32, n: usize) {
+        assert!(a.1 + n <= a.0.len() && b.1 + n <= b.0.len());
+        let (a_off, b_off, n_u) = (a.1 as u64, b.1 as u64, n as u32);
+        let mut l = self.call(self.gpu.other("mix"));
+        l.arg(&a.0.0)
+            .arg(&a_off)
+            .arg(&b.0.0)
+            .arg(&b_off)
+            .arg(&n_u)
+            .arg(&alpha)
+            .arg(&beta);
         self.launch(l, grid(n.div_ceil(ELT_THREADS), ELT_THREADS as u32));
     }
 
