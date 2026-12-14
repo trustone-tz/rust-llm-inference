@@ -1,5 +1,5 @@
 # One model behind the OpenAI-compatible API on :8080.
-#   MODEL_DIR=./models RLI_MODEL=/models/Qwen3-4B-Q4_K_M.gguf docker compose up -d
+#   MODEL_DIR=./models RLI_MODEL=/models/Qwen3-1.7B-Q8_0.gguf docker compose up -d
 # With RLI_MODEL_URL set, a missing model is downloaded into MODEL_DIR (writable by uid 10001).
 services:
   rli:
