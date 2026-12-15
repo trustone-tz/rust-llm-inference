@@ -88,6 +88,7 @@ container shows unhealthy during a longer download (`docker logs rli` says when 
 | `RLI_PORT` | `--port` | 8080 |
 | `RLI_API_KEY` | (environment only) | none |
 | `RLI_GOOGLE_CLIENT_ID` | (environment only; build with `--features google-auth`) | none |
+| `RLI_CHAT_BRAND` | (environment only) a folder with `name.txt`, `logo.svg` and `icon.svg` for the chat page | plain "rli" |
 
 Arguments after the image name go to `rli-server` as they are. The container runs as uid 10001,
 which must be able to read the model (and write its folder to download it), and reports healthy once `/healthz` answers. The weights

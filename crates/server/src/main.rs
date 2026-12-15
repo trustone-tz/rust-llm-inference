@@ -234,6 +234,8 @@ fn run(a: Args) -> Result<(), String> {
         session: Mutex::new(session),
         engine,
         auth,
+        chat_page: api::chat_page(env("RLI_CHAT_BRAND").as_deref())
+            .map_err(|e| format!("RLI_CHAT_BRAND: {e}"))?,
     });
     let listener = TcpListener::bind((a.host.as_str(), a.port))
         .map_err(|e| format!("bind {}:{}: {e}", a.host, a.port))?;

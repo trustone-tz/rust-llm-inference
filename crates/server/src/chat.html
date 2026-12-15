@@ -3,29 +3,32 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>rli chat</title>
+<title>@@NAME@@</title>
+@@ICON@@
 <style>
   :root {
     color-scheme: light dark;
-    --bg: light-dark(#ffffff, #15171a);
-    --surface: light-dark(#f4f5f7, #1f2226);
-    --surface-hover: light-dark(#e9ebef, #2a2e33);
-    --text: light-dark(#1b1d20, #e8e9eb);
-    --muted: light-dark(#5a616b, #a0a7b0);
-    --line: light-dark(#dcdfe4, #33373d);
-    --accent: light-dark(#1f5fd1, #8ab4ff);
-    --on-accent: light-dark(#ffffff, #0f1726);
-    --bubble: light-dark(#e9f0fd, #28324a);
+    --bg: light-dark(#ffffff, #12141f);
+    --surface: light-dark(#f5f5fa, #1c1f2e);
+    --surface-hover: light-dark(#e9e9f3, #282c40);
+    --text: light-dark(#1a1c2b, #e9e9f0);
+    --muted: light-dark(#5b5f75, #a3a7bd);
+    --line: light-dark(#dedfea, #31354a);
+    --accent: light-dark(#353b94, #b3b9ff);
+    --on-accent: light-dark(#ffffff, #141836);
+    --bubble: light-dark(#ebecf9, #2a2f52);
     --error: light-dark(#b3261e, #ff9a90);
-    --code: light-dark(#f4f5f7, #101214);
-    --column: 760px;
+    --code: light-dark(#f5f5fa, #0d0f18);
+    --ink: light-dark(#141836, #f5f1e8);
+    --gold: light-dark(#e9a23b, #f2b544);
+    --column: 680px;
     --target: 36px;
   }
   @media (pointer: coarse) { :root { --target: 44px; } }
   * { box-sizing: border-box; }
   html, body { height: 100%; margin: 0; }
   body {
-    display: flex; flex-direction: column; height: 100dvh;
+    display: flex; height: 100dvh;
     background: var(--bg); color: var(--text);
     font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif;
   }
@@ -38,16 +41,52 @@
     stroke-linecap: round; stroke-linejoin: round; flex: none; }
   .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 
+  /* Layout: the chat list beside the conversation, or a drawer over it on narrow screens. */
+  #app { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  #sidebar { flex: none; width: 264px; display: flex; flex-direction: column; gap: 4px; padding: 8px;
+    padding-bottom: calc(8px + env(safe-area-inset-bottom)); background: var(--surface); border-right: 1px solid var(--line); }
+  .side-head { display: flex; align-items: center; justify-content: space-between; padding-left: 8px; margin-bottom: 4px; }
+  #history { flex: 1; min-height: 0; overflow-y: auto; }
+  #history h3 { margin: 14px 8px 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+  #history ul { list-style: none; margin: 0; padding: 0; }
+  #history li { display: flex; align-items: center; border-radius: 8px; }
+  #history li:hover, #history li:focus-within, #history li.current { background: var(--surface-hover); }
+  .chat-link { flex: 1; min-width: 0; min-height: var(--target); padding: 0 8px; background: none; border: 0; border-radius: 8px;
+    text-align: left; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .current .chat-link { font-weight: 600; }
+  .side-note { margin: 0; padding: 6px 8px; color: var(--muted); font-size: 12px; }
+  #sidebar .tool.wide { justify-content: flex-start; width: 100%; font-size: 14px; color: var(--text); }
+  #history-undo { padding: 4px 8px; }
+  #backdrop { display: none; }
+  @media (hover: hover) {
+    #history li .tool { opacity: 0; }
+    #history li:hover .tool, #history li:focus-within .tool { opacity: 1; }
+  }
+  @media (min-width: 860px) {
+    body.side-hidden #sidebar { display: none; }
+    body:not(.side-hidden) header :is(.logo, #open-sidebar, #new) { display: none; }
+  }
+  @media (max-width: 859.98px) {
+    #sidebar { position: fixed; inset: 0 auto 0 0; z-index: 2; width: min(300px, 85vw); visibility: hidden;
+      transform: translateX(-100%); transition: transform .18s, visibility .18s; }
+    /* Visible at once, not after the slide, so focus can move into it as it opens. */
+    body.side-open #sidebar { visibility: visible; transform: none; transition: transform .18s; }
+    body.side-open #backdrop { display: block; position: fixed; inset: 0; z-index: 1; background: #0006; }
+  }
+  /* A brand's logo.svg is inlined here, so it can use --ink and --gold to follow the theme. */
+  .logo { font-size: 17px; font-weight: 700; line-height: 24px; }
+  .logo svg { display: block; width: auto; height: 24px; }
+
   /* Header */
-  header { border-bottom: 1px solid var(--line); padding: 8px 16px; }
+  header { padding: 8px; }
   #signin-card { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 760px;
     margin: 0 auto 10px; padding: 18px 16px; border: 1px solid var(--line); border-radius: 12px;
     background: var(--surface); text-align: center; }
   #signin-card[hidden] { display: none; }
   #signin-card p { margin: 0; }
-  .bar { display: flex; align-items: center; gap: 6px; max-width: var(--column); margin: 0 auto; }
-  h1 { font-size: 15px; font-weight: 600; margin: 0; white-space: nowrap; }
-  #model { color: var(--muted); font-size: 13px; flex: 1; min-width: 0; margin-left: 6px;
+  .bar .logo { margin-left: 4px; }
+  .bar { display: flex; align-items: center; gap: 6px; min-height: var(--target); }
+  #status { color: var(--muted); font-size: 13px; flex: 1; min-width: 0; margin-left: 6px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .tool { display: inline-flex; align-items: center; justify-content: center; gap: 6px;
     min-width: var(--target); min-height: var(--target); padding: 0 8px;
@@ -56,19 +95,26 @@
   .tool[aria-pressed="true"] { background: var(--surface-hover); color: var(--text); }
 
   /* Session totals */
-  #session { display: flex; flex-wrap: wrap; gap: 2px 18px; max-width: var(--column); margin: 4px auto 0;
+  #session { display: flex; flex-wrap: wrap; gap: 2px 18px; max-width: var(--column); margin: 4px auto 0; padding: 0 16px;
     color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   #session b { color: var(--text); font-weight: 600; }
 
   /* Conversation */
-  main { flex: 1; min-height: 0; overflow-y: auto; position: relative; scrollbar-gutter: stable both-edges; }
-  #log { max-width: var(--column); margin: 0 auto; padding: 20px 16px 8px; display: flex; flex-direction: column; gap: 18px; }
-  #welcome { text-align: center; padding: 8vh 0 0; }
-  #welcome h2 { font-size: 22px; font-weight: 600; margin: 0 0 16px; }
-  #starters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 8px; }
-  #starters button { min-height: 44px; padding: 10px 12px; background: var(--surface); text-align: left;
-    border: 1px solid var(--line); border-radius: 10px; font-size: 14px; }
-  #starters button:hover { background: var(--surface-hover); }
+  main { flex: 1; min-height: 0; overflow-y: auto; position: relative; }
+  @media (min-width: 860px) { main { scrollbar-gutter: stable both-edges; } }
+  #log { max-width: calc(var(--column) + 32px); margin: 0 auto; padding: 20px 16px 8px; display: flex; flex-direction: column; gap: 18px; }
+  /* A new chat: greeting, message box and starters sit together, a little above the middle. */
+  #welcome, #starters { display: none; }
+  .empty main { flex: 0 1 auto; margin-top: auto; }
+  .empty #log { padding-top: 0; padding-bottom: 0; }
+  .empty #composer-wrap { margin-bottom: auto; padding-bottom: 12dvh; }
+  .empty #welcome { display: block; text-align: center; font-size: 26px; font-weight: 600; line-height: 1.3; margin: 0; padding: 0 16px 16px; }
+  .empty #starters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 8px;
+    max-width: var(--column); margin: 16px auto 0; }
+  #starters button { min-height: 44px; padding: 10px 14px; background: none; text-align: left; line-height: 1.4;
+    border: 1px solid var(--line); border-radius: 12px; font-size: 14px; color: var(--muted); }
+  #starters b { display: block; font-weight: 600; color: var(--text); }
+  #starters button:hover:not(:disabled) { background: var(--surface-hover); }
 
   .turn { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
   .turn.user { align-items: flex-end; }
@@ -103,6 +149,9 @@
   .turn:not(.user) .footer { margin-left: -8px; }
   /* Actions wait for hover or focus where hovering exists; touch screens always show them. */
   @media (hover: hover) {
+    /* Beside the bubble, where hidden buttons leave no gap under it. */
+    .turn.user { flex-direction: row-reverse; align-items: flex-end; }
+    .turn.user .footer { flex: none; flex-wrap: nowrap; }
     .turn.user .footer .tool { opacity: 0; }
     .turn.user:hover .footer .tool, .turn.user:focus-within .footer .tool { opacity: 1; }
   }
@@ -111,11 +160,9 @@
   .notice button { min-height: var(--target); padding: 0 12px; background: none; color: inherit;
     border: 1px solid currentColor; border-radius: 8px; font-size: 13px; }
   #offline { max-width: var(--column); margin: 0 auto 8px; }
-  .typing { display: inline-flex; gap: 4px; padding: 8px 0; }
-  .typing i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: pulse 1.2s infinite ease-in-out; }
-  .typing i:nth-child(2) { animation-delay: .2s; } .typing i:nth-child(3) { animation-delay: .4s; }
-  @keyframes pulse { 0%, 80%, 100% { opacity: .3; } 40% { opacity: 1; } }
-  @media (prefers-reduced-motion: reduce) { .typing i { animation: none; } html { scroll-behavior: auto; } }
+  .typing { width: 22px; height: 22px; margin: 2px 0; display: block; fill: var(--gold); animation: twinkle 1.4s infinite ease-in-out; }
+  @keyframes twinkle { 0%, 100% { opacity: .35; transform: scale(.7); } 50% { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { .typing { animation: none; } #sidebar { transition: none; } html { scroll-behavior: auto; } }
 
   #jump { position: sticky; bottom: 10px; display: flex; margin: 0 auto; width: var(--target); height: var(--target);
     align-items: center; justify-content: center; background: var(--bg); color: var(--text);
@@ -137,7 +184,6 @@
   #hint { margin: 0; }
   #context { margin-left: auto; white-space: nowrap; }
   #context.warn { color: var(--error); }
-  @media (pointer: coarse) { #hint { display: none; } }
 
   /* Settings */
   dialog { margin: 0 0 0 auto; height: 100dvh; max-height: none; width: min(380px, 100vw); max-width: 100vw;
@@ -150,8 +196,11 @@
   #settings small { color: var(--muted); font-weight: 400; font-size: 12px; }
   #settings label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 400; }
   #settings label.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
-  #settings input:not([type="checkbox"]), #settings textarea { width: 100%; padding: 8px 10px; background: var(--bg);
+  #settings input:not([type="checkbox"]), #settings textarea, #settings select { width: 100%; padding: 8px 10px; background: var(--bg);
     border: 1px solid var(--line); border-radius: 8px; resize: vertical; font-weight: 400; }
+  #advanced summary { cursor: pointer; min-height: var(--target); display: list-item; align-content: center; font-size: 14px; font-weight: 600; }
+  #advanced > div { display: flex; flex-direction: column; gap: 14px; padding-top: 8px; }
+  #about { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   #reset { align-self: flex-start; min-height: var(--target); padding: 0 12px; background: none;
     border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
   #reset:hover { background: var(--surface-hover); }
@@ -159,6 +208,9 @@
 </head>
 <body>
 <svg hidden aria-hidden="true">
+  <symbol id="star" viewBox="513 -66 58 58"><path d="M542 -66Q546.64 -41.64 571 -37Q546.64 -32.36 542 -8Q537.36 -32.36 513 -37Q537.36 -41.64 542 -66Z"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M9 5v14"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
@@ -171,12 +223,28 @@
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
 </svg>
 
+<h1 class="visually-hidden">@@NAME@@</h1>
+
+<aside id="sidebar" aria-label="Chats">
+  <div class="side-head">
+    <span class="logo" aria-hidden="true">@@LOGO@@</span>
+    <button id="close-sidebar" class="tool" type="button" aria-label="Hide chats" title="Hide chats"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
+  </div>
+  <button id="side-new" class="tool wide" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
+  <nav id="history" aria-label="Past chats"></nav>
+  <div id="history-undo" class="notice neutral" role="status" hidden></div>
+  <p id="history-note" class="side-note"></p>
+  <button id="side-settings" class="tool wide" type="button"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
+</aside>
+<div id="backdrop"></div>
+
+<div id="app">
 <header>
   <div class="bar">
-    <h1>rli chat</h1>
-    <span id="model">connecting…</span>
-    <button id="open-settings" class="tool" type="button" aria-label="Settings" title="Settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
-    <button id="new" class="tool" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
+    <button id="open-sidebar" class="tool" type="button" aria-label="Show chats" title="Show chats"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
+    <span class="logo" aria-hidden="true">@@LOGO@@</span>
+    <span id="status" role="status">connecting…</span>
+    <button id="new" class="tool" type="button" aria-label="New chat" title="New chat"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
   </div>
   <div id="session" aria-label="Session token totals" hidden>
     <span title="Prompt tokens evaluated this session, tokens reused from the cache, and evaluation speed"><b>IN</b> <span id="session-in">0 tok · 0 cached</span></span>
@@ -185,18 +253,9 @@
 </header>
 
 <main id="scroller">
+  <h2 id="welcome">What can I help you with?</h2>
   <!-- Not live: a reply rebuilt every frame would be read over and over. #announce reads it once. -->
-  <div id="log" role="log" aria-live="off" aria-label="Conversation">
-    <div id="welcome">
-      <h2>What would you like to try?</h2>
-      <div id="starters">
-        <button type="button">Explain how a rainbow forms, in simple terms.</button>
-        <button type="button">Summarize the story of Romeo and Juliet in three sentences.</button>
-        <button type="button">Write a short poem about the ocean at night.</button>
-        <button type="button">Give me three tips for learning a new language.</button>
-      </div>
-    </div>
-  </div>
+  <div id="log" role="log" aria-live="off" aria-label="Conversation"></div>
   <button id="jump" type="button" aria-label="Jump to latest" title="Jump to latest" hidden><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
 </main>
 
@@ -212,13 +271,20 @@
     <div id="signin-button"></div>
   </div>
   <form id="composer">
-    <textarea id="input" rows="1" aria-label="Message" placeholder="Message"></textarea>
+    <textarea id="input" rows="1" aria-label="Message" placeholder="Message @@NAME@@"></textarea>
     <button id="action" type="submit" aria-label="Send" title="Send" disabled><svg class="icon" aria-hidden="true"><use id="action-icon" href="#i-send"/></svg></button>
   </form>
   <div id="below">
     <p id="hint"></p>
     <span id="context" title="How much of the model's context this conversation uses" hidden></span>
   </div>
+  <div id="starters">
+    <button type="button" data-prompt="Give me three tips for sleeping better."><b>Get tips</b>for sleeping better</button>
+    <button type="button" data-prompt="Write a short poem about the ocean at night."><b>Write a poem</b>about the ocean at night</button>
+    <button type="button" data-prompt="Give me three tips for learning a new language."><b>Learn</b>how to pick up a new language</button>
+    <button type="button" data-prompt="Write a short thank-you note to a colleague who helped me finish a project."><b>Draft a note</b>thanking a helpful colleague</button>
+  </div>
+</div>
 </div>
 
 <dialog id="settings-dialog" aria-labelledby="settings-title">
@@ -227,6 +293,13 @@
     <button id="close-settings" class="tool" type="button" aria-label="Close settings"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </div>
   <form id="settings" method="dialog">
+    <label>Theme
+      <select id="theme">
+        <option value="system">Match this device</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </label>
     <label>System prompt
       <textarea id="system" rows="3"></textarea>
       <small>Empty uses the model's default.</small>
@@ -235,6 +308,7 @@
       <input id="temperature" type="number" min="0" max="2" step="0.1">
       <small>0 to 2; 0 always picks the likeliest token. Empty restores 0.7.</small>
     </label>
+    <details id="advanced"><summary>Advanced</summary><div>
     <label>Max tokens
       <input id="max-tokens" type="number" min="1" step="1">
       <small>Empty lets a reply run to the end of the context.</small>
@@ -253,6 +327,8 @@
     </label>
     <label class="check"><input id="raw-output" type="checkbox">Show raw output, without Markdown</label>
     <label class="check"><input id="details" type="checkbox">Show token counts and speeds</label>
+    <p id="about">Model: <span id="model">unknown</span></p>
+    </div></details>
     <button id="reset" type="button">Restore defaults</button>
   </form>
 </dialog>
@@ -262,9 +338,7 @@
 const $ = (id) => document.getElementById(id);
 const scroller = $("scroller");
 const log = $("log");
-const welcome = $("welcome");
-// Kept here: the welcome screen, starters included, leaves the page once a chat begins.
-const starters = [...welcome.querySelectorAll("#starters button")];
+const starters = [...document.querySelectorAll("#starters button")];
 // Credentials: a Google ID token when the server offers sign-in, otherwise the API key from
 // Settings. The token is kept in localStorage until it expires (an hour), so a reload stays
 // signed in; Google issues a fresh one after that.
@@ -311,7 +385,7 @@ function noticeButton(label, onClick) {
 }
 
 // Settings: this viewer's preferences, so a blocked or empty store just means the defaults.
-const DEFAULTS = { system: "", temperature: "0.7", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
+const DEFAULTS = { theme: "system", system: "", temperature: "0.7", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
 const FLAGS = { "raw-output": false, details: false };
 const STORE_KEY = "rli-chat-settings";
 
@@ -324,6 +398,13 @@ function loadSettings() {
   // "raw" is what the raw-output switch was saved as when it sat in the header.
   $("raw-output").checked = saved["raw-output"] ?? saved.raw === true;
   $("details").checked = saved.details === true;
+  applyTheme();
+}
+
+// Every color is a light-dark() pair, so the theme is only which of the two the page asks for.
+function applyTheme() {
+  const theme = $("theme").value;
+  document.documentElement.style.colorScheme = theme === "system" ? "" : theme;
 }
 
 function saveSettings() {
@@ -541,7 +622,8 @@ function renderBody(turn) {
     details.append(summary, el("div", "", thought));
     nodes.push(details);
   }
-  nodes.push(renderMarkdown(answer));
+  // Models often open with a space or a blank line.
+  nodes.push(renderMarkdown(answer.trimStart()));
   body.replaceChildren(...nodes);
 }
 
@@ -553,6 +635,7 @@ function applyView() {
     renderBody(turn);
     renderStats(turn);
   }
+  renderContext();
   afterContent();
 }
 
@@ -635,8 +718,8 @@ function resetSession() {
   renderSession();
 }
 
-// One reply's numbers, kept as data: the footer shows the speed and anything unusual about how
-// the reply ended, or everything with "Show token counts and speeds" on; its tooltip, everything.
+// One reply's numbers, kept as data: the footer shows only how a reply ended, if unusually, or
+// everything with "Show token counts and speeds" on.
 function statsText(meta, full) {
   const mark = meta.estimated ? "≈" : "";
   const parts = [];
@@ -644,7 +727,6 @@ function statsText(meta, full) {
     parts.push(`IN ${count(meta.in)} tok (${count(meta.cached)} cached)${meta.inRate ? ` · ${meta.inRate}` : ""}`);
   }
   if (full) parts.push(`OUT ${mark}${count(meta.out)} tok${meta.outRate ? ` · ${mark}${meta.outRate}` : ""}`);
-  else if (meta.outRate) parts.push(`${mark}${meta.outRate}`);
   if (full && meta.first) parts.push(`first token ${meta.first}s`);
   if (meta.stopped) parts.push("stopped by you");
   else if (meta.finish === "length") parts.push("cut off at the length limit");
@@ -654,11 +736,10 @@ function statsText(meta, full) {
 function renderStats(turn) {
   if (!turn.stats || !turn.meta) return;
   turn.stats.textContent = statsText(turn.meta, showDetails());
-  turn.stats.title = statsText(turn.meta, true);
 }
 
 // Context: how much of the model's window the conversation fills, from the newest turn that
-// knows its size (a reply's prompt plus its own tokens).
+// knows its size (a reply's prompt plus its own tokens). Shown once it nears the limit.
 let maxCtx = 0;
 function renderContext() {
   const meter = $("context");
@@ -666,6 +747,7 @@ function renderContext() {
   meter.hidden = !maxCtx || !known;
   if (meter.hidden) return;
   const share = known.ctx.n / maxCtx;
+  meter.hidden = share < 0.8 && !showDetails();
   meter.classList.toggle("warn", share >= 0.8);
   meter.textContent = `${known.ctx.approx ? "≈" : ""}${count(known.ctx.n)} / ${count(maxCtx)} tokens`
     + (share >= 1 ? " · full, start a new chat" : share >= 0.8 ? " · long chat, start a new one soon" : "");
@@ -676,7 +758,10 @@ let turns = [];
 let failed = null; // { notice, partial }: the last turn got no usable reply.
 let controller = null;
 let runId = 0;
-let undoNotice = null;
+let writing = null; // The reply being generated, not yet in `turns`.
+
+// A new chat is laid out around its greeting; the first message replaces that with the conversation.
+function updateEmpty() { $("app").classList.toggle("empty", !turns.length); }
 
 function addUserTurn(text) {
   const turn = { role: "user", text, node: el("div", "turn user") };
@@ -687,14 +772,15 @@ function addUserTurn(text) {
   turn.node.append(turn.body, turn.footer);
   log.append(turn.node);
   turns.push(turn);
+  updateEmpty();
 }
 
 function newAssistantTurn() {
   const turn = { role: "assistant", text: "", node: el("div", "turn") };
   turn.body = el("div", "body");
-  const typing = el("div", "typing");
-  typing.setAttribute("aria-hidden", "true");
-  typing.append(el("i"), el("i"), el("i"));
+  const typing = icon("send");
+  typing.setAttribute("class", "typing");
+  typing.firstChild.setAttribute("href", "#star");
   turn.body.append(typing);
   turn.node.append(turn.body);
   log.append(turn.node);
@@ -705,7 +791,7 @@ function addAssistantFooter(turn) {
   turn.footer = el("div", "footer");
   turn.regenerate = toolButton("retry", "Regenerate", () => regenerate());
   turn.stats = el("span", "stats");
-  turn.footer.append(copyButton(() => turn.text, "Copy reply"), turn.regenerate, turn.stats);
+  turn.footer.append(copyButton(() => turn.text.trim(), "Copy reply"), turn.regenerate, turn.stats);
   turn.node.append(turn.footer);
   renderStats(turn);
 }
@@ -720,26 +806,138 @@ function refreshActions() {
   }
 }
 
-// Saved in this browser, so a reload or a closed tab doesn't lose the conversation.
-const CHAT_KEY = "rli-chat-conversation";
+// Chats are saved in this browser, one entry each, so two tabs on different chats don't overwrite
+// each other. `chats` mirrors them and is all there is when storage is blocked.
+const CHAT_PREFIX = "rli-chat:";
+const CURRENT_KEY = "rli-chat-current";
+const OLD_CHAT_KEY = "rli-chat-conversation"; // The single chat kept before there was a list.
+const chats = new Map();
+let chatId = null; // null: a new chat, saved once it has a message.
 
-function snapshot() {
-  return {
-    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx })),
-    session: { ...session },
-  };
+// Not crypto.randomUUID, which a server on a plain-http LAN address doesn't get.
+const newId = () => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+
+function readChat(key) {
+  try {
+    const data = JSON.parse(localStorage.getItem(key));
+    return Array.isArray(data?.turns) && data.turns.length ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeChat(id) {
+  let saved = true;
+  try {
+    localStorage.setItem(CHAT_PREFIX + id, JSON.stringify(chats.get(id)));
+  } catch {
+    saved = false;
+  }
+  $("history-note").textContent = saved ? "Chats are saved only in this browser."
+    : "Browser storage is full or blocked. New messages last until this page closes.";
+}
+
+function setCurrent(id) {
+  chatId = id;
+  try {
+    if (id) localStorage.setItem(CURRENT_KEY, id);
+    else localStorage.removeItem(CURRENT_KEY);
+  } catch { /* unavailable: a reload opens a new chat */ }
 }
 
 function saveConversation() {
+  // Emptied by editing its only message: keep the saved copy until something replaces it.
+  if (!turns.length) return;
+  if (!chatId) setCurrent(newId());
+  chats.set(chatId, {
+    title: turns[0].text.trim().replace(/\s+/g, " ").slice(0, 80),
+    updated: Date.now(),
+    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx })),
+    session: { ...session },
+  });
+  writeChat(chatId);
+  renderHistory();
+}
+
+function dayGroup(time) {
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  const daysAgo = Math.ceil((midnight - time) / 86_400_000);
+  return daysAgo <= 0 ? "Today" : daysAgo === 1 ? "Yesterday" : daysAgo <= 7 ? "Previous 7 days" : "Older";
+}
+
+function renderHistory() {
+  const nodes = [];
+  let group = null;
+  for (const [id, chat] of [...chats].sort((a, b) => b[1].updated - a[1].updated)) {
+    const name = dayGroup(chat.updated);
+    if (name !== group) {
+      group = name;
+      nodes.push(el("h3", "", name), el("ul"));
+    }
+    const item = el("li", id === chatId ? "current" : "");
+    const link = el("button", "chat-link", chat.title);
+    link.type = "button";
+    link.title = chat.title;
+    if (id === chatId) link.setAttribute("aria-current", "true");
+    link.addEventListener("click", () => openChat(id));
+    item.append(link, toolButton("trash", `Delete chat: ${chat.title}`, () => deleteChat(id)));
+    nodes.at(-1).append(item);
+  }
+  $("history").replaceChildren(...nodes);
+}
+
+// Before another chat takes the page: end a reply in progress, keeping what it has so far.
+function leaveChat() {
+  runId += 1;
+  if (controller) {
+    controller.abort();
+    if (writing?.text) {
+      recordStopped(writing, 0);
+      turns.push(writing);
+    }
+    writing = null;
+    setBusy(false);
+    saveConversation();
+  }
+  $("history-undo").hidden = true;
+}
+
+function openChat(id) {
+  if (id === chatId && turns.length) {
+    showDrawer(false);
+    return;
+  }
+  leaveChat();
+  setCurrent(id);
+  restore(chats.get(id));
+  renderHistory();
+  showDrawer(false);
+  input.focus();
+}
+
+// Undo stands in for a confirmation, until the reader moves on to another chat.
+function deleteChat(id) {
+  if (id === chatId) newChat();
+  const chat = chats.get(id);
+  chats.delete(id);
   try {
-    localStorage.setItem(CHAT_KEY, JSON.stringify(snapshot()));
-  } catch { /* unavailable or full: the conversation lasts until the page closes */ }
+    localStorage.removeItem(CHAT_PREFIX + id);
+  } catch { /* unavailable: it was never stored */ }
+  renderHistory();
+  const undo = $("history-undo");
+  undo.replaceChildren(el("span", "", "Chat deleted."), noticeButton("Undo", () => {
+    chats.set(id, chat);
+    writeChat(id);
+    renderHistory();
+    undo.hidden = true;
+  }));
+  undo.hidden = false;
 }
 
 function restore(data) {
   turns = [];
   failed = null;
-  undoNotice = null;
   log.replaceChildren();
   for (const t of data.turns) {
     if (t.role === "user") {
@@ -753,7 +951,7 @@ function restore(data) {
     addAssistantFooter(turn);
     turns.push(turn);
   }
-  if (!turns.length) log.append(welcome);
+  updateEmpty();
   Object.assign(session, data.session);
   renderSession();
   // The last question has no reply: the conversation outgrew the context, or the page was
@@ -766,23 +964,51 @@ function restore(data) {
   toEnd();
 }
 
-function loadConversation() {
+function loadChats() {
+  chats.clear();
   try {
-    const data = JSON.parse(localStorage.getItem(CHAT_KEY));
-    if (Array.isArray(data?.turns)) restore(data);
-  } catch { /* unavailable or corrupt: start empty */ }
+    const old = readChat(OLD_CHAT_KEY);
+    if (old) {
+      const id = newId();
+      old.title = old.turns[0].text.trim().replace(/\s+/g, " ").slice(0, 80);
+      old.updated = Date.now();
+      localStorage.setItem(CHAT_PREFIX + id, JSON.stringify(old));
+      localStorage.setItem(CURRENT_KEY, id);
+    }
+    localStorage.removeItem(OLD_CHAT_KEY);
+    for (const key of Object.keys(localStorage)) {
+      if (!key.startsWith(CHAT_PREFIX)) continue;
+      const chat = readChat(key);
+      if (chat) chats.set(key.slice(CHAT_PREFIX.length), chat);
+    }
+  } catch { /* unavailable: start empty */ }
 }
 
-const HINT = "Enter to send · Shift+Enter for a new line";
+function loadCurrent() {
+  let id = null;
+  try {
+    id = localStorage.getItem(CURRENT_KEY);
+  } catch { /* unavailable: start a new chat */ }
+  $("history-note").textContent = "Chats are saved only in this browser.";
+  if (chats.has(id)) {
+    chatId = id;
+    restore(chats.get(id));
+  }
+  updateEmpty();
+  renderHistory();
+}
+
+const HINT = `${document.title} can make mistakes. Check important answers.`;
 const HINT_BUSY = "Enter sends once this reply finishes · Stop ends it now";
 
 function setBusy(busy, currentController = null) {
   controller = busy ? currentController : null;
   const action = $("action");
   action.setAttribute("aria-label", busy ? "Stop" : "Send");
-  action.title = busy ? "Stop" : "Send";
+  action.title = busy ? "Stop" : "Send (Enter; Shift+Enter for a new line)";
   $("action-icon").setAttribute("href", busy ? "#i-stop" : "#i-send");
-  $("hint").textContent = busy ? HINT_BUSY : HINT;
+  // The busy hint is about the Enter key, which touch keyboards use for new lines anyway.
+  $("hint").textContent = busy && matchMedia("(hover: hover)").matches ? HINT_BUSY : HINT;
   log.setAttribute("aria-busy", String(busy));
   updateAction();
   refreshActions();
@@ -862,9 +1088,23 @@ function clearFailure() {
   failed = null;
 }
 
+// A stopped reply closes the connection, so the server can't report it. Text chunks are about one
+// token each, and a message about one per 4 characters. Call before the reply joins `turns`.
+function recordStopped(turn, ms) {
+  session.out += turn.chunks;
+  session.outMs += ms;
+  session.estimated = true;
+  turn.meta = { out: turn.chunks, outRate: turn.chunks > 1 && ms ? speed(turn.chunks - 1, ms) : "", estimated: true, stopped: true };
+  const before = turns.findLast((t) => t.ctx);
+  const asked = Math.ceil((turns.at(-1)?.text.length ?? 0) / 4);
+  turn.ctx = { n: (before?.ctx.n ?? 0) + asked + turn.chunks, approx: true };
+}
+
 async function generate() {
   const run = ++runId;
   const turn = newAssistantTurn();
+  turn.chunks = 0;
+  writing = turn;
   const abort = new AbortController();
   setBusy(true, abort);
   toEnd();
@@ -873,7 +1113,6 @@ async function generate() {
   const started = performance.now();
   let firstAt = null;
   let lastAt = null;
-  let chunks = 0;
   let finish = null;
   let usage = null;
   let timings = null;
@@ -914,7 +1153,7 @@ async function generate() {
       if (!text) return;
       lastAt = performance.now();
       firstAt ??= lastAt;
-      chunks += 1;
+      turn.chunks += 1;
       turn.text += text;
       // Replies can outpace the screen; re-rendering Markdown once a frame is plenty.
       frame ||= requestAnimationFrame(paint);
@@ -925,8 +1164,9 @@ async function generate() {
     else failure = e;
   }
   if (frame) cancelAnimationFrame(frame);
-  // New chat took over while this was running: its page is no longer this reply's to change.
+  // Another chat took over while this was running: the page is no longer this reply's to change.
   if (run !== runId) return;
+  writing = null;
   renderBody(turn);
 
   const hasText = turn.text !== "";
@@ -945,7 +1185,6 @@ async function generate() {
       showFailure("Stopped before the reply started.", null, true);
     }
   } else {
-    const before = turns.findLast((t) => t.ctx);
     if (usage && timings) {
       const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
       session.evaluated += timings.prompt_n;
@@ -964,15 +1203,7 @@ async function generate() {
       };
       turn.ctx = { n: usage.prompt_tokens + usage.completion_tokens, approx: false };
     } else {
-      // A stopped reply closes the connection, so the server can't report it. Text chunks are
-      // about one token each, and a message about one per 4 characters.
-      const ms = lastAt !== null && firstAt !== null ? lastAt - firstAt : 0;
-      session.out += chunks;
-      session.outMs += ms;
-      session.estimated = true;
-      turn.meta = { out: chunks, outRate: chunks > 1 && ms ? speed(chunks - 1, ms) : "", estimated: true, stopped: true };
-      const asked = Math.ceil((turns.at(-1)?.text.length ?? 0) / 4);
-      turn.ctx = { n: (before?.ctx.n ?? 0) + asked + chunks, approx: true };
+      recordStopped(turn, lastAt !== null && firstAt !== null ? lastAt - firstAt : 0);
     }
     addAssistantFooter(turn);
     turns.push(turn);
@@ -994,9 +1225,7 @@ function send(text) {
     const last = turns.pop();
     last.node.remove();
   }
-  undoNotice?.remove();
-  undoNotice = null;
-  welcome.remove();
+  $("history-undo").hidden = true;
   addUserTurn(text);
   saveConversation();
   generate();
@@ -1018,37 +1247,47 @@ function editLast() {
   updateAction();
   refreshActions();
   renderContext();
-  if (!turns.length) log.append(welcome);
+  updateEmpty();
   saveConversation();
   input.focus();
 }
 
-// Starting over can't be confirmed in advance without nagging, so it can be undone instead.
 function newChat() {
-  runId += 1;
-  controller?.abort();
-  setBusy(false);
-  const previous = turns.length ? snapshot() : null;
+  leaveChat();
+  setCurrent(null);
   failed = null;
   turns = [];
-  log.replaceChildren(welcome);
+  log.replaceChildren();
+  updateEmpty();
   resetSession();
   renderContext();
-  saveConversation();
-  undoNotice = null;
-  if (previous) {
-    undoNotice = el("div", "notice neutral");
-    undoNotice.setAttribute("role", "status");
-    undoNotice.append(el("span", "", "Started a new chat."), noticeButton("Undo", () => {
-      restore(previous);
-      saveConversation();
-      input.focus();
-    }));
-    log.prepend(undoNotice);
-  }
+  renderHistory();
   following = true;
   updateJump();
+  showDrawer(false);
   input.focus();
+}
+
+// The chat list: a column that can be hidden on a wide screen, a drawer on a narrow one.
+const wide = matchMedia("(min-width: 860px)");
+const SIDEBAR_KEY = "rli-sidebar-hidden";
+
+function showDrawer(open) {
+  const modal = open && !wide.matches;
+  document.body.classList.toggle("side-open", modal);
+  $("app").inert = modal;
+}
+
+function showSidebar(open) {
+  if (wide.matches) {
+    document.body.classList.toggle("side-hidden", !open);
+    try {
+      localStorage.setItem(SIDEBAR_KEY, open ? "" : "1");
+    } catch { /* unavailable: shown again next time */ }
+  } else {
+    showDrawer(open);
+  }
+  $(open ? "close-sidebar" : "open-sidebar").focus();
 }
 
 function autoGrow() {
@@ -1083,13 +1322,14 @@ function updateStarters() {
 
 async function connect() {
   setReady(false);
-  $("model").textContent = "connecting…";
+  $("status").textContent = "connecting…";
   try {
     const response = await fetch("v1/models", { headers: authHeaders() });
     if (response.status === 401) {
       // Reachable, but locked until the visitor signs in or enters the API key.
       signInAgain();
-      $("model").textContent = googleSignIn ? "Sign in to start" : "API key needed: see Settings";
+      $("status").textContent = googleSignIn ? "Sign in to start" : "API key needed: Settings, Advanced";
+      if (!googleSignIn) $("advanced").open = true;
       $("offline").hidden = true;
       setReady(true);
       return;
@@ -1097,11 +1337,11 @@ async function connect() {
     if (!response.ok) throw new Error(`status ${response.status}`);
     const model = (await response.json()).data[0];
     $("model").textContent = model.id;
-    $("model").title = model.id;
+    $("status").textContent = "";
     maxCtx = model.max_model_len ?? 0;
     setReady(true);
   } catch {
-    $("model").textContent = "offline";
+    $("status").textContent = "offline";
   }
   $("offline").hidden = ready;
   renderContext();
@@ -1114,7 +1354,7 @@ function setSignInNeeded(on) {
   signInNeeded = on;
   $("signin-card").hidden = !on;
   input.disabled = on;
-  input.placeholder = on ? "Sign in to start chatting" : "Message";
+  input.placeholder = on ? "Sign in to start chatting" : `Message ${document.title}`;
   updateStarters();
   updateAction();
   if (!on) input.focus();
@@ -1193,13 +1433,27 @@ input.addEventListener("keydown", (e) => {
   }
 });
 for (const b of starters) {
-  b.addEventListener("click", () => send(b.textContent));
+  b.addEventListener("click", () => send(b.dataset.prompt));
 }
 $("new").addEventListener("click", newChat);
+$("side-new").addEventListener("click", newChat);
+$("open-sidebar").addEventListener("click", () => showSidebar(true));
+$("close-sidebar").addEventListener("click", () => showSidebar(false));
+$("backdrop").addEventListener("click", () => showSidebar(false));
+$("sidebar").addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !wide.matches) showSidebar(false);
+});
+wide.addEventListener("change", () => showDrawer(false));
+// Another tab saved or deleted a chat.
+addEventListener("storage", (e) => {
+  if (!e.key?.startsWith(CHAT_PREFIX)) return;
+  loadChats();
+  renderHistory();
+});
 $("jump").addEventListener("click", toEnd);
 $("reconnect").addEventListener("click", connect);
 $("api-key").addEventListener("change", connect);
-$("open-settings").addEventListener("click", () => $("settings-dialog").showModal());
+$("side-settings").addEventListener("click", () => $("settings-dialog").showModal());
 $("close-settings").addEventListener("click", () => $("settings-dialog").close());
 // Clicking the backdrop lands on the dialog element itself; its padding is too small to mistake.
 $("settings-dialog").addEventListener("click", (e) => {
@@ -1212,6 +1466,7 @@ $("settings").addEventListener("change", (e) => {
     tidyNumber(id);
     saveSettings();
   }
+  if (id === "theme") applyTheme();
   if (id in FLAGS) applyView();
 });
 $("settings").addEventListener("submit", (e) => e.preventDefault());
@@ -1219,14 +1474,19 @@ $("reset").addEventListener("click", () => {
   for (const [id, value] of Object.entries(DEFAULTS)) $(id).value = value;
   for (const [id, value] of Object.entries(FLAGS)) $(id).checked = value;
   saveSettings();
+  applyTheme();
   applyView();
 });
 
+try {
+  document.body.classList.toggle("side-hidden", localStorage.getItem(SIDEBAR_KEY) === "1");
+} catch { /* unavailable: shown */ }
 loadSettings();
 applyView();
 renderSession();
 setBusy(false);
-loadConversation();
+loadChats();
+loadCurrent();
 fetch("auth/config")
   .then((r) => r.json())
   .then((c) => { if (c.google_client_id) setUpGoogle(c.google_client_id); })

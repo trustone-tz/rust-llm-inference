@@ -31,11 +31,24 @@ fn start_with(model: &str, ctx: usize) -> Server {
     start_args(model, ctx, &[])
 }
 
+fn start_env(env: &[(&str, &str)]) -> Server {
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../models/tests/fixtures/tiny_mixtral.gguf"
+    );
+    spawn(model, 128, &[], env)
+}
+
 fn start_args(model: &str, ctx: usize, extra: &[&str]) -> Server {
+    spawn(model, ctx, extra, &[])
+}
+
+fn spawn(model: &str, ctx: usize, extra: &[&str], env: &[(&str, &str)]) -> Server {
     let ctx = ctx.to_string();
     let mut child = Command::new(env!("CARGO_BIN_EXE_rli-server"))
         .args(["-m", model, "--port", "0", "--ctx", &ctx])
         .args(extra)
+        .envs(env.iter().copied())
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn server");
@@ -287,7 +300,23 @@ fn root_serves_the_chat_page() {
     let (head, body) = resp.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
     assert!(head.contains("Content-Type: text/html"), "{head}");
-    assert!(body.contains("<title>rli chat</title>"));
+    assert!(body.contains("<title>rli</title>"));
+    assert!(!body.contains("@@"), "unfilled placeholder");
+}
+
+#[test]
+fn chat_page_takes_the_brand_name_logo_and_icon() {
+    let dir = std::env::temp_dir().join(format!("rli-brand-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("name.txt"), "A<b\n").unwrap();
+    std::fs::write(dir.join("logo.svg"), "<svg id=\"brand\"></svg>").unwrap();
+    std::fs::write(dir.join("icon.svg"), "<svg/>").unwrap();
+    let srv = start_env(&[("RLI_CHAT_BRAND", dir.to_str().unwrap())]);
+    let (_, body) = request(&srv.addr, "GET", "/", None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(body.contains("<title>A&lt;b</title>"));
+    assert!(body.contains("<svg id=\"brand\"></svg>"));
+    assert!(body.contains("data:image/svg+xml,%3Csvg%2F%3E"));
 }
 
 #[test]

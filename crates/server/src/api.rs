@@ -21,6 +21,7 @@ pub struct App {
     /// The session's context size, so requests can be validated while another one generates.
     pub max_ctx: usize,
     pub auth: Auth,
+    pub chat_page: String,
 }
 
 /// What `/v1/*` accepts as `Authorization: Bearer <credential>`; with nothing set the API is open.
@@ -57,6 +58,40 @@ impl App {
 }
 
 const CHAT_PAGE: &str = include_str!("chat.html");
+
+/// The chat page under its own name, or under the brand in `dir`: `name.txt`, `logo.svg` and
+/// `icon.svg`. The operator's files are trusted: the logo is inlined as markup.
+pub fn chat_page(dir: Option<&str>) -> Result<String, String> {
+    let Some(dir) = dir else {
+        return Ok(fill_page("rli", "rli", ""));
+    };
+    let read = |file| {
+        let path = std::path::Path::new(dir).join(file);
+        std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let name = read("name.txt")?
+        .trim()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;");
+    let icon: String = read("icon.svg")?
+        .bytes()
+        .map(|b| match b {
+            b if b.is_ascii_alphanumeric() => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect();
+    let icon =
+        format!(r#"<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{icon}">"#);
+    Ok(fill_page(&name, &read("logo.svg")?, &icon))
+}
+
+fn fill_page(name: &str, logo: &str, icon: &str) -> String {
+    CHAT_PAGE
+        .replace("@@NAME@@", name)
+        .replace("@@LOGO@@", logo)
+        .replace("@@ICON@@", icon)
+}
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -376,7 +411,7 @@ pub fn handle(
         return http::respond(w, 401, json_ct, &error_body(msg));
     }
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") => http::respond(w, 200, "text/html; charset=utf-8", CHAT_PAGE.as_bytes()),
+        ("GET", "/") => http::respond(w, 200, "text/html; charset=utf-8", app.chat_page.as_bytes()),
         // Cloud Run's front end keeps /healthz to itself, so outside callers check /livez.
         ("GET", "/healthz" | "/livez") => http::respond(w, 200, "text/plain", b"ok"),
         // What the page needs to offer sign-in; the client ID is public by design.
@@ -825,6 +860,7 @@ mod tests {
             session: Mutex::new(session),
             engine,
             auth: Auth::default(),
+            chat_page: String::new(),
         }
     }
 
