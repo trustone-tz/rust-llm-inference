@@ -79,7 +79,11 @@
   .body > :last-child { margin-bottom: 0; }
   .body p { margin: 0 0 10px; white-space: pre-wrap; }
   .body ul, .body ol { margin: 0 0 10px; padding-left: 24px; }
-  .body li.nested { margin-left: 20px; }
+  .body li > ul, .body li > ol { margin: 2px 0 0; }
+  .table { margin: 0 0 10px; overflow-x: auto; }
+  .table table { border-collapse: collapse; font-size: 14px; }
+  .table th, .table td { border: 1px solid var(--line); padding: 6px 10px; vertical-align: top; }
+  .table th { background: var(--surface); font-weight: 600; }
   .body h3, .body h4, .body h5, .body h6 { margin: 14px 0 6px; line-height: 1.3; }
   .body h3 { font-size: 18px; } .body h4 { font-size: 16px; } .body h5, .body h6 { font-size: 15px; }
   .body blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--muted); }
@@ -103,8 +107,10 @@
     .turn.user:hover .footer .tool, .turn.user:focus-within .footer .tool { opacity: 1; }
   }
   .notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--error); font-size: 14px; }
+  .notice.neutral { color: var(--muted); }
   .notice button { min-height: var(--target); padding: 0 12px; background: none; color: inherit;
     border: 1px solid currentColor; border-radius: 8px; font-size: 13px; }
+  #offline { max-width: var(--column); margin: 0 auto 8px; }
   .typing { display: inline-flex; gap: 4px; padding: 8px 0; }
   .typing i { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); animation: pulse 1.2s infinite ease-in-out; }
   .typing i:nth-child(2) { animation-delay: .2s; } .typing i:nth-child(3) { animation-delay: .4s; }
@@ -126,7 +132,11 @@
   #action { display: inline-flex; align-items: center; justify-content: center; flex: none;
     width: var(--target); height: var(--target); border: 0; border-radius: 50%;
     background: var(--accent); color: var(--on-accent); }
-  #hint { max-width: var(--column); margin: 4px auto 0; text-align: center; color: var(--muted); font-size: 12px; }
+  #below { display: flex; justify-content: space-between; gap: 12px; max-width: var(--column); margin: 4px auto 0;
+    padding: 0 4px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  #hint { margin: 0; }
+  #context { margin-left: auto; white-space: nowrap; }
+  #context.warn { color: var(--error); }
   @media (pointer: coarse) { #hint { display: none; } }
 
   /* Settings */
@@ -138,7 +148,9 @@
   #settings { display: flex; flex-direction: column; gap: 14px; }
   #settings label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; font-weight: 500; }
   #settings small { color: var(--muted); font-weight: 400; font-size: 12px; }
-  #settings input, #settings textarea { width: 100%; padding: 8px 10px; background: var(--bg);
+  #settings label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 400; }
+  #settings label.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+  #settings input:not([type="checkbox"]), #settings textarea { width: 100%; padding: 8px 10px; background: var(--bg);
     border: 1px solid var(--line); border-radius: 8px; resize: vertical; font-weight: 400; }
   #reset { align-self: flex-start; min-height: var(--target); padding: 0 12px; background: none;
     border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
@@ -149,7 +161,6 @@
 <svg hidden aria-hidden="true">
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
-  <symbol id="i-raw" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5M16 7l5 5-5 5"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
@@ -164,32 +175,38 @@
   <div class="bar">
     <h1>rli chat</h1>
     <span id="model">connecting…</span>
-    <button id="raw" class="tool" type="button" aria-pressed="false" aria-label="Show raw output" title="Show raw output"><svg class="icon" aria-hidden="true"><use href="#i-raw"/></svg></button>
     <button id="open-settings" class="tool" type="button" aria-label="Settings" title="Settings"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
     <button id="new" class="tool" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>New chat</button>
   </div>
-  <div id="session" aria-label="Session token totals">
+  <div id="session" aria-label="Session token totals" hidden>
     <span title="Prompt tokens evaluated this session, tokens reused from the cache, and evaluation speed"><b>IN</b> <span id="session-in">0 tok · 0 cached</span></span>
     <span title="Tokens generated this session, and generation speed"><b>OUT</b> <span id="session-out">0 tok</span></span>
   </div>
 </header>
 
 <main id="scroller">
-  <div id="log" role="log" aria-label="Conversation">
+  <!-- Not live: a reply rebuilt every frame would be read over and over. #announce reads it once. -->
+  <div id="log" role="log" aria-live="off" aria-label="Conversation">
     <div id="welcome">
       <h2>What would you like to try?</h2>
       <div id="starters">
-        <button type="button">Explain how a KV cache speeds up LLM inference.</button>
-        <button type="button">Write a Rust function that reverses a string.</button>
-        <button type="button">Give me three tips for writing clear commit messages.</button>
-        <button type="button">Count from 1 to 20, separated by commas.</button>
+        <button type="button">Explain how a rainbow forms, in simple terms.</button>
+        <button type="button">Summarize the story of Romeo and Juliet in three sentences.</button>
+        <button type="button">Write a short poem about the ocean at night.</button>
+        <button type="button">Give me three tips for learning a new language.</button>
       </div>
     </div>
   </div>
   <button id="jump" type="button" aria-label="Jump to latest" title="Jump to latest" hidden><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
 </main>
 
+<div id="announce" class="visually-hidden" role="status"></div>
+
 <div id="composer-wrap">
+  <div id="offline" class="notice" role="alert" hidden>
+    <span>Can't reach the server.</span>
+    <button id="reconnect" type="button">Try again</button>
+  </div>
   <div id="signin-card" hidden>
     <p><strong>Sign in with Google to start chatting.</strong> Any Google account works.</p>
     <div id="signin-button"></div>
@@ -198,7 +215,10 @@
     <textarea id="input" rows="1" aria-label="Message" placeholder="Message"></textarea>
     <button id="action" type="submit" aria-label="Send" title="Send" disabled><svg class="icon" aria-hidden="true"><use id="action-icon" href="#i-send"/></svg></button>
   </form>
-  <p id="hint">Enter to send · Shift+Enter for a new line</p>
+  <div id="below">
+    <p id="hint"></p>
+    <span id="context" title="How much of the model's context this conversation uses" hidden></span>
+  </div>
 </div>
 
 <dialog id="settings-dialog" aria-labelledby="settings-title">
@@ -213,10 +233,11 @@
     </label>
     <label>Temperature
       <input id="temperature" type="number" min="0" max="2" step="0.1">
-      <small>0 always picks the likeliest token.</small>
+      <small>0 to 2; 0 always picks the likeliest token. Empty restores 0.7.</small>
     </label>
     <label>Max tokens
       <input id="max-tokens" type="number" min="1" step="1">
+      <small>Empty lets a reply run to the end of the context.</small>
     </label>
     <label>Seed
       <input id="seed" type="number" min="0" step="1">
@@ -230,6 +251,8 @@
       <input id="api-key" type="password" autocomplete="off">
       <small>Only for a server started with RLI_API_KEY. Kept in this browser.</small>
     </label>
+    <label class="check"><input id="raw-output" type="checkbox">Show raw output, without Markdown</label>
+    <label class="check"><input id="details" type="checkbox">Show token counts and speeds</label>
     <button id="reset" type="button">Restore defaults</button>
   </form>
 </dialog>
@@ -240,7 +263,8 @@ const $ = (id) => document.getElementById(id);
 const scroller = $("scroller");
 const log = $("log");
 const welcome = $("welcome");
-const input = $("input");
+// Kept here: the welcome screen, starters included, leaves the page once a chat begins.
+const starters = [...welcome.querySelectorAll("#starters button")];
 // Credentials: a Google ID token when the server offers sign-in, otherwise the API key from
 // Settings. The token is kept in localStorage until it expires (an hour), so a reload stays
 // signed in; Google issues a fresh one after that.
@@ -248,6 +272,7 @@ const TOKEN_KEY = "rli-google-id-token";
 let idToken = null;
 let googleSignIn = false;
 let signInNeeded = false;
+const input = $("input");
 
 // Model output is untrusted. It reaches the page only through text nodes and textContent; this
 // file never parses a string as HTML, and the only markup it builds comes from fixed tag names.
@@ -278,10 +303,17 @@ function toolButton(name, label, onClick) {
   return b;
 }
 
+function noticeButton(label, onClick) {
+  const b = el("button", "", label);
+  b.type = "button";
+  b.addEventListener("click", onClick);
+  return b;
+}
+
 // Settings: this viewer's preferences, so a blocked or empty store just means the defaults.
 const DEFAULTS = { system: "", temperature: "0.7", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
+const FLAGS = { "raw-output": false, details: false };
 const STORE_KEY = "rli-chat-settings";
-let rawOutput = false;
 
 function loadSettings() {
   let saved = {};
@@ -289,15 +321,37 @@ function loadSettings() {
     saved = JSON.parse(localStorage.getItem(STORE_KEY)) ?? {};
   } catch { /* unavailable or corrupt: use the defaults */ }
   for (const [id, value] of Object.entries(DEFAULTS)) $(id).value = saved[id] ?? value;
-  setRaw(saved.raw === true);
+  // "raw" is what the raw-output switch was saved as when it sat in the header.
+  $("raw-output").checked = saved["raw-output"] ?? saved.raw === true;
+  $("details").checked = saved.details === true;
 }
 
 function saveSettings() {
-  const values = { raw: rawOutput };
+  const values = {};
   for (const id of Object.keys(DEFAULTS)) values[id] = $(id).value;
+  for (const id of Object.keys(FLAGS)) values[id] = $(id).checked;
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(values));
   } catch { /* unavailable: settings last until the page closes */ }
+}
+
+const rawOutput = () => $("raw-output").checked;
+const showDetails = () => $("details").checked;
+
+// An empty or invalid number field means its default, never 0 by accident: Number("") is 0, and
+// a temperature of 0 would quietly make every reply the same.
+function numberSetting(id) {
+  const text = $(id).value.trim();
+  const n = Number(text);
+  if (id === "temperature") {
+    return text === "" || !Number.isFinite(n) ? Number(DEFAULTS.temperature) : Math.min(2, Math.max(0, n));
+  }
+  return text === "" || !Number.isInteger(n) || n < (id === "seed" ? 0 : 1) ? undefined : n;
+}
+
+function tidyNumber(id) {
+  const value = numberSetting(id);
+  $(id).value = value === undefined ? "" : String(value);
 }
 
 // Markdown: the small subset models mostly write. Links are left as text, so a reply can't
@@ -330,9 +384,84 @@ const HEADING = /^(#{1,6})\s+(.*)$/;
 const RULE = /^\s*([-*_])\1{2,}\s*$/;
 const QUOTE = /^>\s?(.*)$/;
 const ITEM = /^(\s*)([-*+]|\d+\.)\s+(.*)$/;
+const TABLE_SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$/;
 
-function isBlockStart(line) {
-  return FENCE.test(line) || HEADING.test(line) || RULE.test(line) || QUOTE.test(line) || ITEM.test(line);
+const isTableStart = (lines, i) => lines[i].includes("|") && TABLE_SEP.test(lines[i + 1] ?? "");
+
+function isBlockStart(lines, i) {
+  const line = lines[i];
+  return FENCE.test(line) || HEADING.test(line) || RULE.test(line) || QUOTE.test(line) || ITEM.test(line)
+    || isTableStart(lines, i);
+}
+
+function tableCells(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|")) s = s.slice(0, -1);
+  return s.split("|").map((c) => c.trim());
+}
+
+// A header row, a separator row (whose colons set each column's alignment), then body rows.
+function parseTable(lines, i) {
+  const align = tableCells(lines[i + 1]).map((c) =>
+    c.endsWith(":") ? (c.startsWith(":") ? "center" : "right") : c.startsWith(":") ? "left" : "");
+  const row = (line, tag) => {
+    const tr = el("tr");
+    tableCells(line).forEach((text, k) => {
+      const cell = el(tag);
+      if (align[k]) cell.style.textAlign = align[k];
+      appendInline(cell, text);
+      tr.append(cell);
+    });
+    return tr;
+  };
+  const head = el("thead");
+  head.append(row(lines[i], "th"));
+  const body = el("tbody");
+  i += 2;
+  while (i < lines.length && lines[i].trim() && lines[i].includes("|")) body.append(row(lines[i++], "td"));
+  const table = el("table");
+  table.append(head, body);
+  const wrap = el("div", "table");
+  wrap.append(table);
+  return [wrap, i];
+}
+
+// A list and the lists nested in it: a deeper-indented item opens a sublist inside the item
+// before it, of either kind; a shallower one ends this list.
+function parseList(lines, i) {
+  const first = lines[i].match(ITEM);
+  const indent = first[1].length;
+  const ordered = /\d/.test(first[2]);
+  const list = el(ordered ? "ol" : "ul");
+  if (ordered) list.start = parseInt(first[2], 10);
+  while (i < lines.length) {
+    const item = lines[i].match(ITEM);
+    if (item) {
+      const depth = item[1].length;
+      if (depth < indent) break;
+      if (depth > indent) {
+        const [sub, next] = parseList(lines, i);
+        list.lastChild.append(sub);
+        i = next;
+        continue;
+      }
+      if (/\d/.test(item[2]) !== ordered) break;
+      const li = el("li");
+      appendInline(li, item[3]);
+      list.append(li);
+      i += 1;
+    } else if (lines[i].trim() && /^\s+/.test(lines[i])) {
+      list.lastChild.append(" ");
+      appendInline(list.lastChild, lines[i].trim());
+      i += 1;
+    } else if (!lines[i].trim() && ((lines[i + 1] ?? "").match(ITEM)?.[1].length ?? -1) >= indent) {
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return [list, i];
 }
 
 function renderMarkdown(text) {
@@ -351,6 +480,10 @@ function renderMarkdown(text) {
       while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) code.push(lines[i++]);
       i += 1;
       out.append(codeBlock(m[1].trim(), code.join("\n")));
+    } else if (isTableStart(lines, i)) {
+      const [table, next] = parseTable(lines, i);
+      out.append(table);
+      i = next;
     } else if ((m = line.match(HEADING))) {
       const h = el(`h${Math.min(m[1].length + 2, 6)}`);
       appendInline(h, m[2]);
@@ -365,31 +498,13 @@ function renderMarkdown(text) {
       while (i < lines.length && (m = lines[i].match(QUOTE))) { quoted.push(m[1]); i += 1; }
       quote.append(renderMarkdown(quoted.join("\n")));
       out.append(quote);
-    } else if ((m = line.match(ITEM))) {
-      const ordered = /\d/.test(m[2]);
-      const list = el(ordered ? "ol" : "ul");
-      if (ordered) list.start = parseInt(m[2], 10);
-      while (i < lines.length) {
-        const item = lines[i].match(ITEM);
-        if (item && /\d/.test(item[2]) === ordered) {
-          const li = el("li", item[1].length >= 2 ? "nested" : "");
-          appendInline(li, item[3]);
-          list.append(li);
-          i += 1;
-        } else if (!item && lines[i].trim() && /^\s+/.test(lines[i]) && list.lastChild) {
-          list.lastChild.append(" ");
-          appendInline(list.lastChild, lines[i].trim());
-          i += 1;
-        } else if (!lines[i].trim() && (lines[i + 1] ?? "").match(ITEM)) {
-          i += 1;
-        } else {
-          break;
-        }
-      }
+    } else if (ITEM.test(line)) {
+      const [list, next] = parseList(lines, i);
       out.append(list);
+      i = next;
     } else {
       const para = [];
-      while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) para.push(lines[i++]);
+      while (i < lines.length && lines[i].trim() && !isBlockStart(lines, i)) para.push(lines[i++]);
       const p = el("p");
       appendInline(p, para.join("\n"));
       out.append(p);
@@ -410,8 +525,8 @@ function splitThinking(text) {
 
 function renderBody(turn) {
   const body = turn.body;
-  body.classList.toggle("raw", rawOutput);
-  if (rawOutput) {
+  body.classList.toggle("raw", rawOutput());
+  if (rawOutput()) {
     body.textContent = turn.text;
     return;
   }
@@ -430,11 +545,15 @@ function renderBody(turn) {
   body.replaceChildren(...nodes);
 }
 
-function setRaw(on) {
-  rawOutput = on;
-  const button = $("raw");
-  button.setAttribute("aria-pressed", String(on));
-  for (const turn of turns) if (turn.role === "assistant") renderBody(turn);
+// Raw output and token details change how every reply already on the page looks.
+function applyView() {
+  $("session").hidden = !showDetails();
+  for (const turn of turns) {
+    if (turn.role !== "assistant") continue;
+    renderBody(turn);
+    renderStats(turn);
+  }
+  afterContent();
 }
 
 // Copy. Clipboard access needs a secure context, which a server on a LAN address isn't.
@@ -466,6 +585,14 @@ function copyButton(getText, label) {
     }, 1500);
   });
   return b;
+}
+
+// Screen readers: the conversation isn't a live region, since a streaming reply is rebuilt every
+// frame. This reads a finished reply once. Clearing first makes even a repeated text count as new.
+function announce(text) {
+  const status = $("announce");
+  status.textContent = "";
+  requestAnimationFrame(() => { status.textContent = text; });
 }
 
 // Scrolling: follow new text unless the reader has scrolled up.
@@ -508,11 +635,48 @@ function resetSession() {
   renderSession();
 }
 
+// One reply's numbers, kept as data: the footer shows the speed and anything unusual about how
+// the reply ended, or everything with "Show token counts and speeds" on; its tooltip, everything.
+function statsText(meta, full) {
+  const mark = meta.estimated ? "≈" : "";
+  const parts = [];
+  if (full && meta.in !== undefined) {
+    parts.push(`IN ${count(meta.in)} tok (${count(meta.cached)} cached)${meta.inRate ? ` · ${meta.inRate}` : ""}`);
+  }
+  if (full) parts.push(`OUT ${mark}${count(meta.out)} tok${meta.outRate ? ` · ${mark}${meta.outRate}` : ""}`);
+  else if (meta.outRate) parts.push(`${mark}${meta.outRate}`);
+  if (full && meta.first) parts.push(`first token ${meta.first}s`);
+  if (meta.stopped) parts.push("stopped by you");
+  else if (meta.finish === "length") parts.push("cut off at the length limit");
+  return parts.join(" · ");
+}
+
+function renderStats(turn) {
+  if (!turn.stats || !turn.meta) return;
+  turn.stats.textContent = statsText(turn.meta, showDetails());
+  turn.stats.title = statsText(turn.meta, true);
+}
+
+// Context: how much of the model's window the conversation fills, from the newest turn that
+// knows its size (a reply's prompt plus its own tokens).
+let maxCtx = 0;
+function renderContext() {
+  const meter = $("context");
+  const known = turns.findLast((t) => t.ctx);
+  meter.hidden = !maxCtx || !known;
+  if (meter.hidden) return;
+  const share = known.ctx.n / maxCtx;
+  meter.classList.toggle("warn", share >= 0.8);
+  meter.textContent = `${known.ctx.approx ? "≈" : ""}${count(known.ctx.n)} / ${count(maxCtx)} tokens`
+    + (share >= 1 ? " · full, start a new chat" : share >= 0.8 ? " · long chat, start a new one soon" : "");
+}
+
 // The conversation: `turns` is what the model is sent, in order.
 let turns = [];
 let failed = null; // { notice, partial }: the last turn got no usable reply.
 let controller = null;
 let runId = 0;
+let undoNotice = null;
 
 function addUserTurn(text) {
   const turn = { role: "user", text, node: el("div", "turn user") };
@@ -529,7 +693,7 @@ function newAssistantTurn() {
   const turn = { role: "assistant", text: "", node: el("div", "turn") };
   turn.body = el("div", "body");
   const typing = el("div", "typing");
-  typing.setAttribute("aria-label", "Generating");
+  typing.setAttribute("aria-hidden", "true");
   typing.append(el("i"), el("i"), el("i"));
   turn.body.append(typing);
   turn.node.append(turn.body);
@@ -537,12 +701,13 @@ function newAssistantTurn() {
   return turn;
 }
 
-function addAssistantFooter(turn, stats) {
+function addAssistantFooter(turn) {
   turn.footer = el("div", "footer");
   turn.regenerate = toolButton("retry", "Regenerate", () => regenerate());
-  turn.footer.append(copyButton(() => turn.text, "Copy reply"), turn.regenerate);
-  if (stats) turn.footer.append(el("span", "stats", stats));
+  turn.stats = el("span", "stats");
+  turn.footer.append(copyButton(() => turn.text, "Copy reply"), turn.regenerate, turn.stats);
   turn.node.append(turn.footer);
+  renderStats(turn);
 }
 
 // Only the newest exchange can be changed, and not while a reply is being written.
@@ -555,19 +720,76 @@ function refreshActions() {
   }
 }
 
+// Saved in this browser, so a reload or a closed tab doesn't lose the conversation.
+const CHAT_KEY = "rli-chat-conversation";
+
+function snapshot() {
+  return {
+    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx })),
+    session: { ...session },
+  };
+}
+
+function saveConversation() {
+  try {
+    localStorage.setItem(CHAT_KEY, JSON.stringify(snapshot()));
+  } catch { /* unavailable or full: the conversation lasts until the page closes */ }
+}
+
+function restore(data) {
+  turns = [];
+  failed = null;
+  undoNotice = null;
+  log.replaceChildren();
+  for (const t of data.turns) {
+    if (t.role === "user") {
+      addUserTurn(t.text);
+      turns.at(-1).ctx = t.ctx;
+      continue;
+    }
+    const turn = newAssistantTurn();
+    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx });
+    renderBody(turn);
+    addAssistantFooter(turn);
+    turns.push(turn);
+  }
+  if (!turns.length) log.append(welcome);
+  Object.assign(session, data.session);
+  renderSession();
+  // The last question has no reply: the conversation outgrew the context, or the page was
+  // closed while the reply was being written.
+  const last = turns.at(-1);
+  if (last?.ctx?.max) showTooLong(last.ctx.n, last.ctx.max);
+  else if (last?.role === "user") showFailure("The reply didn't finish.", null);
+  refreshActions();
+  renderContext();
+  toEnd();
+}
+
+function loadConversation() {
+  try {
+    const data = JSON.parse(localStorage.getItem(CHAT_KEY));
+    if (Array.isArray(data?.turns)) restore(data);
+  } catch { /* unavailable or corrupt: start empty */ }
+}
+
+const HINT = "Enter to send · Shift+Enter for a new line";
+const HINT_BUSY = "Enter sends once this reply finishes · Stop ends it now";
+
 function setBusy(busy, currentController = null) {
   controller = busy ? currentController : null;
   const action = $("action");
   action.setAttribute("aria-label", busy ? "Stop" : "Send");
   action.title = busy ? "Stop" : "Send";
   $("action-icon").setAttribute("href", busy ? "#i-stop" : "#i-send");
+  $("hint").textContent = busy ? HINT_BUSY : HINT;
   log.setAttribute("aria-busy", String(busy));
   updateAction();
   refreshActions();
 }
 
 function updateAction() {
-  $("action").disabled = controller === null && (signInNeeded || !input.value.trim());
+  $("action").disabled = controller === null && (!ready || signInNeeded || !input.value.trim());
 }
 
 function requestBody() {
@@ -578,10 +800,12 @@ function requestBody() {
     messages,
     stream: true,
     stream_options: { include_usage: true },
-    temperature: Number($("temperature").value),
+    temperature: numberSetting("temperature"),
   };
-  if ($("max-tokens").value !== "") body.max_tokens = Number($("max-tokens").value);
-  if ($("seed").value !== "") body.seed = Number($("seed").value);
+  const maxTokens = numberSetting("max-tokens");
+  if (maxTokens !== undefined) body.max_tokens = maxTokens;
+  const seed = numberSetting("seed");
+  if (seed !== undefined) body.seed = seed;
   const stop = $("stop").value.split("\n").filter((s) => s !== "");
   if (stop.length) body.stop = stop;
   return body;
@@ -604,18 +828,31 @@ async function readEvents(response, onEvent) {
   }
 }
 
-function showFailure(message, partial) {
-  const notice = el("div", "notice");
-  notice.setAttribute("role", "alert");
-  const retry = el("button", "", "Retry");
-  retry.type = "button";
-  retry.addEventListener("click", () => {
+// `neutral` is for an outcome the reader chose, such as stopping, which isn't an error.
+function showFailure(message, partial, neutral = false) {
+  const notice = el("div", neutral ? "notice neutral" : "notice");
+  notice.setAttribute("role", neutral ? "status" : "alert");
+  notice.append(el("span", "", message), noticeButton("Retry", () => {
     clearFailure();
     generate();
-  });
-  notice.append(el("span", "", message), retry);
+  }));
   log.append(notice);
   failed = { notice, partial };
+}
+
+// The server refuses a prompt that fills the context; retrying can't help, so offer the ways out.
+function showTooLong(n, max) {
+  const notice = el("div", "notice");
+  notice.setAttribute("role", "alert");
+  notice.append(
+    el("span", "", `This conversation (${count(n)} tokens) no longer fits the model's ${count(max)}-token context.`),
+    noticeButton("New chat", () => newChat()),
+    noticeButton("Edit last message", () => editLast()),
+  );
+  log.append(notice);
+  failed = { notice, partial: null };
+  turns.at(-1).ctx = { n, approx: false, max };
+  renderContext();
 }
 
 function clearFailure() {
@@ -631,6 +868,7 @@ async function generate() {
   const abort = new AbortController();
   setBusy(true, abort);
   toEnd();
+  announce("Writing a reply…");
 
   const started = performance.now();
   let firstAt = null;
@@ -660,7 +898,9 @@ async function generate() {
     if (!response.ok) {
       if (response.status === 401) signInAgain();
       const v = await response.json().catch(() => null);
-      throw new Error(v?.error?.message ?? `The server answered ${response.status}.`);
+      const message = v?.error?.message ?? `The server answered ${response.status}.`;
+      const full = message.match(/^prompt is (\d+) tokens; context size is (\d+)/);
+      throw Object.assign(new Error(message), { tooLong: full && [Number(full[1]), Number(full[2])] });
     }
     await readEvents(response, (data) => {
       if (run !== runId) return;
@@ -682,7 +922,7 @@ async function generate() {
     if (!done) throw new Error("The connection ended before the reply finished.");
   } catch (e) {
     if (e.name === "AbortError") stopped = true;
-    else failure = e.message;
+    else failure = e;
   }
   if (frame) cancelAnimationFrame(frame);
   // New chat took over while this was running: its page is no longer this reply's to change.
@@ -693,8 +933,19 @@ async function generate() {
   if (failure || (stopped && !hasText)) {
     setBusy(false);
     if (!hasText) turn.node.remove();
-    showFailure(failure ?? "Stopped before any reply arrived.", hasText ? turn.node : null);
+    if (failure?.tooLong) {
+      showTooLong(...failure.tooLong);
+    } else if (failure instanceof TypeError) {
+      // fetch's own failure: the server is gone, so its message ("Failed to fetch") says little.
+      showFailure("Lost the connection to the server.", hasText ? turn.node : null);
+      connect();
+    } else if (failure) {
+      showFailure(failure.message, hasText ? turn.node : null);
+    } else {
+      showFailure("Stopped before the reply started.", null, true);
+    }
   } else {
+    const before = turns.findLast((t) => t.ctx);
     if (usage && timings) {
       const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
       session.evaluated += timings.prompt_n;
@@ -702,26 +953,35 @@ async function generate() {
       session.promptMs += timings.prompt_ms;
       session.out += usage.completion_tokens;
       session.outMs += timings.predicted_ms;
-      const parts = [
-        `IN ${count(usage.prompt_tokens)} tok (${count(cached)} cached) · ${speed(timings.prompt_n, timings.prompt_ms)}`,
-        `OUT ${count(usage.completion_tokens)} tok · ${speed(usage.completion_tokens, timings.predicted_ms)}`,
-      ];
-      if (firstAt !== null) parts.push(`first token ${((firstAt - started) / 1000).toFixed(2)}s`);
-      parts.push(`finish: ${finish}`);
-      addAssistantFooter(turn, parts.join(" · "));
+      turn.meta = {
+        in: usage.prompt_tokens,
+        cached,
+        inRate: speed(timings.prompt_n, timings.prompt_ms),
+        out: usage.completion_tokens,
+        outRate: speed(usage.completion_tokens, timings.predicted_ms),
+        first: firstAt !== null ? ((firstAt - started) / 1000).toFixed(2) : null,
+        finish,
+      };
+      turn.ctx = { n: usage.prompt_tokens + usage.completion_tokens, approx: false };
     } else {
       // A stopped reply closes the connection, so the server can't report it. Text chunks are
-      // about one token each; the prompt's numbers are unknown.
+      // about one token each, and a message about one per 4 characters.
       const ms = lastAt !== null && firstAt !== null ? lastAt - firstAt : 0;
       session.out += chunks;
       session.outMs += ms;
       session.estimated = true;
-      addAssistantFooter(turn, `OUT ≈${count(chunks)} tok${chunks > 1 && ms ? ` · ≈${speed(chunks - 1, ms)}` : ""} · stopped by you`);
+      turn.meta = { out: chunks, outRate: chunks > 1 && ms ? speed(chunks - 1, ms) : "", estimated: true, stopped: true };
+      const asked = Math.ceil((turns.at(-1)?.text.length ?? 0) / 4);
+      turn.ctx = { n: (before?.ctx.n ?? 0) + asked + chunks, approx: true };
     }
+    addAssistantFooter(turn);
     turns.push(turn);
     renderSession();
+    renderContext();
     setBusy(false);
+    announce(rawOutput() ? turn.text : splitThinking(turn.text).answer);
   }
+  saveConversation();
   afterContent();
   input.focus();
 }
@@ -734,13 +994,17 @@ function send(text) {
     const last = turns.pop();
     last.node.remove();
   }
+  undoNotice?.remove();
+  undoNotice = null;
   welcome.remove();
   addUserTurn(text);
+  saveConversation();
   generate();
 }
 
 function regenerate() {
   turns.pop().node.remove();
+  saveConversation();
   generate();
 }
 
@@ -753,18 +1017,35 @@ function editLast() {
   autoGrow();
   updateAction();
   refreshActions();
+  renderContext();
   if (!turns.length) log.append(welcome);
+  saveConversation();
   input.focus();
 }
 
+// Starting over can't be confirmed in advance without nagging, so it can be undone instead.
 function newChat() {
   runId += 1;
   controller?.abort();
   setBusy(false);
+  const previous = turns.length ? snapshot() : null;
   failed = null;
   turns = [];
   log.replaceChildren(welcome);
   resetSession();
+  renderContext();
+  saveConversation();
+  undoNotice = null;
+  if (previous) {
+    undoNotice = el("div", "notice neutral");
+    undoNotice.setAttribute("role", "status");
+    undoNotice.append(el("span", "", "Started a new chat."), noticeButton("Undo", () => {
+      restore(previous);
+      saveConversation();
+      input.focus();
+    }));
+    log.prepend(undoNotice);
+  }
   following = true;
   updateJump();
   input.focus();
@@ -781,50 +1062,52 @@ function submit() {
     return;
   }
   const text = input.value;
-  if (!text.trim()) return;
+  if (!ready || signInNeeded || !text.trim()) return;
   input.value = "";
   autoGrow();
   updateAction();
   send(text);
 }
 
-$("composer").addEventListener("submit", (e) => {
-  e.preventDefault();
-  submit();
-});
-input.addEventListener("input", () => {
-  autoGrow();
+// The server: until it answers, nothing can be sent, and the page says why.
+let ready = false;
+function setReady(on) {
+  ready = on;
+  updateStarters();
   updateAction();
-});
-input.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-    e.preventDefault();
-    // Enter never stops a reply: someone typing the next message shouldn't cancel this one.
-    if (!controller) submit();
-  }
-});
-for (const b of $("starters").querySelectorAll("button")) {
-  b.addEventListener("click", () => send(b.textContent));
 }
-$("new").addEventListener("click", newChat);
-$("jump").addEventListener("click", toEnd);
-$("raw").addEventListener("click", () => {
-  setRaw(!rawOutput);
-  saveSettings();
-});
-$("open-settings").addEventListener("click", () => $("settings-dialog").showModal());
-$("close-settings").addEventListener("click", () => $("settings-dialog").close());
-// Clicking the backdrop lands on the dialog element itself; its padding is too small to mistake.
-$("settings-dialog").addEventListener("click", (e) => {
-  if (e.target === e.currentTarget) e.currentTarget.close();
-});
-$("settings").addEventListener("input", saveSettings);
-$("settings").addEventListener("submit", (e) => e.preventDefault());
-$("reset").addEventListener("click", () => {
-  for (const [id, value] of Object.entries(DEFAULTS)) $(id).value = value;
-  saveSettings();
-});
 
+function updateStarters() {
+  for (const b of starters) b.disabled = !ready || signInNeeded;
+}
+
+async function connect() {
+  setReady(false);
+  $("model").textContent = "connecting…";
+  try {
+    const response = await fetch("v1/models", { headers: authHeaders() });
+    if (response.status === 401) {
+      // Reachable, but locked until the visitor signs in or enters the API key.
+      signInAgain();
+      $("model").textContent = googleSignIn ? "Sign in to start" : "API key needed: see Settings";
+      $("offline").hidden = true;
+      setReady(true);
+      return;
+    }
+    if (!response.ok) throw new Error(`status ${response.status}`);
+    const model = (await response.json()).data[0];
+    $("model").textContent = model.id;
+    $("model").title = model.id;
+    maxCtx = model.max_model_len ?? 0;
+    setReady(true);
+  } catch {
+    $("model").textContent = "offline";
+  }
+  $("offline").hidden = ready;
+  renderContext();
+  // The banner takes height from the conversation; keep its end in view.
+  afterContent();
+}
 
 // Until the visitor signs in, the card says so and nothing can be sent.
 function setSignInNeeded(on) {
@@ -832,7 +1115,7 @@ function setSignInNeeded(on) {
   $("signin-card").hidden = !on;
   input.disabled = on;
   input.placeholder = on ? "Sign in to start chatting" : "Message";
-  for (const b of document.querySelectorAll("#starters button")) b.disabled = on;
+  updateStarters();
   updateAction();
   if (!on) input.focus();
 }
@@ -840,25 +1123,6 @@ function setSignInNeeded(on) {
 function authHeaders() {
   const token = idToken ?? $("api-key").value.trim();
   return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
-function loadModelName() {
-  fetch("v1/models", { headers: authHeaders() })
-    .then((r) => {
-      if (r.status === 401) {
-        signInAgain();
-        throw new Error(googleSignIn ? "Sign in to start" : "API key needed: see Settings");
-      }
-      return r.json();
-    })
-    .then((v) => {
-      $("model").textContent = v.data[0].id;
-      $("model").title = v.data[0].id;
-    })
-    .catch((e) => {
-      const known = e.message.startsWith("API key") || e.message.startsWith("Sign in");
-      $("model").textContent = known ? e.message : "model unknown";
-    });
 }
 
 // Seconds until a JWT's `exp`; -Infinity if it doesn't parse.
@@ -894,7 +1158,7 @@ function setUpGoogle(clientId) {
       callback: (r) => {
         setIdToken(r.credential);
         setSignInNeeded(false);
-        loadModelName();
+        connect();
       },
     });
     google.accounts.id.renderButton($("signin-button"), {
@@ -913,16 +1177,62 @@ function signInAgain() {
   window.google?.accounts.id.prompt();
 }
 
-$("api-key").addEventListener("change", loadModelName);
+$("composer").addEventListener("submit", (e) => {
+  e.preventDefault();
+  submit();
+});
+input.addEventListener("input", () => {
+  autoGrow();
+  updateAction();
+});
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    // Enter never stops a reply: someone typing the next message shouldn't cancel this one.
+    if (!controller) submit();
+  }
+});
+for (const b of starters) {
+  b.addEventListener("click", () => send(b.textContent));
+}
+$("new").addEventListener("click", newChat);
+$("jump").addEventListener("click", toEnd);
+$("reconnect").addEventListener("click", connect);
+$("api-key").addEventListener("change", connect);
+$("open-settings").addEventListener("click", () => $("settings-dialog").showModal());
+$("close-settings").addEventListener("click", () => $("settings-dialog").close());
+// Clicking the backdrop lands on the dialog element itself; its padding is too small to mistake.
+$("settings-dialog").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();
+});
+$("settings").addEventListener("input", saveSettings);
+$("settings").addEventListener("change", (e) => {
+  const id = e.target.id;
+  if (id === "temperature" || id === "max-tokens" || id === "seed") {
+    tidyNumber(id);
+    saveSettings();
+  }
+  if (id in FLAGS) applyView();
+});
+$("settings").addEventListener("submit", (e) => e.preventDefault());
+$("reset").addEventListener("click", () => {
+  for (const [id, value] of Object.entries(DEFAULTS)) $(id).value = value;
+  for (const [id, value] of Object.entries(FLAGS)) $(id).checked = value;
+  saveSettings();
+  applyView();
+});
 
 loadSettings();
+applyView();
+renderSession();
+setBusy(false);
+loadConversation();
 fetch("auth/config")
   .then((r) => r.json())
   .then((c) => { if (c.google_client_id) setUpGoogle(c.google_client_id); })
   // Unreachable config only means no sign-in button; the API key path still works.
   .catch(() => {})
-  .finally(loadModelName);
-renderSession();
+  .finally(connect);
 input.focus();
 </script>
 </body>

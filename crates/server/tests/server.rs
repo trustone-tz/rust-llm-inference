@@ -82,10 +82,9 @@ fn serves_openai_compatible_endpoints() {
     assert_eq!(request(a, "GET", "/healthz", None), (200, "ok".into()));
     let (st, models) = request(a, "GET", "/v1/models", None);
     assert_eq!(st, 200);
-    assert_eq!(
-        serde_json::from_str::<Value>(&models).unwrap()["object"],
-        "list"
-    );
+    let models: Value = serde_json::from_str(&models).unwrap();
+    assert_eq!(models["object"], "list");
+    assert!(models["data"][0]["max_model_len"].as_u64().unwrap() > 0);
 
     let chat = json!({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 5, "temperature": 0});
     let (st, body) = request(a, "POST", "/v1/chat/completions", Some(&chat));

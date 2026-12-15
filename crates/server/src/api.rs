@@ -386,8 +386,11 @@ pub fn handle(
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
         ("GET", "/v1/models") => {
+            // `max_model_len` is vLLM's name for the context size; the chat page shows how
+            // much of it a conversation uses.
             let body = json!({"object": "list", "data": [{
-                "id": app.engine.model_name, "object": "model", "created": 0, "owned_by": "rli"
+                "id": app.engine.model_name, "object": "model", "created": 0, "owned_by": "rli",
+                "max_model_len": app.max_ctx
             }]});
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
