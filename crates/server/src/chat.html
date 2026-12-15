@@ -79,10 +79,12 @@
 
   /* Header */
   header { padding: 8px; }
-  #signin-card { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: 760px;
+  #signin-card { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: var(--column);
     margin: 0 auto 10px; padding: 18px 16px; border: 1px solid var(--line); border-radius: 12px;
     background: var(--surface); text-align: center; }
   #signin-card[hidden] { display: none; }
+  /* Google's button is a light-only frame; on a page in another scheme it gets a white backdrop. */
+  #signin-button { color-scheme: light; }
   #signin-card p { margin: 0; }
   .bar .logo { margin-left: 4px; }
   .bar { display: flex; align-items: center; gap: 6px; min-height: var(--target); }
