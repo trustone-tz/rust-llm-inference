@@ -119,6 +119,41 @@ Spark X2.5/X2.6 templates take tools too, in their own call format
 (`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`), but without that
 constraint: the grammar knows only Qwen's JSON form.
 
+Qwen4 takes what coding agents send: parameters of any JSON schema, and messages with
+`tool_calls`, `reasoning_content` and `tool` results. Its calls aren't constrained either; the
+schemas only decide which values are read as numbers, booleans or JSON. For
+[opencode](https://opencode.ai), start the server with a larger context
+(`rli-server -m <model> --ctx 32768`) and add it to `~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "rli/qwen4-35b-a3b",
+  "agent": { "title": { "disable": true } },
+  "permission": { "skill": "deny" },
+  "provider": {
+    "rli": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "rli (local)",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local", "timeout": false, "chunkTimeout": 3600000 },
+      "models": {
+        "qwen4-35b-a3b": {
+          "tool_call": true,
+          "reasoning": true,
+          "interleaved": { "field": "reasoning_content" },
+          "limit": { "context": 32768, "output": 8192 },
+          "variants": { "thinking": { "chat_template_kwargs": { "enable_thinking": true } } }
+        }
+      }
+    }
+  }
+}
+```
+
+The title agent is off because its request would replace the conversation in the server's one
+KV cache. Denying `skill` leaves the list of installed skills out of the prompt, which can be
+half of it.
+
 ```sh
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d @- <<'JSON'
 {

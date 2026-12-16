@@ -45,14 +45,8 @@ fn main() {
     let mut runs: Vec<Vec<bool>> = Vec::new();
     for text in cases["texts"].as_array().unwrap() {
         let msgs = [
-            Message {
-                role: "system".into(),
-                content: cases["system"].as_str().unwrap().into(),
-            },
-            Message {
-                role: "user".into(),
-                content: text.as_str().unwrap().into(),
-            },
+            Message::new("system", cases["system"].as_str().unwrap()),
+            Message::new("user", text.as_str().unwrap()),
         ];
         let prompt = target.chat_tokens_with(&msgs, &opts);
         let mut sess = target.new_session(4096);

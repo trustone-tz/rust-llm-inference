@@ -472,6 +472,19 @@ fn tools_model() -> String {
     .clone()
 }
 
+/// A model whose template fingerprints as Qwen4's, with its tools.
+fn qwen4_chat_model() -> String {
+    static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        write_chat_model(
+            "tiny_qwen4_chat.gguf",
+            "<|im_start|>system\nReasoning effort is set to {{ enable_thinking }}\
+             <tools></tools><tool_call><function=",
+        )
+    })
+    .clone()
+}
+
 /// A model whose template is Spark's format, which opens the reply's think block itself.
 fn spark_chat_model() -> String {
     static PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -767,6 +780,30 @@ fn tools_requests_outside_the_supported_subset_get_400() {
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert!(v["error"]["message"].is_string(), "{what}: {resp}");
     }
+}
+
+/// What a coding agent sends on its second turn: any schema, the reply's calls and their results.
+#[test]
+fn qwen4_takes_any_schema_and_past_calls_with_their_results() {
+    let srv = start_with(&qwen4_chat_model(), 2048);
+    let mut body = tools_body(json!({"max_tokens": 4}));
+    body["tools"][0]["function"]["parameters"] = json!({
+        "type": "object", "properties": {"limit": {"type": "integer", "minimum": 1}}
+    });
+    let msgs = body["messages"].as_array_mut().unwrap();
+    msgs.push(
+        json!({"role": "assistant", "content": null, "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "fill_field", "arguments": "{\"limit\": 2}"}
+        }]}),
+    );
+    msgs.push(json!({"role": "tool", "tool_call_id": "c1", "content": "done"}));
+    let post = |b: &Value| request(&srv.addr, "POST", "/v1/chat/completions", Some(b));
+    let (st, resp) = post(&body);
+    assert_eq!(st, 200, "{resp}");
+    body["messages"][2]["tool_calls"][0]["function"]["arguments"] = json!("{oops");
+    let (st, resp) = post(&body);
+    assert_eq!(st, 400, "{resp}");
 }
 
 #[test]

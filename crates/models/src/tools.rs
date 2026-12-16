@@ -1,15 +1,20 @@
 //! OpenAI-style function tools for templates in the Hermes format Qwen2.5 and Qwen3 were trained
 //! on: definitions go into the system turn inside `<tools></tools>`, and the model answers with
 //! `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` blocks. Spark's templates do the
-//! same with their own call syntax ([`ToolFormat::Spark`]), which has no grammar yet.
+//! same with their own call syntax ([`ToolFormat::Spark`]), which has no grammar yet, and so do
+//! Qwen4's ([`ToolFormat::Qwen4`]).
 //!
-//! Only a subset of JSON Schema is accepted: an object whose properties are all required strings,
-//! optionally limited to an enum. Anything else is an error rather than ignored, so a client
-//! never believes a constraint holds that the server doesn't know about.
+//! For the first two only a subset of JSON Schema is accepted: an object whose properties are all
+//! required strings, optionally limited to an enum. Anything else is an error rather than ignored,
+//! so a client never believes a constraint holds that the server doesn't know about. Qwen4 takes
+//! any schema ([`parse_any_tools`]), as coding agents need: the model is shown it, and it says
+//! which type a value is read as, but nothing holds the model to it.
 
 use crate::tokenizer::Tokenizer;
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
+use std::io::{self, Write};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tool {
@@ -19,6 +24,8 @@ pub struct Tool {
     /// In the order of the schema's `required` list: that order survives JSON parsing, where an
     /// object's keys don't.
     pub params: Vec<Param>,
+    /// The definition as the client sent it, from [`parse_any_tools`]; `params` is empty then.
+    pub raw: Option<Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,6 +49,8 @@ pub enum ToolFormat {
     Hermes,
     /// `name<arg_key>k</arg_key><arg_value>v</arg_value>...` (Spark X2.5/X2.6).
     Spark,
+    /// `<function=name>\n<parameter=k>\nv\n</parameter>\n...</function>` (Qwen4).
+    Qwen4,
 }
 
 /// Properties per function: constrained decoding tracks the keys written in a 64-bit mask.
@@ -121,6 +130,41 @@ pub fn parse_tools(v: &Value) -> Result<Vec<Tool>, String> {
             description: string_field(f, "description", &what)?,
             strict,
             params,
+            raw: None,
+        });
+    }
+    Ok(tools)
+}
+
+/// Parses a request's `tools` array whatever the parameters' schemas are.
+pub fn parse_any_tools(v: &Value) -> Result<Vec<Tool>, String> {
+    let list = v.as_array().ok_or("`tools` must be an array")?;
+    let mut tools: Vec<Tool> = Vec::with_capacity(list.len());
+    for (i, t) in list.iter().enumerate() {
+        let what = format!("tools[{i}]");
+        if object(t, &what)?.get("type").and_then(Value::as_str) != Some("function") {
+            return Err(format!("{what}.type must be \"function\""));
+        }
+        let what = format!("{what}.function");
+        let f = object(t.get("function").unwrap_or(&Value::Null), &what)?;
+        let name = string_field(f, "name", &what)?.unwrap_or_default();
+        if !valid_name(&name) {
+            return Err(format!(
+                "{what}.name must be 1 to 64 letters, digits, '_' or '-'"
+            ));
+        }
+        if tools.iter().any(|t| t.name == name) {
+            return Err(format!("{what}: duplicate function name {name:?}"));
+        }
+        if let Some(p) = f.get("parameters") {
+            object(p, &format!("{what}.parameters"))?;
+        }
+        tools.push(Tool {
+            name,
+            description: string_field(f, "description", &what)?,
+            strict: None,
+            params: Vec::new(),
+            raw: Some(t.clone()),
         });
     }
     Ok(tools)
@@ -204,11 +248,41 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).expect("a string serializes")
 }
 
+/// `json.dumps`'s default `", "` and `": "` separators.
+struct Spaced;
+
+impl serde_json::ser::Formatter for Spaced {
+    fn begin_array_value<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        w.write_all(if first { b"" } else { b", " })
+    }
+
+    fn begin_object_key<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> io::Result<()> {
+        w.write_all(if first { b"" } else { b", " })
+    }
+
+    fn begin_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> io::Result<()> {
+        w.write_all(b": ")
+    }
+}
+
+/// `v | tojson` as Hugging Face's template renderer writes it.
+pub fn to_spaced_json(v: &Value) -> String {
+    let mut out = Vec::new();
+    v.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut out, Spaced,
+    ))
+    .expect("a JSON value serializes");
+    String::from_utf8(out).expect("JSON is UTF-8")
+}
+
 impl Tool {
     /// The tool as the template writes it: `tool | tojson`, which in Hugging Face's renderer is
     /// `json.dumps` with its default `", "` and `": "` separators and the client's key order.
     /// Properties follow `required`, the only order the request keeps.
     pub fn to_json(&self) -> String {
+        if let Some(raw) = &self.raw {
+            return to_spaced_json(raw);
+        }
         format!(
             "{{\"type\": \"function\", \"function\": {}}}",
             self.function_json(", ", ": ")
@@ -259,12 +333,94 @@ impl Tool {
     }
 }
 
-/// The call a `<tool_call>` block holds, if it is one in `format`.
-pub fn parse_call(body: &str, format: ToolFormat) -> Option<ToolCall> {
+/// The call a `<tool_call>` block holds, if it is one in `format`. `tools` are the request's,
+/// whose schemas give Qwen4's values their types.
+pub fn parse_call(body: &str, format: ToolFormat, tools: &[Tool]) -> Option<ToolCall> {
     match format {
         ToolFormat::Hermes => parse_hermes(body),
         ToolFormat::Spark => parse_spark(body),
+        ToolFormat::Qwen4 => parse_qwen4(body, tools),
     }
+}
+
+const QWEN4_END: &str = "</function>";
+
+/// Where the `</tool_call>` ending a block is in `s`, the text after its `<tool_call>`. Qwen4
+/// writes values unescaped, so one can hold the tag itself (an edit to a file like this one):
+/// there it must follow `</function>`.
+pub fn find_close(s: &str, format: ToolFormat) -> Option<usize> {
+    s.match_indices(CALL_CLOSE)
+        .map(|(i, _)| i)
+        .find(|&i| format != ToolFormat::Qwen4 || s[..i].trim_end().ends_with(QWEN4_END))
+}
+
+/// `<function=name>`, then `<parameter=k>\nv\n</parameter>` for each argument, `</function>`.
+/// A value ends at the first `</parameter>` with another parameter or the end after it.
+fn parse_qwen4(body: &str, tools: &[Tool]) -> Option<ToolCall> {
+    const PARAM: &str = "<parameter=";
+    const PARAM_END: &str = "</parameter>";
+    let (name, rest) = body.trim().strip_prefix("<function=")?.split_once('>')?;
+    if !valid_name(name) {
+        return None;
+    }
+    let props = tools
+        .iter()
+        .find(|t| t.name == name)
+        .and_then(|t| t.raw.as_ref())
+        .and_then(|r| r.pointer("/function/parameters/properties"));
+    let mut args = Map::new();
+    let mut rest = rest.trim_start();
+    while rest != QWEN4_END {
+        let (key, r) = rest.strip_prefix(PARAM)?.split_once('>')?;
+        let (end, next) = r.match_indices(PARAM_END).find_map(|(i, _)| {
+            let next = r[i + PARAM_END.len()..].trim_start();
+            (next.starts_with(PARAM) || next == QWEN4_END).then_some((i, next))
+        })?;
+        let text = &r[..end];
+        let text = text.strip_prefix('\n').unwrap_or(text);
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let value = typed(text, props.and_then(|p| p.get(key)));
+        if args.insert(key.to_owned(), value).is_some() {
+            return None;
+        }
+        rest = next;
+    }
+    Some(ToolCall {
+        name: name.to_owned(),
+        arguments: Value::Object(args).to_string(),
+    })
+}
+
+/// A value the template wrote as it is if a string, else as JSON: JSON of a type the schema
+/// admits, or the text.
+fn typed(text: &str, schema: Option<&Value>) -> Value {
+    match serde_json::from_str::<Value>(text) {
+        Ok(v) if !v.is_string() && schema.is_none_or(|s| admits(s, &v)) => v,
+        _ => Value::String(text.to_owned()),
+    }
+}
+
+/// Whether `v`'s type is one `schema` names. One that names none (a `$ref`, say) admits any.
+fn admits(schema: &Value, v: &Value) -> bool {
+    let is = |t: &Value| match t.as_str() {
+        Some("null") => v.is_null(),
+        Some("boolean") => v.is_boolean(),
+        Some("integer") => v.as_f64().is_some_and(|f| f.fract() == 0.0),
+        Some("number") => v.is_number(),
+        Some("array") => v.is_array(),
+        Some("object") => v.is_object(),
+        _ => false,
+    };
+    if let Some(t) = schema.get("type") {
+        return t.as_array().map_or_else(|| is(t), |ts| ts.iter().any(is));
+    }
+    if let Some(e) = schema.get("enum").and_then(Value::as_array) {
+        return e.contains(v);
+    }
+    ["anyOf", "oneOf"]
+        .iter()
+        .find_map(|k| schema.get(k)?.as_array())
+        .is_none_or(|s| s.iter().any(|s| admits(s, v)))
 }
 
 /// `{"name": string, "arguments": object}`.
@@ -316,16 +472,16 @@ fn parse_spark(body: &str) -> Option<ToolCall> {
 
 /// Splits generated text into the text outside `<tool_call>` blocks (trimmed) and the calls.
 /// A block that is unclosed or doesn't hold a call in `format` stays in the text as it was.
-pub fn extract_calls(text: &str, format: ToolFormat) -> (String, Vec<ToolCall>) {
+pub fn extract_calls(text: &str, format: ToolFormat, tools: &[Tool]) -> (String, Vec<ToolCall>) {
     let mut calls = Vec::new();
     let mut rest = String::new();
     let mut s = text;
     while let Some(open) = s.find(CALL_OPEN) {
         let after = &s[open + CALL_OPEN.len()..];
-        let Some(close) = after.find(CALL_CLOSE) else {
+        let Some(close) = find_close(after, format) else {
             break;
         };
-        match parse_call(&after[..close], format) {
+        match parse_call(&after[..close], format, tools) {
             Some(c) => {
                 calls.push(c);
                 rest += &s[..open];
@@ -963,7 +1119,7 @@ mod tests {
     #[test]
     fn extracts_one_call_and_the_text_around_it() {
         let text = "Sure.\n<tool_call>\n{\"name\": \"go\", \"arguments\": {\"page\": \"home\"}}\n</tool_call>";
-        let (content, calls) = extract_calls(text, ToolFormat::Hermes);
+        let (content, calls) = extract_calls(text, ToolFormat::Hermes, &[]);
         assert_eq!(content, "Sure.");
         assert_eq!(
             calls,
@@ -978,7 +1134,7 @@ mod tests {
     fn extracts_several_calls() {
         let text = "<tool_call>\n{\"name\": \"a\", \"arguments\": {}}\n</tool_call>\n\
                     <tool_call>\n{\"name\": \"b\", \"arguments\": {\"x\": \"1\"}}\n</tool_call>";
-        let (content, calls) = extract_calls(text, ToolFormat::Hermes);
+        let (content, calls) = extract_calls(text, ToolFormat::Hermes, &[]);
         assert_eq!(content, "");
         let names: Vec<&str> = calls.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["a", "b"]);
@@ -994,7 +1150,7 @@ mod tests {
             "<tool_call>\n{\"name\": \"a\", \"arguments\": {}}",
             "</tool_call><tool_call>",
         ] {
-            let (content, calls) = extract_calls(text, ToolFormat::Hermes);
+            let (content, calls) = extract_calls(text, ToolFormat::Hermes, &[]);
             assert!(calls.is_empty(), "{text}");
             assert_eq!(content, text.trim(), "{text}");
         }
@@ -1002,6 +1158,7 @@ mod tests {
         let (content, calls) = extract_calls(
             "<tool_call>oops</tool_call><tool_call>{\"name\": \"a\", \"arguments\": {}}</tool_call>",
             ToolFormat::Hermes,
+            &[],
         );
         assert_eq!(
             (content.as_str(), calls.len()),
@@ -1349,7 +1506,7 @@ mod tests {
         let text = "Sawa.<tool_call>fill_field<arg_key>field_id</arg_key><arg_value>amount</arg_value>\n\
                     <arg_key>value</arg_key><arg_value>500000</arg_value></tool_call>\
                     <tool_call>submit_form</tool_call>";
-        let (content, calls) = extract_calls(text, ToolFormat::Spark);
+        let (content, calls) = extract_calls(text, ToolFormat::Spark, &[]);
         assert_eq!(content, "Sawa.");
         assert_eq!(
             calls,
@@ -1371,13 +1528,100 @@ mod tests {
             "<arg_key>a</arg_key><arg_value>1</arg_value>",
             "x<arg_value>1</arg_value>",
         ] {
-            assert_eq!(parse_call(bad, ToolFormat::Spark), None, "{bad}");
+            assert_eq!(parse_call(bad, ToolFormat::Spark, &[]), None, "{bad}");
         }
         // Not JSON's format, nor JSON in Spark's.
         assert_eq!(
-            parse_call(r#"{"name": "a", "arguments": {}}"#, ToolFormat::Spark),
+            parse_call(r#"{"name": "a", "arguments": {}}"#, ToolFormat::Spark, &[]),
             None
         );
-        assert_eq!(parse_call("a", ToolFormat::Hermes), None);
+        assert_eq!(parse_call("a", ToolFormat::Hermes, &[]), None);
+    }
+
+    fn agent_tools() -> Vec<Tool> {
+        parse_any_tools(&json!([{"type": "function", "function": {
+            "name": "edit",
+            "description": "Edit a file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "new": {"type": "string", "description": "é"},
+                    "all": {"type": "boolean"},
+                    "limit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                    "todos": {"type": "array", "items": {"type": "object"}},
+                    "note": {"type": ["string", "null"]}
+                },
+                "required": ["path"]
+            }
+        }}]))
+        .unwrap()
+    }
+
+    fn qwen4_args(params: &[(&str, &str)]) -> Option<Value> {
+        let mut body = String::from("\n<function=edit>\n");
+        for (k, v) in params {
+            body += &format!("<parameter={k}>\n{v}\n</parameter>\n");
+        }
+        body += "</function>\n";
+        let call = parse_call(&body, ToolFormat::Qwen4, &agent_tools())?;
+        assert_eq!(call.name, "edit");
+        Some(serde_json::from_str(&call.arguments).unwrap())
+    }
+
+    #[test]
+    fn any_schema_renders_as_sent_with_python_separators() {
+        assert!(agent_tools()[0].to_json().starts_with(
+            r#"{"type": "function", "function": {"name": "edit", "description": "Edit a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "new": {"type": "string", "description": "é"}"#
+        ));
+    }
+
+    #[test]
+    fn qwen4_values_take_the_types_their_schemas_name() {
+        assert_eq!(
+            qwen4_args(&[
+                ("path", "123"),
+                ("all", "true"),
+                ("limit", "20"),
+                ("todos", r#"[{"id": 1}]"#),
+                ("note", "7"),
+            ]),
+            Some(
+                json!({"path": "123", "all": true, "limit": 20, "todos": [{"id": 1}], "note": "7"})
+            )
+        );
+        assert_eq!(
+            qwen4_args(&[("limit", "many"), ("note", "null")]),
+            Some(json!({"limit": "many", "note": null}))
+        );
+        assert_eq!(qwen4_args(&[]), Some(json!({})));
+    }
+
+    #[test]
+    fn qwen4_strings_keep_their_whitespace_and_tags() {
+        let code = "\n    a </parameter> b\n</tool_call>\n<tool_call>\n\"x\"\n";
+        assert_eq!(
+            qwen4_args(&[("new", code), ("path", "")]),
+            Some(json!({"new": code, "path": ""}))
+        );
+        let text = format!(
+            "Ok<tool_call>\n<function=edit>\n<parameter=new>\n{code}\n</parameter>\n</function>\n</tool_call>"
+        );
+        let (content, calls) = extract_calls(&text, ToolFormat::Qwen4, &agent_tools());
+        assert_eq!((content.as_str(), calls.len()), ("Ok", 1));
+    }
+
+    #[test]
+    fn qwen4_rejects_malformed_calls() {
+        assert_eq!(qwen4_args(&[("path", "a"), ("path", "b")]), None);
+        for bad in [
+            "<function=edit>",
+            "<function=a b></function>",
+            "<function=edit><parameter=path>a</function>",
+            "<function=edit>path</function>",
+            r#"{"name": "edit", "arguments": {}}"#,
+        ] {
+            assert_eq!(parse_call(bad, ToolFormat::Qwen4, &[]), None, "{bad}");
+        }
     }
 }

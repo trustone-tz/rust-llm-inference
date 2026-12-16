@@ -10,7 +10,7 @@ pub mod tokenizer;
 pub mod tools;
 mod unicode_classes;
 
-pub use chat::{ChatDefaults, ChatTemplate, Message, RenderOpts, Rendered};
+pub use chat::{ChatDefaults, ChatTemplate, Message, PastCall, RenderOpts, Rendered};
 pub use engine::{Engine, Finish, GenOutput, GenParams};
 pub use model::{Accelerator, Model, Session, Weight};
 pub use sampler::SamplerConfig;

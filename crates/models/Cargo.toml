@@ -13,4 +13,5 @@ rli-core.workspace = true
 rli-gguf.workspace = true
 rayon.workspace = true
 # Tool definitions and calls are JSON (`tools.rs`).
+serde.workspace = true
 serde_json.workspace = true

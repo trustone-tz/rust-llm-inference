@@ -2,7 +2,8 @@
 //! template text is fingerprinted to pick one of the common formats below, and any default system
 //! text it carries is read from it, so models get what their authors wrote without per-model code.
 
-use crate::tools::{Tool, ToolFormat};
+use crate::tools::{self, CALL_CLOSE, CALL_OPEN, Tool, ToolFormat};
+use serde_json::{Map, Value};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,7 +31,16 @@ pub enum ChatTemplate {
     /// always holds the template's own text, and `<|Bot|>` replies that open a think block
     /// (iFlytek Spark X2.5/X2.6).
     Spark,
+    /// ChatML after a system turn of the template's own, which gives the reasoning effort and the
+    /// tools; every reply opens a think block (Qwen4).
+    Qwen4,
 }
+
+/// What opens Qwen4's own system turn, before the effort.
+const QWEN4_SYSTEM: &str = "Reasoning effort is set to ";
+const QWEN4_TOOLS_TAIL: &str = "</tools>\n\nIf you choose to call a function, use exactly this format:\n\
+     <tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n\
+     </parameter>\n</function>\n</tool_call>";
 
 /// DeepSeek's end of a reply in its templates.
 const DS_EOS: &str = "<｜end▁of▁sentence｜>";
@@ -65,7 +75,8 @@ pub struct Rendered {
     /// Message content: no control token parses here (user-defined ones still do, so a reply
     /// containing `<think>` replays as generated).
     pub untrusted: Vec<Range<usize>>,
-    /// Tool definitions: no special token at all parses here, `<tool_call>` included.
+    /// Tool definitions, and all of Qwen4's message text (a file an agent read may hold any tag):
+    /// no special token at all parses here, `<tool_call>` included.
     pub opaque: Vec<Range<usize>>,
 }
 
@@ -81,13 +92,33 @@ impl Rendered {
         self.text += content;
         self.opaque.push(start..self.text.len());
     }
+
+    /// The call as Qwen4 writes one, so a replayed reply has the tokens it was generated with.
+    fn push_qwen4_call(&mut self, c: &PastCall) {
+        self.text += CALL_OPEN;
+        self.text += "\n<function=";
+        self.push_opaque(&c.name);
+        self.text += ">\n";
+        for (k, v) in &c.arguments {
+            self.text += "<parameter=";
+            self.push_opaque(k);
+            self.text += ">\n";
+            match v {
+                Value::String(s) => self.push_opaque(s),
+                v => self.push_opaque(&tools::to_spaced_json(v)),
+            }
+            self.text += "\n</parameter>\n";
+        }
+        self.text += "</function>\n";
+        self.text += CALL_CLOSE;
+    }
 }
 
 /// What a request adds to the conversation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderOpts {
     /// Tool definitions, written into the system turn by templates with a tool format
-    /// (`ChatDefaults::tools`): ChatML's Hermes block and Spark's.
+    /// (`ChatDefaults::tools`): ChatML's Hermes block, Spark's and Qwen4's.
     pub tools: Vec<Tool>,
     /// Opens the reply with an empty think block, as Qwen3's template does for
     /// `enable_thinking=false`, so the model answers without reasoning first.
@@ -100,10 +131,24 @@ const TOOLS_TAIL: &str = "\n</tools>\n\nFor each function call, return a json ob
      arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n\
      {\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A call an earlier reply made.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PastCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Map<String, Value>,
+}
+
+/// Only Qwen4's format renders more than the role and content.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Message {
     pub role: String,
     pub content: String,
+    /// A reply's reasoning, when the client keeps it apart from the content.
+    pub reasoning: Option<String>,
+    pub tool_calls: Vec<PastCall>,
+    /// The call a `tool` message answers.
+    pub tool_call_id: Option<String>,
 }
 
 impl Message {
@@ -111,8 +156,31 @@ impl Message {
         Self {
             role: role.into(),
             content: content.into(),
+            ..Self::default()
         }
     }
+}
+
+/// `messages` with each run of tool results in the order of the calls they answer, since Qwen4's
+/// result turns don't name their call. A run with a result that answers none stays as it is.
+fn in_call_order(messages: &[Message]) -> Vec<&Message> {
+    let mut out: Vec<&Message> = Vec::with_capacity(messages.len());
+    let mut calls: &[PastCall] = &[];
+    for run in messages.chunk_by(|a, b| a.role == "tool" && b.role == "tool") {
+        let start = out.len();
+        out.extend(run);
+        if run[0].role == "assistant" {
+            calls = &run[0].tool_calls;
+        }
+        let position = |m: &Message| {
+            let id = m.tool_call_id.as_ref()?;
+            calls.iter().position(|c| &c.id == id)
+        };
+        if run[0].role == "tool" && run.iter().all(|m| position(m).is_some()) {
+            out[start..].sort_by_key(|m| position(m));
+        }
+    }
+    out
 }
 
 /// What a template adds when the conversation doesn't say otherwise.
@@ -143,10 +211,13 @@ impl ChatDefaults {
                 _ if !(jinja.contains("<tools>") && jinja.contains("<tool_call>")) => None,
                 ChatTemplate::ChatMl => Some(ToolFormat::Hermes),
                 ChatTemplate::Spark if jinja.contains("<arg_key>") => Some(ToolFormat::Spark),
+                ChatTemplate::Qwen4 if jinja.contains("<function=") => Some(ToolFormat::Qwen4),
                 _ => None,
             },
-            thinking: matches!(template, ChatTemplate::ChatMl | ChatTemplate::Spark)
-                && jinja.contains("enable_thinking"),
+            thinking: matches!(
+                template,
+                ChatTemplate::ChatMl | ChatTemplate::Spark | ChatTemplate::Qwen4
+            ) && jinja.contains("enable_thinking"),
             think: match template {
                 ChatTemplate::DeepSeek3 if jinja.contains("<｜Assistant｜><think>") => {
                     Think::Open
@@ -227,6 +298,7 @@ impl ChatTemplate {
     pub fn detect(jinja: &str) -> Option<Self> {
         match jinja {
             t if t.contains("<|start_header_id|>") => Some(Self::Llama3),
+            t if t.contains("<|im_start|>") && t.contains(QWEN4_SYSTEM) => Some(Self::Qwen4),
             t if t.contains("<|im_start|>") => Some(Self::ChatMl),
             t if t.contains("<|user|>") => Some(Self::Zephyr),
             t if t.contains("<<SYS>>") => Some(Self::Llama2),
@@ -245,7 +317,7 @@ impl ChatTemplate {
         self.render_with(messages, defaults, today, &RenderOpts::default())
     }
 
-    /// [`render`](Self::render) with tools and a think switch (ChatML and Spark).
+    /// [`render`](Self::render) with tools and a think switch (ChatML, Spark and Qwen4).
     pub fn render_with(
         self,
         messages: &[Message],
@@ -521,6 +593,61 @@ impl ChatTemplate {
                 } else {
                     "<|Bot|></think>"
                 };
+            }
+            Self::Qwen4 => {
+                r.text += "<|im_start|>system\n";
+                r.text += QWEN4_SYSTEM;
+                r.text += if opts.no_think { "off." } else { "high." };
+                if !opts.tools.is_empty() {
+                    r.text += "\n\n";
+                    r.text += TOOLS_HEAD;
+                    for t in &opts.tools {
+                        r.text += "\n";
+                        r.push_opaque(&t.to_json());
+                    }
+                    r.text += "\n";
+                    r.text += QWEN4_TOOLS_TAIL;
+                }
+                r.text += "<|im_end|>\n";
+                for m in in_call_order(messages) {
+                    match m.role.as_str() {
+                        "assistant" => {
+                            r.text += "<|im_start|>assistant\n<think>";
+                            // A client that keeps replies whole has the reasoning in the content.
+                            let (reasoning, content) = match &m.reasoning {
+                                Some(t) => (t.as_str(), m.content.as_str()),
+                                None => m
+                                    .content
+                                    .split_once("</think>")
+                                    .map_or(("", m.content.as_str()), |(t, c)| {
+                                        (t.trim_start().trim_start_matches("<think>"), c)
+                                    }),
+                            };
+                            r.push_opaque(reasoning.trim());
+                            r.text += "</think>";
+                            r.push_opaque(content.trim());
+                            for c in &m.tool_calls {
+                                r.push_qwen4_call(c);
+                            }
+                            r.text += "<|im_end|>\n";
+                        }
+                        "tool" | "function" => {
+                            r.text += "<|im_start|>tool\n";
+                            r.push_opaque(&m.content);
+                            r.text += "\n<|im_end|>\n";
+                        }
+                        role => {
+                            let role = if role == "user" { role } else { "system" };
+                            r.text += &format!("<|im_start|>{role}\n");
+                            r.push_opaque(&m.content);
+                            r.text += "<|im_end|>\n";
+                        }
+                    }
+                }
+                r.text += "<|im_start|>assistant\n<think>";
+                if opts.no_think {
+                    r.text += "</think>";
+                }
             }
         }
         r
@@ -842,6 +969,7 @@ mod tests {
                 description: None,
                 strict: None,
                 params: Vec::new(),
+                raw: None,
             }],
             no_think: true,
         }
@@ -999,6 +1127,55 @@ mod tests {
         assert_eq!(
             ChatDefaults::from_jinja(ChatTemplate::Spark, jinja).tools,
             Some(ToolFormat::Spark)
+        );
+    }
+
+    const QWEN4: &str = "<|im_start|>system\\n' + 'Reasoning effort is set to ' enable_thinking \
+                         <tools> <tool_call> <function=";
+
+    #[test]
+    fn detects_qwen4_before_chatml() {
+        let t = ChatTemplate::detect(QWEN4);
+        assert_eq!(t, Some(ChatTemplate::Qwen4));
+        let d = ChatDefaults::from_jinja(ChatTemplate::Qwen4, QWEN4);
+        assert!(d.tools == Some(ToolFormat::Qwen4) && d.thinking && d.system.is_none());
+    }
+
+    #[test]
+    fn qwen4_renders_calls_and_puts_results_in_call_order() {
+        let call = |id: &str, args: Value| PastCall {
+            id: id.into(),
+            name: "go".into(),
+            arguments: args.as_object().unwrap().clone(),
+        };
+        let result = |id: &str| Message {
+            tool_call_id: Some(id.into()),
+            ..Message::new("tool", id)
+        };
+        let reply = Message {
+            reasoning: Some(" why\n".into()),
+            tool_calls: vec![
+                call("1", serde_json::json!({"z": "a\n", "b": [1, 2]})),
+                call("2", serde_json::json!({})),
+            ],
+            ..Message::new("assistant", "")
+        };
+        let msgs = [Message::new("user", "Hi"), reply, result("2"), result("1")];
+        let opts = RenderOpts {
+            tools: Vec::new(),
+            no_think: true,
+        };
+        let r = ChatTemplate::Qwen4.render_with(&msgs, &ChatDefaults::default(), "", &opts);
+        assert_eq!(
+            r.text,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>user\nHi<|im_end|>\n\
+             <|im_start|>assistant\n<think>why</think>\
+             <tool_call>\n<function=go>\n<parameter=z>\na\n\n</parameter>\n\
+             <parameter=b>\n[1, 2]\n</parameter>\n</function>\n</tool_call>\
+             <tool_call>\n<function=go>\n</function>\n</tool_call><|im_end|>\n\
+             <|im_start|>tool\n1\n<|im_end|>\n<|im_start|>tool\n2\n<|im_end|>\n\
+             <|im_start|>assistant\n<think></think>"
         );
     }
 }

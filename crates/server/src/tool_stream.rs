@@ -1,7 +1,7 @@
 //! A tools reply as it streams: reasoning, text and `<tool_call>` blocks told apart while the
 //! text arrives in pieces, giving what the whole reply gives once it is complete.
 
-use rli_models::tools::{self, CALL_CLOSE, CALL_OPEN, ToolCall, ToolFormat};
+use rli_models::tools::{self, CALL_CLOSE, CALL_OPEN, Tool, ToolCall, ToolFormat};
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
@@ -50,13 +50,14 @@ enum State {
     Call,
 }
 
-pub struct ToolStream {
+pub struct ToolStream<'a> {
     state: State,
     /// Text not yet given out.
     buf: String,
     reasoning: Trimmed,
     content: Trimmed,
     format: ToolFormat,
+    tools: &'a [Tool],
     pub calls: usize,
 }
 
@@ -69,11 +70,11 @@ fn safe_len(s: &str, marker: &str) -> usize {
     s.len() - k
 }
 
-impl ToolStream {
+impl<'a> ToolStream<'a> {
     /// `thinking`: the reply starts with reasoning, which ends at the first `</think>`. Unlike
     /// the whole reply's split, reasoning cut off before `</think>` has already gone out as
-    /// reasoning, and a later `</think>` is text. Calls are read in `format`.
-    pub fn new(thinking: bool, format: ToolFormat) -> Self {
+    /// reasoning, and a later `</think>` is text. Calls to `tools` are read in `format`.
+    pub fn new(thinking: bool, format: ToolFormat, tools: &'a [Tool]) -> Self {
         Self {
             state: if thinking {
                 State::Opening
@@ -84,6 +85,7 @@ impl ToolStream {
             reasoning: Trimmed::default(),
             content: Trimmed::default(),
             format,
+            tools,
             calls: 0,
         }
     }
@@ -137,9 +139,9 @@ impl ToolStream {
                         break;
                     }
                 },
-                State::Call => match buf.find(CALL_CLOSE) {
+                State::Call => match tools::find_close(&buf, self.format) {
                     Some(i) => {
-                        match tools::parse_call(&buf[..i], self.format) {
+                        match tools::parse_call(&buf[..i], self.format, self.tools) {
                             Some(c) => {
                                 out.push(Delta::Call(self.calls, c));
                                 self.calls += 1;
@@ -193,7 +195,7 @@ mod tests {
         n: usize,
         format: ToolFormat,
     ) -> (String, String, Vec<ToolCall>) {
-        let mut p = ToolStream::new(thinking, format);
+        let mut p = ToolStream::new(thinking, format, &[]);
         let mut deltas = Vec::new();
         let mut start = 0;
         while start < text.len() {
@@ -281,6 +283,7 @@ mod tests {
         let (_, whole) = tools::extract_calls(
             "Ok<tool_call>go<arg_key>page</arg_key><arg_value>home</arg_value></tool_call><tool_call>go<arg_key>page</tool_call>",
             ToolFormat::Spark,
+            &[],
         );
         for n in 1..8 {
             let (r, c, calls) = run_as(text, true, n, ToolFormat::Spark);

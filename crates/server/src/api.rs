@@ -5,7 +5,7 @@ use crate::http::{self, Request};
 use crate::tool_stream::{Delta, ToolStream};
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
 use rli_models::{
-    Engine, Finish, GenOutput, GenParams, Message, RenderOpts, SamplerConfig, Session,
+    Engine, Finish, GenOutput, GenParams, Message, PastCall, RenderOpts, SamplerConfig, Session,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -232,7 +232,13 @@ pub fn parse_tool_request(req: &Value, engine: &Engine) -> Result<Option<Vec<Too
     if engine.chat_defaults.tools.is_none() {
         return Err("this model's chat template has no tool-call format".into());
     }
-    let tools = tools::parse_tools(v)?;
+    // Qwen4's format takes any schema and replays calls and their results; the others neither.
+    let agent = engine.chat_defaults.tools == Some(ToolFormat::Qwen4);
+    let tools = if agent {
+        tools::parse_any_tools(v)?
+    } else {
+        tools::parse_tools(v)?
+    };
     let show = match req.get("tool_choice") {
         None | Some(Value::Null) => true,
         Some(c) if c == "auto" => true,
@@ -246,15 +252,16 @@ pub fn parse_tool_request(req: &Value, engine: &Engine) -> Result<Option<Vec<Too
         }
         Some(_) => return Err("`parallel_tool_calls` must be a boolean".into()),
     }
-    // The template's tool-response turns aren't rendered: a client can't send results back.
     let msgs = req.get("messages").and_then(Value::as_array);
-    if msgs.is_some_and(|m| {
-        m.iter().any(|m| {
-            m.get("role").and_then(Value::as_str) == Some("tool")
-                || m.get("tool_calls")
-                    .is_some_and(|c| c.as_array().is_none_or(|c| !c.is_empty()))
+    if !agent
+        && msgs.is_some_and(|m| {
+            m.iter().any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("tool")
+                    || m.get("tool_calls")
+                        .is_some_and(|c| c.as_array().is_none_or(|c| !c.is_empty()))
+            })
         })
-    }) {
+    {
         return Err("messages with tool calls or tool results are not supported".into());
     }
     Ok(Some(if show { tools } else { Vec::new() }))
@@ -291,9 +298,40 @@ pub fn parse_messages(req: &Value) -> Result<Vec<Message>, String> {
                     .join(""),
                 // An assistant turn that only called tools, replayed by the client.
                 Some(Value::Null) if role == "assistant" => String::new(),
+                None if m.get("tool_calls").is_some() => String::new(),
                 _ => return Err("each message needs `content`".to_string()),
             };
-            Ok(Message::new(role, &content))
+            let string = |k| m.get(k).and_then(Value::as_str).map(str::to_owned);
+            Ok(Message {
+                reasoning: string("reasoning_content"),
+                tool_calls: past_calls(m)?,
+                tool_call_id: string("tool_call_id"),
+                ..Message::new(role, &content)
+            })
+        })
+        .collect()
+}
+
+/// The calls of an assistant message a client sends back.
+fn past_calls(m: &Value) -> Result<Vec<PastCall>, String> {
+    let calls = m.get("tool_calls").and_then(Value::as_array);
+    calls
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let text = |p| c.pointer(p).and_then(Value::as_str);
+            let name = text("/function/name").ok_or("each tool call needs a `function.name`")?;
+            let arguments = match text("/function/arguments").unwrap_or("").trim() {
+                "" => Default::default(),
+                a => serde_json::from_str(a).map_err(|_| {
+                    format!("the arguments of the call to {name:?} must be a JSON object")
+                })?,
+            };
+            Ok(PastCall {
+                id: text("/id").unwrap_or_default().to_owned(),
+                name: name.to_owned(),
+                arguments,
+            })
         })
         .collect()
 }
@@ -340,10 +378,10 @@ fn split_thinking(text: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn tool_choice(out: &GenOutput, format: ToolFormat) -> Value {
+fn tool_choice(out: &GenOutput, format: ToolFormat, tools: &[Tool]) -> Value {
     // Calls are read from the answer only: a model may sketch one while it thinks.
     let (thought, answer) = split_thinking(&out.text);
-    let (content, calls) = tools::extract_calls(answer, format);
+    let (content, calls) = tools::extract_calls(answer, format, tools);
     let finish = match out.finish {
         Finish::Stop if !calls.is_empty() => "tool_calls",
         f => finish_reason(f),
@@ -527,7 +565,7 @@ fn complete(
         Err(msg) => return bad(w, &msg),
     };
     // The format a tools reply's calls are read in; a call the model writes can only be one the
-    // schemas allow, where there is a grammar for the format (Hermes; Spark runs unconstrained).
+    // schemas allow, where there is a grammar for the format (Hermes; Spark and Qwen4 run unconstrained).
     let tool_format = tool_req
         .as_deref()
         .filter(|t| !t.is_empty())
@@ -562,7 +600,7 @@ fn complete(
             return Ok(());
         }
         let choice = if let Some(f) = tool_format {
-            tool_choice(&out, f)
+            tool_choice(&out, f, tool_req.as_deref().unwrap_or_default())
         } else if chat {
             json!({"index": 0, "message": {"role": "assistant", "content": format!("{opener}{}", out.text)}, "finish_reason": finish_reason(out.finish)})
         } else {
@@ -595,7 +633,10 @@ fn complete(
             &chunk(json!({"role": "assistant", "content": opener}), None),
         )?;
     }
-    let mut calls = tool_format.map(|f| ToolStream::new(e.chat_defaults.thinking && think, f));
+    let mut calls = tool_format.map(|f| {
+        let tools = tool_req.as_deref().unwrap_or_default();
+        ToolStream::new(e.chat_defaults.thinking && think, f, tools)
+    });
     let send = |w: &mut _, d: Delta| {
         delta_json(d)
             .into_iter()
@@ -696,6 +737,28 @@ mod tests {
         assert!(parse_messages(&json!({"messages": [{"content": "x"}]})).is_err());
     }
 
+    #[test]
+    fn messages_carry_past_calls_and_their_results() {
+        let call = |args: &str| {
+            json!({"messages": [
+                {"role": "assistant", "reasoning_content": "why", "tool_calls": [
+                    {"id": "c1", "type": "function", "function": {"name": "read", "arguments": args}}
+                ]},
+                {"role": "tool", "tool_call_id": "c1", "content": "text"}
+            ]})
+        };
+        let m = parse_messages(&call(r#"{"path": "a"}"#)).unwrap();
+        assert_eq!(m[0].reasoning.as_deref(), Some("why"));
+        assert_eq!(m[0].tool_calls[0].arguments["path"], "a");
+        assert_eq!(m[1].tool_call_id.as_deref(), Some("c1"));
+        assert!(
+            parse_messages(&call("")).unwrap()[0].tool_calls[0]
+                .arguments
+                .is_empty()
+        );
+        assert!(parse_messages(&call("[1]")).is_err());
+    }
+
     fn reply(text: &str, finish: Finish) -> GenOutput {
         GenOutput {
             text: text.into(),
@@ -712,7 +775,7 @@ mod tests {
     fn tool_reply_carries_calls_and_null_content() {
         let text = "<tool_call>\n{\"name\": \"open_form\", \"arguments\": {\"form_id\": \"loan_application\"}}\n</tool_call>\n\
                     <tool_call>\n{\"name\": \"fill_field\", \"arguments\": {\"value\": \"Asha Juma\"}}\n</tool_call>";
-        let c = tool_choice(&reply(text, Finish::Stop), ToolFormat::Hermes);
+        let c = tool_choice(&reply(text, Finish::Stop), ToolFormat::Hermes, &[]);
         assert_eq!(c["finish_reason"], "tool_calls");
         assert!(c["message"]["content"].is_null());
         let calls = c["message"]["tool_calls"].as_array().unwrap();
@@ -730,7 +793,7 @@ mod tests {
     fn tool_reply_keeps_reasoning_apart_and_ignores_calls_in_it() {
         let text = "<think>\nThey want home. <tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call>\n</think>\n\n\
                     <tool_call>\n{\"name\": \"navigate\", \"arguments\": {\"page\": \"home\"}}\n</tool_call>";
-        let c = tool_choice(&reply(text, Finish::Stop), ToolFormat::Hermes);
+        let c = tool_choice(&reply(text, Finish::Stop), ToolFormat::Hermes, &[]);
         let calls = c["message"]["tool_calls"].as_array().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["function"]["name"], "navigate");
@@ -745,13 +808,14 @@ mod tests {
 
     #[test]
     fn tool_reply_without_calls_is_plain_text() {
-        let c = tool_choice(&reply("Sawa.", Finish::Stop), ToolFormat::Hermes);
+        let c = tool_choice(&reply("Sawa.", Finish::Stop), ToolFormat::Hermes, &[]);
         assert_eq!(c["finish_reason"], "stop");
         assert_eq!(c["message"]["content"], "Sawa.");
         assert!(c["message"].get("tool_calls").is_none());
         let broken = tool_choice(
             &reply("<tool_call>{oops</tool_call>", Finish::Stop),
             ToolFormat::Hermes,
+            &[],
         );
         assert_eq!(broken["message"]["content"], "<tool_call>{oops</tool_call>");
     }
@@ -789,9 +853,13 @@ mod tests {
             c
         };
         for (thinking, text) in texts {
-            let want = strip_ids(tool_choice(&reply(text, Finish::Stop), ToolFormat::Hermes));
+            let want = strip_ids(tool_choice(
+                &reply(text, Finish::Stop),
+                ToolFormat::Hermes,
+                &[],
+            ));
             for n in 1..=text.len() {
-                let mut p = ToolStream::new(thinking, ToolFormat::Hermes);
+                let mut p = ToolStream::new(thinking, ToolFormat::Hermes, &[]);
                 let mut deltas = Vec::new();
                 let mut start = 0;
                 while start < text.len() {

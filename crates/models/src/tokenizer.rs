@@ -4,6 +4,7 @@
 //! * `gpt2` model: byte-level BPE driven by merge ranks, after a regex-style pre-tokenizer
 //!   (hand-written here to avoid a regex engine with look-ahead).
 
+use crate::tools::{CALL_CLOSE, CALL_OPEN};
 use rli_gguf::{Error, Gguf, Result, Value};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
@@ -95,6 +96,18 @@ fn str_array(g: &Gguf, key: &str) -> Result<Vec<String>> {
         .collect()
 }
 
+/// The tags a reply's reasoning and calls are read by must decode as text. Qwen4's vocabulary
+/// types them as control tokens, which don't; Qwen3's has them user-defined.
+fn tags_are_text(token_id: &HashMap<String, u32>, types: &mut [i32]) {
+    for tag in ["<think>", "</think>", CALL_OPEN, CALL_CLOSE] {
+        if let Some(&id) = token_id.get(tag)
+            && types[id as usize] == TYPE_CONTROL
+        {
+            types[id as usize] = TYPE_USER_DEFINED;
+        }
+    }
+}
+
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let tokens = str_array(g, "tokenizer.ggml.tokens")?;
@@ -113,7 +126,7 @@ impl Tokenizer {
                 .enumerate()
                 .for_each(|(i, s)| *s = -(i as f32));
         }
-        let types: Vec<i32> = num_array("tokenizer.ggml.token_type")
+        let mut types: Vec<i32> = num_array("tokenizer.ggml.token_type")
             .map(|v| v.into_iter().map(|t| t as i32).collect())
             .unwrap_or_else(|| vec![1; n]);
         let token_id: HashMap<String, u32> = tokens
@@ -128,6 +141,7 @@ impl Tokenizer {
                 types.len()
             )));
         }
+        tags_are_text(&token_id, &mut types);
         let opt_id = |key: &str| -> Result<Option<u32>> {
             match g.get(key).and_then(Value::as_u64) {
                 Some(id) if id < n as u64 => Ok(Some(id as u32)),
@@ -1225,6 +1239,15 @@ mod tests {
             eos: None,
             add_bos: false,
         }
+    }
+
+    #[test]
+    fn reply_tags_typed_as_control_tokens_decode_as_text() {
+        let mut t = tok();
+        t.types[THINK as usize] = TYPE_CONTROL;
+        assert_eq!(t.decode(&[THINK, END]), "");
+        tags_are_text(&t.token_id, &mut t.types);
+        assert_eq!(t.decode(&[THINK, END]), "<think>");
     }
 
     const END: u32 = 0;
