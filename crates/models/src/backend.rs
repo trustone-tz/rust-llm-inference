@@ -21,8 +21,8 @@ pub const HAS_GPU: bool = cfg!(any(
 
 /// Applies a `--gpu-layers` choice. `Some(n)` offloads exactly `n` layers and fails loudly.
 /// `None` offloads as many layers as the GPU backend can take (every layer, unless the model
-/// exceeds Metal's recommended working set); if the GPU can't take any, the model stays on
-/// the CPU.
+/// exceeds Metal's recommended working set, and none of an MoE model that does); if the GPU
+/// can't take any, the model stays on the CPU.
 /// Either shortfall is returned as a warning to show the user.
 pub fn attach_default(
     model: &mut Model,
@@ -38,7 +38,8 @@ pub fn attach_default(
     let n = default_layers(model);
     if n == 0 {
         return Ok(Some(
-            "GPU offload unavailable, running on the CPU: no layer's weights fit the GPU's memory"
+            "running on the CPU: the model is too large for the GPU's memory \
+             (--gpu-layers N offloads N layers anyway)"
                 .into(),
         ));
     }

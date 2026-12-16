@@ -1381,13 +1381,15 @@ const WORKING_SET_MARGIN: usize = 1 << 30;
 
 /// The most leading layers whose weights fit Metal's recommended working set (less
 /// [`WORKING_SET_MARGIN`]) in buffers of at most `maxBufferLength`, or `None` without a device.
-/// When the model's weights are more than the working set itself, the CPU's layers can't all
-/// stay in memory beside the GPU's, so half the weights left to the CPU count against the
-/// budget too (a MoE layer's tokens keep touching about half its experts). Without that,
-/// Qwen4-35B-A3B (21 GB) took 35 of 40 layers on a 24 GB Mac and decoded at 1.7 tok/s, its CPU
-/// layers paging in 23 GB per 64 tokens; 29 layers decode at 9.3, 28 at 10.6, the CPU alone at
-/// 4.1. A model within the working set keeps its CPU layers cached: Qwen3-30B-A3B (18.5 GB)
-/// decodes at 34.8 tok/s with the 47 layers that fit, 29.4 with 46.
+///
+/// An MoE model whose weights are more than the working set itself gets none: the GPU holds a
+/// layer's experts in memory whole, the CPU only those in use, and what the GPU holds the others
+/// are read from disk again for. Over real text Qwen4-35B-A3B (21 GB) on a 24 GB Mac decoded at
+/// 4.5 tok/s with 29 of 40 layers, 8-10 with 22 and 12 with none; a coding agent's later
+/// sessions took 100-185 s, 76-97 and 66-72 (its first, all prompt, 254, 301 and 319). Of a dense
+/// model that large, half the weights left to the CPU count against the budget.
+/// A model within the working set keeps its CPU layers cached: Qwen3-30B-A3B (18.5 GB) decodes
+/// at 34.8 tok/s with the 47 layers that fit, 29.4 with 46.
 pub fn fitting_layers(model: &Model) -> Option<usize> {
     use rli_core::metal::{file_spans, max_buffer_len, working_set_len, wrapped_len};
     let working_set = working_set_len()?;
@@ -1407,6 +1409,9 @@ pub fn fitting_layers(model: &Model) -> Option<usize> {
         layers.chain(head_weights(model)).map(bytes).sum()
     };
     let spills = cpu(0) > working_set;
+    if spills && model.cfg.n_expert > 0 {
+        return Some(0);
+    }
     let cpu = |n: usize| {
         if spills && n < model.cfg.n_layer {
             cpu(n)

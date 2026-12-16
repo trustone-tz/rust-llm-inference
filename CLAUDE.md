@@ -551,8 +551,9 @@ Design points that span files:
 unless `--gpu-layers N` says otherwise (`0` = CPU only). Without the flag, a model larger than
 Metal's recommended working set (19.1 GB here, less a 1 GB margin) offloads as many leading
 layers as fit, with half the weights left to the CPU counted against it too when the whole model
-exceeds the working set (else the CPU's layers page from disk: Qwen4-35B-A3B on 35 layers
-decoded at 1.7 tok/s, on 29 at 9.3; `fitting_layers`), and a GPU that can't take the model at
+exceeds the working set; an MoE model that exceeds it runs on the CPU alone (the GPU holds every
+expert of its layers in memory, the CPU those in use: Qwen4-35B-A3B decodes real text at 4.5 tok/s
+with 29 layers offloaded, 12 with none, though prompts are 1.3-1.5x slower; `fitting_layers`), and a GPU that can't take the model at
 all (no device or driver, unsupported quant, not enough VRAM) falls back to the CPU; both warn.
 With the flag, either is an error (`rli_models::backend::attach_default`).
 

@@ -3,6 +3,34 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-16: how many of Qwen4-35B-A3B's layers a 24 GB Mac should offload (none)
+
+The default was 29 of 40, chosen with one paragraph repeated as the text. Over real text
+(`bench -- <model> --gpu-layers N`, `--pp 0 --tg 96 --reps 2` and `--pp 2048 --tg 0 --reps 2`; two
+rounds, Docker's VM holding 3.9 GB, 3.5-4.7 GB in swap), tok/s:
+
+| layers on Metal | decode | paged in, 3 runs | prompt |
+|---:|---:|---:|---:|
+| 29 | 4.5, 4.8 | 47, 36 GiB | 45.6, 43.3 |
+| 26 | 7.8, 6.4 | 14, 16 | |
+| 22 | 10.1, 8.2 | 9, 10 | 37.0, 38.8 |
+| 12 | | | 29.7 (one round) |
+| 0 | 12.3, 12.1 | 5, 6 | 29.2, 34.8 |
+
+The opencode task of the section below, seconds, a new server each run, the splits alternated; the
+first session evaluates the whole prompt (6891 tokens), the later ones take 6144 from
+`--prompt-cache`. Every run fixed the bug.
+
+| layers on Metal | first session | later sessions |
+|---:|---:|---:|
+| 29 | 254 | 157, 185, 100 |
+| 22 | 301 | 92, 97, 76 |
+| 0 | 319 | 72, 66, 66 |
+
+So an MoE model larger than Metal's working set runs on the CPU by default (`fitting_layers`);
+`--gpu-layers 29` is still the faster start on a prompt never seen. Qwen3-30B-A3B, which is within
+it, keeps its 47 of 48 layers. Not measured: this Mac with Docker closed, or one with more memory.
+
 ## 2026-12-16: Qwen4-35B-A3B as a coding agent on a Mac it doesn't fit (M4, 24 GB)
 
 opencode 1.18.5 against `rli-server -m <model> --ctx 32768 --prompt-cache <dir>`, 29 of 40 layers
