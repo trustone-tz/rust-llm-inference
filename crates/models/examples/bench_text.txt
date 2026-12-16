@@ -1,0 +1,1895 @@
+# Architecture
+
+This is a map of the engine: what each part does, how a request flows through it, and the
+design rules that shape the code. The README covers using it; `CLAUDE.md` holds the detailed
+design notes and the measurements behind each decision; `docs/benchmarks.md` holds every
+number. Where this document says a choice "was faster", the run is recorded there.
+
+## Goals and constraints
+
+- **Small machines first.** CPU-only hosts, Apple unified memory and GPUs with little VRAM.
+  Memory, not arithmetic, is the budget that decides most designs.
+- **No ML framework.** Tensors, kernels, the GGUF loader, tokenizers and model graphs are all
+  written here. The only GPU dependencies are the platform APIs (Metal; the CUDA driver and
+  NVRTC, loaded at run time).
+- **GGUF only**, memory-mapped. Quantized weights are read where they lie in the file.
+- **One code path per decision, measured.** A kernel or layout is kept because a benchmark
+  showed it faster on the hardware it targets; ones that lost are documented and removed.
+
+## Crates
+
+Dependencies flow downward only.
+
+```
+ rli (crates/cli)            rli-server (crates/server)
+ one-shot + chat CLI         OpenAI-compatible HTTP + chat page
+          \                      /
+           \                    /
+            rli-models (crates/models)
+            config, model graph, KV sessions, tokenizers, chat templates,
+            sampler, stop strings, Engine; the Metal and CUDA accelerators
+                         |
+            rli-core (crates/core)
+            dtypes and quant blocks, CPU kernels (SIMD), ops,
+            GPU primitives: metal.rs + metal.metal, cuda.rs + cuda.cu
+                         |
+            rli-gguf (crates/gguf)
+            mmap GGUF parser (and a small writer for tests)
+```
+
+| Crate | Main files | Role |
+|---|---|---|
+| `rli-gguf` | `lib.rs`, `writer.rs` | Parses the header, metadata and tensor table of a memory-mapped file; tensors are absolute file offsets. Rejects malformed headers. |
+| `rli-core` | `quant.rs`, `matrix.rs`, `qdot.rs`, `simd.rs`, `ops.rs`, `half.rs` | Block layouts and f32 reference dequantization; `QMatrix` matvec/matmul over quantized rows; int8 dot-product kernels (NEON, AVX2, AVX-512 VNNI, AMX, portable); RMSNorm, RoPE, softmax, SwiGLU. |
+| | `metal.rs`, `metal.metal` | Metal device, buffers and kernels (feature `metal`). |
+| | `cuda.rs`, `cuda.cu` | CUDA device, buffers, launch batching and graphs, and kernels (feature `cuda`). |
+| `rli-models` | `config.rs`, `model.rs` | Architecture config (`Arch`: Llama, Qwen2, Qwen3, Qwen2Moe, Qwen3Moe); weight loading and shape checks; the decoder forward pass on the CPU; KV `Session`; the `Accelerator` trait. |
+| | `metal.rs`, `cuda.rs`, `backend.rs` | The two `Accelerator` implementations, and `backend::attach` which picks the one compiled in. |
+| | `tokenizer.rs`, `chat.rs`, `sampler.rs`, `stop.rs`, `engine.rs` | SPM and byte-level BPE tokenizers; chat formatting chosen by fingerprinting the GGUF's Jinja template; sampling; stop strings; `Engine`, the generation loop both binaries share. |
+| `rli`, `rli-server` | `main.rs`, `http.rs`, `api.rs`, `chat.html` | Thin binaries: argument parsing, I/O, and (server) std-only HTTP with SSE streaming. |
+
+## Life of a request
+
+1. **Load.** `Engine::load` maps the GGUF file, builds `Config` from its metadata, and
+   `Model::load` resolves every tensor to a `Weight` (type, shape, file offset) after checking
+   its shape against the config. Nothing is copied: a `Weight` is a view into the mapping. The
+   tokenizer and chat template are read from metadata.
+2. **Offload.** `backend::attach_default` gives the first *N* layers to the GPU backend built in
+   (all of them by default, or as many as fit; `--gpu-layers N` makes it exact). The backend
+   becomes the model's `Accelerator`.
+3. **Prompt.** The server or CLI renders the chat messages with the model's template and
+   tokenizes them. `Engine::generate` compares the tokens with what the session already holds
+   and keeps the common prefix's KV cache, then evaluates the rest in slices
+   (`Model::prompt_slice`, 256 tokens or 512 when the GPU runs every layer), checking for
+   cancellation between slices.
+4. **Forward pass.** `Model::forward_batch` embeds the tokens, hands them to the accelerator
+   (`Accelerator::forward_batch`) for its layers, then runs any remaining layers on the CPU
+   (`cpu_layers`, in chunks of 128 tokens), the final norm and the output head. Only the last
+   token's logits are computed.
+5. **Decode.** Each step samples a token (`Sampler`), checks end-of-turn tokens and stop
+   strings, streams the text out as it becomes valid UTF-8, and runs a one-token forward pass.
+   A client disconnect or a stalled write cancels generation; the session stays consistent.
+
+## The model graph
+
+A decoder layer is the usual pre-norm block: RMSNorm, Q/K/V projections (with biases or
+per-head Q/K norms where the architecture has them), RoPE, causal attention over the KV cache,
+output projection added to the residual stream, RMSNorm, then the feed-forward network: a
+SwiGLU MLP (`Ffn::Dense`) or a routed mixture of experts (`Ffn::Moe`), whose router picks the
+top-k experts per token and whose outputs are summed by the router's weights (plus a shared
+expert for Qwen2-MoE).
+
+The same graph runs on every backend; backends differ only in how they schedule and fuse it.
+
+## Memory model
+
+- **Weights stay in the mapping.** The CPU reads them in place. Metal wraps the offloaded
+  layers' file ranges as no-copy buffers (unified memory). CUDA copies only the offloaded
+  layers into one VRAM arena. `--repack` (CPU, off by default) is the one exception: it copies
+  Q4_K weights into an interleaved layout that is faster on some x86 CPUs.
+- **KV caches are f16** on every backend (f32 in `precise` mode), grown as tokens arrive: the
+  CPU cache per token, Metal's by doubling, CUDA's preallocated per session.
+- **Scratch is sized to the work seen**, not the worst case: on a model that barely fits, a
+  few tens of MB decide whether the GPU can run it.
+- **Model files are untrusted.** Shapes and metadata are checked against each other at load,
+  because GPU kernels do no bounds checks. A test corrupts headers and requires an error, never
+  a panic.
+
+## Backends
+
+### CPU (always built)
+
+- Activations are quantized to int8 per 32 values (`Q8Act`), and weights are multiplied in
+  their own block format by integer dot-product kernels in `qdot.rs`, chosen at run time from
+  the CPU's features. Every kernel has a portable fallback.
+- Decode is one row at a time (`k_rows`, `dot_rows`); prompts multiply blocks of weight rows
+  against a chunk of tokens while they are in cache (`QMatrix::matmul_with`), using `smmla` on
+  ARM and interleaved 8- or 16-row panels with AVX2 / AVX-512 VNNI / AMX on x86.
+- Work is spread over rayon's pool (`pool()`), with the calling thread as one of its workers.
+
+### Metal (macOS)
+
+- Each token's offloaded layers are encoded into one command buffer with one sync; the encoder
+  is concurrent and barriers are placed only where a dispatch reads what the one before it
+  wrote.
+- Decode is weight streaming, so kernels are fused to cut dependent dispatches (matvec plus
+  residual add, gate/up/activation in one, RoPE plus cache store).
+- Prompts run in 512-token chunks on `simdgroup_matrix` tiles; attention over the f16 cache has
+  staged and split-context kernels.
+- MoE decode routes on the GPU with no sync; prompts route on the CPU once per layer and chunk.
+
+### CUDA
+
+- Kernels are compiled at run time with NVRTC from `cuda.cu`, in up to three compiles: the
+  base one; the tensor-core kernels (`RLI_MMA`, capability 8.0+); and the "lean" kernels for
+  Blackwell (`RLI_MMK`, capability 12.0+, e.g. the RTX 5090).
+- `Batch` queues a pass's launches. A decoded token, and each prompt-chunk length, is captured
+  as a CUDA graph and replayed; launches whose arguments change update their graph node. A
+  decoded token's position is read from a device word, so a replay usually updates nothing.
+- Kernels that produce a matmul's input write it in the form the matmul reads (int8 or f16,
+  the `Fed` enum), so long prompts have no separate conversion launches.
+- The matmul kernel is picked per matrix and chunk length (`mm_each`): int8 matvecs for decode,
+  direct and dense f16 tensor-core kernels for short and medium chunks, dequantize-plus-GEMM or
+  the lean int8 kernels for long ones.
+- Prompt attention is one fused flash kernel on the lean GPUs (otherwise three tiled launches);
+  decode splits long contexts over blocks and merges them.
+- MoE layers route on the GPU in decode and prompts alike. Long chunks sort (token, expert)
+  pairs by expert (`moe_group`) so each expert's weights are decoded once for all its tokens.
+
+### Choosing and mixing
+
+Offload is by layer, never by individual matmul (per-matmul offload measured slower than the
+CPU). A model that doesn't fit runs its first *N* layers on the GPU and the rest on the CPU;
+the two halves hand over the hidden state once per pass.
+
+## Accuracy
+
+There are two numeric modes:
+
+- **Default (fast).** Int8 activations on the CPU and in CUDA's int8 kernels, f16 tiles and
+  caches on the GPUs. Logits differ from f32 by roughly 0.1–0.6, and the top-1 token is
+  preserved.
+- **`precise`.** f32 activations everywhere. Logits match an independent NumPy forward pass
+  (`scripts/ref_forward.py`) to about 1e-5 on the CPU and 1e-4 on Metal.
+
+Tests that compare logits use `precise`. Different SIMD kernels, and some GPU kernels whose
+parts add in varying order, can legitimately differ in the last bits. So a kernel is validated
+against `precise`, not against another kernel's output text.
+
+## Validation and tooling
+
+| What | How |
+|---|---|
+| Unit and integration tests | `cargo test --workspace --release` (CPU, plus Metal on macOS); CI runs fmt, clippy and the Linux x86 tests, which are the only run of the AVX2 kernels |
+| CUDA | checked by hand on an NVIDIA GPU: tests with and without the tensor-core and lean kernels, and logits against the NumPy reference |
+| Logits | `dump_logits --precise` against `scripts/ref_forward.py`, batched and `--per-token` |
+| Tokenizer, chat format | `scripts/check_tokenizer.py`, `scripts/check_chat_template.py` |
+| Int8 accuracy | `eval_quant`: perplexity, KL divergence and top-1 agreement against f32 |
+| Speed | `bench` (fixed-length prompt and decode runs), kernel microbenchmarks, `scripts/bench_compare.py` against llama.cpp; `RLI_METAL_PROF=1` / `RLI_CUDA_PROF=1` time each kernel |
+
+## Where to start reading
+
+- One token end to end on the CPU: `Model::forward_batch` and `cpu_layers` in
+  `crates/models/src/model.rs`.
+- How a backend plugs in: the `Accelerator` trait in the same file, then `Cuda::pass` in
+  `crates/models/src/cuda.rs` or `Metal::pass` in `crates/models/src/metal.rs`.
+- A kernel and its host side: for example `attn_flash` in `crates/core/src/cuda.cu` and
+  `Batch::attention` in `crates/core/src/cuda.rs`.
+- The generation loop: `Engine::generate` in `crates/models/src/engine.rs`.
+//! Next-token sampling: repetition penalty, temperature, top-k, top-p.
+
+#[derive(Clone, Debug)]
+pub struct SamplerConfig {
+    /// `<= 0` means greedy (argmax).
+    pub temperature: f32,
+    /// `0` disables top-k.
+    pub top_k: usize,
+    /// `>= 1` disables nucleus sampling.
+    pub top_p: f32,
+    /// `1.0` disables the penalty.
+    pub repeat_penalty: f32,
+    pub repeat_last_n: usize,
+    pub seed: u64,
+}
+
+impl Default for SamplerConfig {
+    fn default() -> Self {
+        Self {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            repeat_penalty: 1.1,
+            repeat_last_n: 64,
+            seed: 0x5eed,
+        }
+    }
+}
+
+/// A distribution over tokens: candidate ids with weights, not normalized (masked ones weigh 0).
+pub type Dist = Vec<(u32, f32)>;
+
+/// Candidates sorted on the first top-p pass; more are sorted only if they fall short.
+const NUCLEUS_FIRST: usize = 64;
+
+pub struct Sampler {
+    cfg: SamplerConfig,
+    state: u64,
+}
+
+impl Sampler {
+    pub fn new(cfg: SamplerConfig) -> Self {
+        let state = cfg.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        Self { cfg, state }
+    }
+
+    fn uniform(&mut self) -> f32 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        (self.state >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    /// Picks the next token. `history` is the token sequence so far (for repetition penalty).
+    pub fn sample(&mut self, logits: &mut [f32], history: &[u32]) -> u32 {
+        self.penalize(logits, history);
+        if self.cfg.temperature <= 0.0 {
+            return argmax(logits);
+        }
+        let cand = self.weights(logits);
+        self.pick(&cand)
+    }
+
+    /// The distribution `sample` draws from at temperature > 0: candidate ids with weights
+    /// (not normalized; masked tokens weigh 0), after the penalty, top-k, temperature and top-p.
+    pub fn probs(&self, logits: &mut [f32], history: &[u32]) -> Dist {
+        self.penalize(logits, history);
+        self.weights(logits)
+    }
+
+    /// Draws a token from `cand` (as [`Sampler::probs`] returns) with this sampler's stream.
+    pub fn pick(&mut self, cand: &[(u32, f32)]) -> u32 {
+        // Masked tokens (-inf, weight 0) are never picked while any other remains: not by a
+        // draw of exactly 0, nor by the fallback when rounding leaves `r` above 0 at the end.
+        let total: f32 = cand.iter().map(|c| c.1).sum();
+        let mut r = self.uniform() * total;
+        for &(id, p) in cand {
+            r -= p;
+            if p > 0.0 && r <= 0.0 {
+                return id;
+            }
+        }
+        cand.iter()
+            .rev()
+            .find(|c| c.1 > 0.0)
+            .or(cand.last())
+            .expect("at least one candidate")
+            .0
+    }
+
+    /// One step of speculative sampling: `x` was drawn from `q`, and the target distribution
+    /// is `p` (both as [`Sampler::probs`] returns). `x` stands with probability
+    /// min(1, p(x)/q(x)) (`None`); otherwise the token returned is drawn from max(0, p - q),
+    /// normalized, so that whichever is taken is distributed as `p`, whatever `q` is.
+    pub fn verify(&mut self, p: &[(u32, f32)], q: &[(u32, f32)], x: u32) -> Option<u32> {
+        let mass = |d: &[(u32, f32)], id: u32| d.iter().find(|c| c.0 == id).map_or(0.0, |c| c.1);
+        let p_sum: f32 = p.iter().map(|c| c.1).sum();
+        let q_sum: f32 = q.iter().map(|c| c.1).sum();
+        let (px, qx) = (mass(p, x) / p_sum, mass(q, x) / q_sum);
+        if self.uniform() * qx < px {
+            return None;
+        }
+        let mut qn: Vec<(u32, f32)> = q.iter().map(|&(id, w)| (id, w / q_sum)).collect();
+        qn.sort_unstable_by_key(|c| c.0);
+        let residual: Vec<(u32, f32)> = p
+            .iter()
+            .map(|&(id, w)| {
+                let qi = qn
+                    .binary_search_by_key(&id, |c| c.0)
+                    .map_or(0.0, |i| qn[i].1);
+                (id, (w / p_sum - qi).max(0.0))
+            })
+            .collect();
+        // A rejection means q(x) > p(x), so the residual has mass q(x) - p(x) or more; only
+        // rounding can leave it none, with p and q all but equal, and then p is what it is.
+        if residual.iter().any(|c| c.1 > 0.0) {
+            Some(self.pick(&residual))
+        } else {
+            Some(self.pick(p))
+        }
+    }
+
+    fn penalize(&self, logits: &mut [f32], history: &[u32]) {
+        if self.cfg.repeat_penalty == 1.0 {
+            return;
+        }
+        let start = history.len().saturating_sub(self.cfg.repeat_last_n);
+        let mut seen = std::collections::HashSet::new();
+        for &t in &history[start..] {
+            if seen.insert(t)
+                && let Some(l) = logits.get_mut(t as usize)
+            {
+                // Same rule as llama.cpp / CTRL: shrink positive logits, push negative ones down.
+                *l = if *l > 0.0 {
+                    *l / self.cfg.repeat_penalty
+                } else {
+                    *l * self.cfg.repeat_penalty
+                };
+            }
+        }
+    }
+
+    /// Top-k, temperature and top-p over penalized logits (temperature > 0).
+    fn weights(&self, logits: &[f32]) -> Dist {
+        let mut cand: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (i as u32, l))
+            .collect();
+        let k = if self.cfg.top_k == 0 {
+            cand.len()
+        } else {
+            self.cfg.top_k.min(cand.len())
+        };
+        let desc = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1);
+        if k < cand.len() {
+            cand.select_nth_unstable_by(k - 1, desc);
+            cand.truncate(k);
+        }
+
+        let max = cand.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0;
+        for c in cand.iter_mut() {
+            c.1 = ((c.1 - max) / self.cfg.temperature).exp();
+            sum += c.1;
+        }
+        if self.cfg.top_p < 1.0 {
+            // The nucleus is usually a few dozen tokens: sort only the leading `m` candidates,
+            // doubling `m` until they reach the mass, instead of sorting the whole vocabulary.
+            let target = self.cfg.top_p * sum;
+            let mut m = NUCLEUS_FIRST.min(cand.len());
+            loop {
+                if m < cand.len() {
+                    cand.select_nth_unstable_by(m - 1, desc);
+                }
+                cand[..m].sort_unstable_by(desc);
+                let mut cum = 0.0;
+                if let Some(i) = cand[..m].iter().position(|c| {
+                    cum += c.1;
+                    cum >= target
+                }) {
+                    cand.truncate(i + 1);
+                    break;
+                }
+                if m == cand.len() {
+                    break; // rounding left the total just short of the target: keep them all
+                }
+                m = (2 * m).min(cand.len());
+            }
+        }
+        cand
+    }
+}
+
+pub fn argmax(x: &[f32]) -> u32 {
+    // The largest value first, 16 running maxima at a time (which the compiler vectorizes; a
+    // fold that carries the index doesn't, and cost 100 us over a 128k vocabulary), then
+    // where it first occurs.
+    let mut best = [f32::NEG_INFINITY; 16];
+    let (chunks, rest) = x.as_chunks::<16>();
+    for c in chunks {
+        for (b, &v) in best.iter_mut().zip(c) {
+            if v > *b {
+                *b = v;
+            }
+        }
+    }
+    let max = best
+        .iter()
+        .chain(rest)
+        .fold(f32::NEG_INFINITY, |m, &v| if v > m { v } else { m });
+    x.iter().position(|&v| v == max).unwrap_or(0) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argmax_is_the_first_largest_value_at_any_length() {
+        for len in [1, 15, 16, 17, 40, 1000] {
+            for at in [0, len / 2, len - 1] {
+                let mut x: Vec<f32> = (0..len).map(|i| -(i as f32) - 1.0).collect();
+                x[at] = 5.0;
+                assert_eq!(argmax(&x), at as u32, "len {len}");
+                x[len - 1] = 5.0; // a tie goes to the first
+                assert_eq!(argmax(&x), at as u32, "len {len}");
+                x[0] = f32::NAN;
+                assert_eq!(argmax(&x), if at == 0 { len as u32 - 1 } else { at as u32 });
+            }
+        }
+        assert_eq!(argmax(&[]), 0);
+    }
+
+    #[test]
+    fn zero_temperature_is_greedy() {
+        let mut s = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        });
+        assert_eq!(s.sample(&mut [0.1, 3.0, -1.0, 2.9], &[]), 1);
+    }
+
+    #[test]
+    fn top_k_one_always_picks_the_max() {
+        let mut s = Sampler::new(SamplerConfig {
+            top_k: 1,
+            temperature: 5.0,
+            repeat_penalty: 1.0,
+            ..Default::default()
+        });
+        for _ in 0..50 {
+            assert_eq!(s.sample(&mut [0.0, 1.0, 0.5, 0.9], &[]), 1);
+        }
+    }
+
+    #[test]
+    fn top_p_excludes_the_tail() {
+        // p = softmax([10, 10, 0, 0]) ~ [0.5, 0.5, 2e-5, 2e-5]: top_p 0.9 keeps only tokens 0 and 1.
+        let cfg = SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.9,
+            repeat_penalty: 1.0,
+            seed: 9,
+            ..Default::default()
+        };
+        let mut s = Sampler::new(cfg);
+        let mut seen = [0; 4];
+        for _ in 0..500 {
+            seen[s.sample(&mut [10.0, 10.0, 0.0, 0.0], &[]) as usize] += 1;
+        }
+        assert_eq!(seen[2] + seen[3], 0);
+        assert!(seen[0] > 150 && seen[1] > 150, "{seen:?}");
+    }
+
+    #[test]
+    fn top_p_nucleus_wider_than_first_pass_is_exact() {
+        // Logits fall linearly, so the nucleus is a prefix of token ids; at top_p 0.9 it is
+        // ~230 tokens, so the partial sort has to widen past its first pass.
+        let logits: Vec<f32> = (0..2000).map(|i| -0.01 * i as f32).collect();
+        let w: Vec<f64> = logits.iter().map(|&l| (l as f64).exp()).collect();
+        let total: f64 = w.iter().sum();
+        let mut cum = 0.0;
+        let cutoff = w.iter().position(|&x| {
+            cum += x / total;
+            cum >= 0.9
+        });
+        let cutoff = cutoff.expect("nucleus within vocab");
+        assert!(cutoff > NUCLEUS_FIRST);
+        let mut s = Sampler::new(SamplerConfig {
+            temperature: 1.0,
+            top_k: 0,
+            top_p: 0.9,
+            repeat_penalty: 1.0,
+            seed: 3,
+            ..Default::default()
+        });
+        let picks: Vec<u32> = (0..3000)
+            .map(|_| s.sample(&mut logits.clone(), &[]))
+            .collect();
+        assert!(
+            picks.iter().all(|&p| p as usize <= cutoff),
+            "sampled outside the nucleus"
+        );
+        assert!(
+            picks.iter().any(|&p| p as usize > 2 * NUCLEUS_FIRST),
+            "nucleus was cut short"
+        );
+    }
+
+    #[test]
+    fn masked_tokens_are_never_sampled() {
+        // One allowed token at the far end of the vocabulary; the rest masked out. The fallback
+        // used to return the last candidate, and a zero draw the first, whatever their weight.
+        for seed in 0..200 {
+            let mut s = Sampler::new(SamplerConfig {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                repeat_penalty: 1.0,
+                seed,
+                ..Default::default()
+            });
+            let mut logits = vec![f32::NEG_INFINITY; 1000];
+            logits[500] = 0.0;
+            assert_eq!(s.sample(&mut logits, &[]), 500);
+        }
+    }
+
+    #[test]
+    fn repeat_penalty_demotes_recent_tokens() {
+        let mut s = Sampler::new(SamplerConfig {
+            temperature: 0.0,
+            repeat_penalty: 2.0,
+            ..Default::default()
+        });
+        assert_eq!(s.sample(&mut [3.0, 2.0], &[0]), 1);
+    }
+
+    #[test]
+    fn verify_of_draws_from_q_is_distributed_as_p() {
+        // q favours token 0, which p barely wants; p wants token 3, which q never proposes, and
+        // token 4 is masked in both. Whatever q proposes, what is taken must follow p.
+        let p = [(0, 0.1), (1, 0.2), (2, 0.3), (3, 0.4), (4, 0.0)];
+        let q = [(4, 0.0), (2, 1.0), (0, 6.0), (1, 2.0), (5, 1.0)];
+        let cfg = |seed| SamplerConfig {
+            seed,
+            ..Default::default()
+        };
+        let (mut target, mut draft) = (Sampler::new(cfg(1)), Sampler::new(cfg(2)));
+        let n = 200_000;
+        let mut seen = [0usize; 6];
+        for _ in 0..n {
+            let x = draft.pick(&q);
+            let t = target.verify(&p, &q, x).unwrap_or(x);
+            seen[t as usize] += 1;
+        }
+        assert_eq!(seen[4] + seen[5], 0, "{seen:?}");
+        for &(id, w) in &p[..4] {
+            let (got, w) = (seen[id as usize] as f64 / n as f64, w as f64);
+            // 4 standard deviations of a share of n draws.
+            let sd = (w * (1.0 - w) / n as f64).sqrt();
+            assert!(
+                (got - w).abs() < 4.0 * sd,
+                "token {id}: {got} for {w}, {seen:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verify_keeps_a_guess_p_wants_more_than_q() {
+        let mut s = Sampler::new(SamplerConfig::default());
+        let (p, q) = ([(0, 3.0), (1, 1.0)], [(0, 1.0), (1, 1.0)]);
+        for _ in 0..100 {
+            assert_eq!(s.verify(&p, &q, 0), None);
+        }
+    }
+}
+# Verdict: rli against llama.cpp (2026-11-21)
+
+**Score: 1.13**: on a weighted average, rli v0.3.0 runs 13% faster than llama.cpp v0.9.0.
+1.00 would be level. Without one outlier (below) the score is **1.07**.
+
+Of 64 measured cases, rli is ahead in 37, level (within 3%) in 14 and behind in 13.
+
+The previous verdict (2026-11-19) scored 1.07, or 1.01 without the outlier, with CUDA measured on
+an A100. That GPU is no longer rented, so CUDA is now the RTX 5090.
+
+## Score by backend
+
+Each number is rli's speed divided by llama.cpp's (above 1 = ahead).
+
+| Backend | Prompts | Decode | Score |
+|---|---:|---:|---:|
+| CUDA (RTX 5090) | 1.12 | 0.97 | 1.04 |
+| Metal (Apple M4) | 0.97 | 1.04 | 1.00 |
+| Apple M4 CPU | 1.45 | 0.99 | 1.20 |
+| x86 CPU | 1.37 | 1.26 | 1.32 |
+| **Overall** | | | **1.13** |
+
+## How the score is weighted
+
+- The four backends count equally.
+- Within a backend, prompts and decode count equally.
+- Within prompts or decode, each model counts equally (on x86, each CPU type), however many
+  prompt lengths or thread counts were measured for it.
+- Every average is a geometric mean of the ratios, so 2x ahead and 2x behind cancel.
+
+## The outlier
+
+Qwen2.5-0.5B prompts on the M4 CPU are 2.3x ahead, because that file is mostly Q5_0 and Q8_0
+weights, where llama.cpp has no fast kernel without BLAS. It is one of two models in that cell
+and lifts the M4 CPU score from 0.95 to 1.20. Leaving it out, the overall score is 1.07.
+
+## Ahead
+
+- **x86, every CPU:** prompts 1.08-1.84x and decode 1.03-1.55x, except Llama-3.2-1B prompts on
+  the Xeon 6975P-C. Peak memory about half of llama.cpp's (weights stay in the file mapping).
+- **CUDA prompts from 8 to 256 tokens:** Mistral-7B 2-19%, Llama-3.2-1B 19-38%, Qwen3-30B-A3B
+  3-55% (except 16 tokens), and Llama-3.2-1B at every length.
+- **Metal:** Llama-3.2-1B at 16 tokens (38%), Mistral-7B prompts (1-4%), decode on small models
+  (4-15%).
+
+## Behind
+
+- **Metal prompts on very small models:** SmolLM2-135M 15-21%, Qwen2.5-0.5B 13% at 64 tokens.
+- **M4 CPU, Llama-3.2-1B:** prompts 7-12%, one-thread decode 12%.
+- **CUDA, Mistral-7B prompts from 512 tokens:** 6-8%; both engines run at the 575 W limit.
+- **CUDA decode:** 1-5% (Mistral-7B 4%, Qwen3-30B-A3B 5%, Llama-3.2-1B level).
+- **x86, Llama-3.2-1B prompts on the Xeon 6975P-C:** 10% (llama.cpp's AMX path).
+
+## Caveats
+
+- One run per backend on 2026-11-21 (`docs/benchmarks.md`, first section), not a best of many.
+  Run-to-run noise is about 5%, so a case within 3% is counted as level.
+- The Mac was shared with a Docker VM. Qwen3-30B-A3B could not be measured on Metal (it paged
+  from disk), so Metal's score has no MoE model; on 2026-11-16 its decode was 4% ahead.
+- Someone was using the RTX 5090's PC during its run; the two rounds of each cell still agreed
+  within 1% but one.
+- GitHub runners are picked at random: this time two Xeons with AMX and an EPYC 7763, no Zen 4
+  or Zen 5, where one-thread decode was up to 12% behind without `--repack`.
+- Different weights give a different number. Counting only K-quant models on the CPU hosts
+  would score lower; counting short GPU prompts more would score higher.
+"""Write tiny random MoE GGUFs (Mixtral-style llama, Qwen2-MoE with a shared expert, the
+Mixtral-style one with NVFP4 weights and their tensor scales, and DeepSeek V2- and V3-style
+ones), a dense Spark one and a Qwen4 one, using the reference `gguf` writer, for
+crates/models/tests/moe_reference.rs.
+
+usage: python scripts/make_tiny_moe.py <out_dir>    (needs `pip install gguf numpy`)
+"""
+import sys
+from pathlib import Path
+
+import numpy as np
+from gguf import GGMLQuantizationType as Q, GGUFWriter
+from gguf.quants import quantize
+
+out = Path(sys.argv[1])
+D, FF, SH_FF, N_EXP, TOP_K, LAYERS, HEADS, KV_HEADS = 64, 96, 64, 4, 2, 2, 4, 2
+HD = D // HEADS
+byte_chars = [chr(c) for c in range(33, 127)] + [chr(c) for c in range(161, 173)] + [chr(c) for c in range(174, 256)]
+extra = [chr(256 + i) for i in range(256 - len(byte_chars))]
+VOCAB = byte_chars + extra + ["he"]  # the 256 GPT-2 byte symbols plus one merge
+
+
+def build(arch: str, path: Path, seed: int, nvfp4: bool = False):
+    # NVFP4 blocks are 64 weights, so its expert rows are too.
+    ff = 128 if nvfp4 else FF
+    rng = np.random.default_rng(seed)
+    r = lambda *shape: (rng.standard_normal(shape) * 0.2).astype(np.float32)
+    w = GGUFWriter(str(path), arch)
+    w.add_block_count(LAYERS)
+    w.add_context_length(256)
+    w.add_embedding_length(D)
+    w.add_head_count(HEADS)
+    w.add_head_count_kv(KV_HEADS)
+    w.add_layer_norm_rms_eps(1e-5)
+    w.add_rope_freq_base(10000.0)
+    w.add_expert_count(N_EXP)
+    w.add_expert_used_count(TOP_K)
+    if arch == "llama":
+        w.add_feed_forward_length(ff)
+    else:
+        w.add_expert_feed_forward_length(ff)
+        w.add_expert_shared_feed_forward_length(SH_FF)
+    w.add_tokenizer_model("gpt2")
+    w.add_token_list(VOCAB)
+    w.add_token_merges(["h e"])
+
+    def q8(name, a):  # a has numpy shape (..., cols): GGUF dims are the reverse
+        if nvfp4:
+            return fp4(name, a.shape)
+        w.add_tensor(name, quantize(a, Q.Q8_0), raw_dtype=Q.Q8_0)
+
+    def fp4(name, shape):
+        # Random codes; scale bytes 0x18-0x1f (0.016-0.029 once halved) give weights of about
+        # the others' size. The tensor scale, one per expert for a stack, multiplies W x.
+        *outer, cols = shape
+        blocks = rng.integers(0, 256, (*outer, cols // 64, 36), dtype=np.uint8)
+        blocks[..., :4] = rng.integers(0x18, 0x20, (*outer, cols // 64, 4), dtype=np.uint8)
+        w.add_tensor(name, blocks.reshape(*outer, -1), raw_dtype=Q.NVFP4)
+        n = outer[0] if len(outer) == 2 else 1
+        w.add_tensor(name.replace(".weight", ".scale"), rng.uniform(0.6, 1.4, n).astype(np.float32))
+
+    w.add_tensor("token_embd.weight", r(len(VOCAB), D))
+    w.add_tensor("output_norm.weight", 1 + r(D))
+    q8("output.weight", r(len(VOCAB), D))
+    for i in range(LAYERS):
+        p = f"blk.{i}."
+        w.add_tensor(p + "attn_norm.weight", 1 + r(D))
+        w.add_tensor(p + "ffn_norm.weight", 1 + r(D))
+        q8(p + "attn_q.weight", r(D, D))
+        q8(p + "attn_k.weight", r(KV_HEADS * HD, D))
+        q8(p + "attn_v.weight", r(KV_HEADS * HD, D))
+        q8(p + "attn_output.weight", r(D, D))
+        if arch == "qwen2moe":
+            for n, rows in (("q", D), ("k", KV_HEADS * HD), ("v", KV_HEADS * HD)):
+                w.add_tensor(p + f"attn_{n}.bias", r(rows))
+        w.add_tensor(p + "ffn_gate_inp.weight", r(N_EXP, D) * 5)  # sharper routing
+        q8(p + "ffn_gate_exps.weight", r(N_EXP, ff, D))
+        q8(p + "ffn_up_exps.weight", r(N_EXP, ff, D))
+        q8(p + "ffn_down_exps.weight", r(N_EXP, D, ff))
+        if arch == "qwen2moe":
+            w.add_tensor(p + "ffn_gate_inp_shexp.weight", r(D))
+            q8(p + "ffn_gate_shexp.weight", r(SH_FF, D))
+            q8(p + "ffn_up_shexp.weight", r(SH_FF, D))
+            q8(p + "ffn_down_shexp.weight", r(D, SH_FF))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def build_deepseek(path: Path, seed: int, v3: bool):
+    """DeepSeek's latent attention with YaRN, a dense first layer, then MoE with shared experts.
+    V2-style: full queries, `attn_kv_b` (files converted before llama.cpp split it), softmax
+    routing. V3-style: low-rank queries, `attn_k_b` / `attn_v_b`, sigmoid routing with a bias,
+    in 2 of 4 expert groups, normalized and scaled."""
+    arch, n_exp, top_k, kvl, nope, rd, vd, ql = "deepseek2", 8, 3, 32, 32, 16, 32, 32
+    rng = np.random.default_rng(seed)
+    r = lambda *shape: (rng.standard_normal(shape) * 0.2).astype(np.float32)
+    w = GGUFWriter(str(path), arch)
+    w.add_block_count(3)
+    w.add_context_length(256)
+    w.add_embedding_length(D)
+    w.add_head_count(HEADS)
+    w.add_layer_norm_rms_eps(1e-6)
+    w.add_rope_freq_base(10000.0)
+    w.add_rope_dimension_count(rd)
+    w.add_expert_count(n_exp)
+    w.add_expert_used_count(top_k)
+    w.add_feed_forward_length(FF)
+    w.add_expert_feed_forward_length(32)
+    w.add_uint32(f"{arch}.leading_dense_block_count", 1)
+    w.add_uint32(f"{arch}.expert_shared_count", 2)
+    w.add_uint32(f"{arch}.attention.kv_lora_rank", kvl)
+    w.add_string(f"{arch}.rope.scaling.type", "yarn")
+    w.add_float32(f"{arch}.rope.scaling.factor", 4.0)
+    w.add_uint32(f"{arch}.rope.scaling.original_context_length", 64)
+    w.add_float32(f"{arch}.rope.scaling.yarn_log_multiplier", 0.1)
+    if v3:
+        # As llama.cpp writes them for split k_b / v_b: one KV head of latent plus rotated dims.
+        w.add_head_count_kv(1)
+        w.add_key_length(kvl + rd)
+        w.add_value_length(kvl)
+        w.add_uint32(f"{arch}.attention.key_length_mla", nope + rd)
+        w.add_uint32(f"{arch}.attention.value_length_mla", vd)
+        w.add_uint32(f"{arch}.attention.q_lora_rank", ql)
+        w.add_uint32(f"{arch}.expert_gating_func", 2)
+        w.add_uint32(f"{arch}.expert_group_count", 4)
+        w.add_uint32(f"{arch}.expert_group_used_count", 2)
+        w.add_bool(f"{arch}.expert_weights_norm", True)
+        w.add_float32(f"{arch}.expert_weights_scale", 2.5)
+    else:
+        w.add_head_count_kv(HEADS)
+        w.add_key_length(nope + rd)
+        w.add_value_length(vd)
+    w.add_tokenizer_model("gpt2")
+    w.add_token_list(VOCAB)
+    w.add_token_merges(["h e"])
+    q8 = lambda name, a: w.add_tensor(name, quantize(a, Q.Q8_0), raw_dtype=Q.Q8_0)
+    w.add_tensor("token_embd.weight", r(len(VOCAB), D))
+    w.add_tensor("output_norm.weight", 1 + r(D))
+    q8("output.weight", r(len(VOCAB), D))
+    for i in range(3):
+        p = f"blk.{i}."
+        w.add_tensor(p + "attn_norm.weight", 1 + r(D))
+        w.add_tensor(p + "ffn_norm.weight", 1 + r(D))
+        if v3:
+            q8(p + "attn_q_a.weight", r(ql, D))
+            w.add_tensor(p + "attn_q_a_norm.weight", 1 + r(ql))
+            q8(p + "attn_q_b.weight", r(HEADS * (nope + rd), ql))
+            q8(p + "attn_k_b.weight", r(HEADS, kvl, nope))
+            q8(p + "attn_v_b.weight", r(HEADS, vd, kvl))
+        else:
+            q8(p + "attn_q.weight", r(HEADS * (nope + rd), D))
+            q8(p + "attn_kv_b.weight", r(HEADS * (nope + vd), kvl))
+        q8(p + "attn_kv_a_mqa.weight", r(kvl + rd, D))
+        w.add_tensor(p + "attn_kv_a_norm.weight", 1 + r(kvl))
+        q8(p + "attn_output.weight", r(D, HEADS * vd))
+        if i == 0:
+            q8(p + "ffn_gate.weight", r(FF, D))
+            q8(p + "ffn_up.weight", r(FF, D))
+            q8(p + "ffn_down.weight", r(D, FF))
+            continue
+        w.add_tensor(p + "ffn_gate_inp.weight", r(n_exp, D) * 5)
+        if v3:
+            w.add_tensor(p + "exp_probs_b.bias", r(n_exp) * 0.5)
+        q8(p + "ffn_gate_exps.weight", r(n_exp, 32, D))
+        q8(p + "ffn_up_exps.weight", r(n_exp, 32, D))
+        q8(p + "ffn_down_exps.weight", r(n_exp, D, 32))
+        q8(p + "ffn_gate_shexp.weight", r(64, D))
+        q8(p + "ffn_up_shexp.weight", r(64, D))
+        q8(p + "ffn_down_shexp.weight", r(D, 64))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def build_spark(path: Path, seed: int):
+    """Spark X2.5/X2.6: fused QKV, a BF16 gate per head, GELU FFN, and an 8-position window on
+    three of four layers, which rotate all head dims by one theta where the full layer rotates
+    a quarter of them by another."""
+    arch, layers, hd = "spark2_5", 4, 32
+    rng = np.random.default_rng(seed)
+    r = lambda *shape: (rng.standard_normal(shape) * 0.2).astype(np.float32)
+    w = GGUFWriter(str(path), arch)
+    w.add_block_count(layers)
+    w.add_context_length(256)
+    w.add_embedding_length(D)
+    w.add_feed_forward_length(FF)
+    w.add_head_count(HEADS)
+    w.add_head_count_kv(KV_HEADS)
+    w.add_key_length(hd)
+    w.add_value_length(hd)
+    w.add_layer_norm_rms_eps(1e-6)
+    w.add_rope_freq_base(500000.0)
+    w.add_rope_dimension_count(hd // 4)
+    w.add_float32(f"{arch}.rope.freq_base_swa", 10000.0)
+    w.add_uint32(f"{arch}.rope.dimension_count_swa", hd)
+    w.add_uint32(f"{arch}.attention.sliding_window", 8)
+    w.add_array(f"{arch}.attention.sliding_window_pattern", [True, True, False, True])
+    w.add_tokenizer_model("gpt2")
+    w.add_token_list(VOCAB)
+    w.add_token_merges(["h e"])
+    q8 = lambda name, a: w.add_tensor(name, quantize(a, Q.Q8_0), raw_dtype=Q.Q8_0)
+    w.add_tensor("token_embd.weight", r(len(VOCAB), D))
+    w.add_tensor("output_norm.weight", 1 + r(D))
+    q8("output.weight", r(len(VOCAB), D))
+    for i in range(layers):
+        p = f"blk.{i}."
+        w.add_tensor(p + "attn_norm.weight", 1 + r(D))
+        w.add_tensor(p + "ffn_norm.weight", 1 + r(D))
+        q8(p + "attn_qkv.weight", r((HEADS + 2 * KV_HEADS) * hd, D))
+        w.add_tensor(p + "attn_gate.weight", quantize(r(HEADS, D) * 5, Q.BF16), raw_dtype=Q.BF16)
+        q8(p + "attn_output.weight", r(D, HEADS * hd))
+        q8(p + "ffn_gate.weight", r(FF, D))
+        q8(p + "ffn_up.weight", r(FF, D))
+        q8(p + "ffn_down.weight", r(D, FF))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def build_qwen4(path: Path, seed: int):
+    """Qwen4 (qwen4exp): four residual streams mixed by hyper-connections, three gated DeltaNet
+    layers then a QSA one whose indexer keeps 2 blocks of 4 keys (the 24-token prompt has up to
+    6), an n-gram hash embedding on layer 1 whose EOS is ',' (so the prompt cuts its window), and
+    MoE with a gated shared expert. Names, types and multipliers as in the real file."""
+    from gguf import GGUFValueType as V
+    arch, layers, hc, lr, hd, n_exp, ff = "qwen4exp", 4, 4, 32, 32, 4, 32
+    dk, n_k, n_v = 16, 2, 4  # DeltaNet: state size, K heads, V heads
+    ih, idim = 2, 16  # indexer heads, head size
+    ple_vocab = [97, 101, 103, 107]
+    rng = np.random.default_rng(seed)
+    r = lambda *shape: (rng.standard_normal(shape) * 0.2).astype(np.float32)
+    A = arch + "."
+    w = GGUFWriter(str(path), arch)
+    w.add_block_count(layers)
+    w.add_context_length(256)
+    w.add_embedding_length(D)
+    w.add_head_count(HEADS)
+    w.add_head_count_kv(KV_HEADS)
+    w.add_key_length(hd)
+    w.add_value_length(hd)
+    w.add_layer_norm_rms_eps(1e-6)
+    w.add_rope_freq_base(10000000.0)
+    w.add_rope_dimension_count(8)
+    w.add_expert_count(n_exp)
+    w.add_expert_used_count(2)
+    w.add_expert_feed_forward_length(ff)
+    w.add_expert_shared_feed_forward_length(ff)
+    u32s = lambda k, a: w.add_key_value(A + k, a, V.ARRAY, sub_type=V.UINT32)
+    u64s = lambda k, a: w.add_key_value(A + k, a, V.ARRAY, sub_type=V.UINT64)
+    u32s("rope.dimension_sections", [2, 1, 1, 0])
+    for k, v in (("ssm.conv_kernel", 4), ("ssm.state_size", dk), ("ssm.group_count", n_k),
+                 ("ssm.time_step_rank", n_v), ("ssm.inner_size", dk * n_v), ("full_attention_interval", 4),
+                 ("hyper_connection.count", hc), ("hyper_connection.low_rank", lr),
+                 ("attention.indexer.head_count", ih), ("attention.indexer.key_length", idim),
+                 ("attention.indexer.top_k", 8), ("ple.ngram_size", 3), ("ple.heads_per_ngram", 2),
+                 ("ple.conv_kernel", 4), ("ple.eos_token_id", VOCAB.index(",")),
+                 ("embedding_length_per_layer_input", D // 4)):
+        w.add_uint32(A + k, v)
+    w.add_array(A + "attention.recurrent_layers", [True, True, True, False])
+    u32s("attention.compress_ratios", [0, 0, 0, 4])
+    w.add_key_value(A + "ple.layers", [1], V.ARRAY, sub_type=V.INT32)
+    u64s("ple.layer_multipliers", [23703573157769, 20109073645365, 8052911324071])
+    u64s("ple.head_offsets", [int(o) for o in np.cumsum([0] + ple_vocab[:-1])])
+    u64s("ple.head_vocab_sizes", ple_vocab)
+    w.add_tokenizer_model("gpt2")
+    w.add_token_list(VOCAB)
+    w.add_token_merges(["h e"])
+    q8 = lambda name, a: w.add_tensor(name, quantize(a, Q.Q8_0), raw_dtype=Q.Q8_0)
+    bf16 = lambda name, a: w.add_tensor(name, quantize(a, Q.BF16), raw_dtype=Q.BF16)
+    norm = lambda name, n: w.add_tensor(name, 1 + r(n))
+
+    def hc_mixer(p, inject=True):
+        norm(p + "norm.weight", hc * D)
+        if inject:
+            q8(p + "down_inject.weight", r(lr + hc, hc * D))
+        else:
+            bf16(p + "down.weight", r(lr, hc * D))
+        bf16(p + "up.weight", r(hc * D, lr))
+
+    w.add_tensor("token_embd.weight", r(len(VOCAB), D))
+    q8("output.weight", r(len(VOCAB), D))
+    hc_mixer("output_hc_", inject=False)
+    w.add_tensor("per_layer_token_embd.weight", r(sum(ple_vocab), D // 4).astype(np.float16))
+    for i in range(layers):
+        p = f"blk.{i}."
+        hc_mixer(p + "hc_attn_")
+        hc_mixer(p + "hc_ffn_")
+        if i < 3:
+            q8(p + "attn_qkv_gate.weight", r(2 * dk * n_k + 2 * dk * n_v, D))
+            bf16(p + "ssm_beta_alpha.weight", r(2 * n_v, D))
+            w.add_tensor(p + "ssm_conv1d.weight", r(2 * dk * n_k + dk * n_v, 4) * 3)
+            w.add_tensor(p + "ssm_dt.bias", r(n_v))
+            w.add_tensor(p + "ssm_a", -np.exp(r(n_v)))
+            norm(p + "ssm_norm.weight", dk)
+            q8(p + "ssm_out.weight", r(D, dk * n_v))
+        else:
+            q8(p + "attn_q.weight", r(HEADS * hd * 2, D))
+            q8(p + "attn_k.weight", r(KV_HEADS * hd, D))
+            q8(p + "attn_v.weight", r(KV_HEADS * hd, D))
+            q8(p + "attn_output.weight", r(D, HEADS * hd))
+            norm(p + "attn_q_norm.weight", hd)
+            norm(p + "attn_k_norm.weight", hd)
+            bf16(p + "indexer.q_proj.weight", r(ih * idim, D) * 3)
+            bf16(p + "indexer.k_proj.weight", r(idim, D) * 3)
+            norm(p + "indexer.q_norm.weight", idim)
+            norm(p + "indexer.k_norm.weight", idim)
+        if i == 1:
+            q8(p + "ple_key.weight", r(hc * D, D))
+            q8(p + "ple_value.weight", r(D, D))
+            for n in ("key", "query", "conv"):
+                norm(p + f"ple_norm_{n}.weight", hc * D)
+            bf16(p + "ple_conv1d.weight", r(hc * D, 4))
+        w.add_tensor(p + "ffn_gate_inp.weight", r(n_exp, D) * 5)
+        q8(p + "ffn_gate_exps.weight", r(n_exp, ff, D))
+        q8(p + "ffn_up_exps.weight", r(n_exp, ff, D))
+        q8(p + "ffn_down_exps.weight", r(n_exp, D, ff))
+        w.add_tensor(p + "ffn_gate_inp_shexp.weight", r(D))
+        q8(p + "ffn_gate_shexp.weight", r(ff, D))
+        q8(p + "ffn_up_shexp.weight", r(ff, D))
+        q8(p + "ffn_down_shexp.weight", r(D, ff))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+build("llama", out / "tiny_mixtral.gguf", 1)
+build("qwen2moe", out / "tiny_qwen2moe.gguf", 2)
+build("llama", out / "tiny_nvfp4.gguf", 3, nvfp4=True)
+build_deepseek(out / "tiny_deepseek_v2.gguf", 4, v3=False)
+build_deepseek(out / "tiny_deepseek_v3.gguf", 5, v3=True)
+build_spark(out / "tiny_spark.gguf", 6)
+build_qwen4(out / "tiny_qwen4.gguf", 7)
+# rust-llm-inference
+
+An LLM inference engine written from scratch in Rust, for machines with little to spare: CPU-only
+hosts, Apple unified memory and low-VRAM GPUs.
+
+It has no ML framework underneath (no candle, burn or ggml bindings). The tensors, the SIMD and GPU
+kernels, the GGUF loader, the tokenizers and the model graphs are all implemented here.
+
+- **`rli`**: a command-line tool for one-shot prompts and interactive chat.
+- **`rli-server`**: an OpenAI-compatible HTTP server (`/v1/chat/completions`, with streaming) that
+  also serves a small chat page at `/`.
+
+## What it supports
+
+| Area | Support |
+|---|---|
+| Weights | GGUF, memory-mapped and read in place |
+| Quantization | F16/BF16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, NVFP4; Q4_1, Q5_0 and Q5_1 also load |
+| Models | Llama family (Llama 2/3, Mistral, dense Qwen) and mixture-of-experts (Mixtral, Qwen MoE, DeepSeek V2 and V3 on the CPU, Metal and CUDA); Spark X2.5/X2.6 on the CPU |
+| CPU | AVX2 and AVX-512 VNNI on x86, NEON on ARM, chosen at runtime, with a portable fallback |
+| GPU | Apple Metal, and CUDA (checked by hand on an NVIDIA A100; CI only compiles it) |
+
+## Quick start
+
+You need Rust (the version is pinned in `rust-toolchain.toml`) and a GGUF model file.
+
+```sh
+cargo build --release                         # macOS: CPU + Metal
+cargo build --release --no-default-features   # CPU only
+
+target/release/rli -m model.gguf -p "Explain memory mapping in one paragraph."
+target/release/rli -m model.gguf              # interactive chat
+target/release/rli-server -m model.gguf --port 8080
+```
+
+Useful flags: `--gpu-layers N` (`0` keeps everything on the CPU), `--threads N`, `--ctx N`,
+`--temp F`, and `--repack` (see below). `rli --help` lists the rest.
+
+## Quantizing
+
+`rli-quantize <in.gguf> <out.gguf> q8_0` rewrites a model's float weight matrices as Q8_0, about
+half of F16's size and close to it in quality; norms, metadata and the tokenizer are copied as
+they are. Useful for models exported only in F16 (minimal-llm's MiniGPT); llama.cpp's quantized
+files already load as they are.
+
+## Docker
+
+`ezrankayamba/rli-server` is a CPU-only image of the server (linux/amd64 and linux/arm64) that
+serves one model. The model is not in the image: mount the folder that holds it and name the
+file with `RLI_MODEL`.
+
+```sh
+docker run -d --name rli --restart unless-stopped -p 8080:8080 \
+  -v /srv/models:/models:ro \
+  -e RLI_MODEL=/models/Qwen3-4B-Q4_K_M.gguf \
+  ezrankayamba/rli-server:latest
+
+curl localhost:8080/healthz   # ok
+```
+
+Or with `compose.yaml` from this repo:
+`MODEL_DIR=/srv/models RLI_MODEL=/models/Qwen3-4B-Q4_K_M.gguf docker compose up -d`.
+
+With `RLI_MODEL_URL` set, a model missing at `RLI_MODEL` is downloaded there on first start and
+reused after that. The folder must then be writable by uid 10001 (drop the `:ro`), or use a
+named volume, which already is:
+
+```sh
+docker run -d --name rli --restart unless-stopped -p 8080:8080 -v rli-models:/models \
+  -e RLI_MODEL=/models/Qwen3-4B-Q4_K_M.gguf \
+  -e RLI_MODEL_URL=https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf \
+  ezrankayamba/rli-server:latest
+```
+
+The download goes to `<model>.part` and is renamed when whole; a restart resumes it. Set
+`RLI_MODEL_SHA256` to have it checked first (a mismatch removes it and stops the container), and
+`HF_TOKEN` for gated Hugging Face repos. The healthcheck allows two minutes to start, so the
+container shows unhealthy during a longer download (`docker logs rli` says when it is done).
+
+| Variable | Flag | Default |
+|---|---|---|
+| `RLI_MODEL` | `--model` | `/models/model.gguf` |
+| `RLI_MODEL_URL`, `RLI_MODEL_SHA256` | (download, above) | none |
+| `RLI_CTX` | `--ctx` | 4096 |
+| `RLI_THREADS` | `--threads` | one per core the container may use |
+| `RLI_DRAFT`, `RLI_DRAFT_TOKENS` | `--draft`, `--draft-tokens` | none |
+| `RLI_EXTRA_ARGS` | switches such as `--repack` | none |
+| `RLI_PORT` | `--port` | 8080 |
+| `RLI_API_KEY` | (environment only) | none |
+| `RLI_GOOGLE_CLIENT_ID` | (environment only; build with `--features google-auth`) | none |
+| `RLI_CHAT_BRAND` | (environment only) a folder with `name.txt`, `logo.svg` and `icon.svg` for the chat page | plain "rli" |
+
+Arguments after the image name go to `rli-server` as they are. The container runs as uid 10001,
+which must be able to read the model (and write its folder to download it), and reports healthy once `/healthz` answers. The weights
+are memory-mapped, so give it RAM for the model file plus about 1 GB. With `RLI_API_KEY` set,
+`/v1/*` requires `Authorization: Bearer <key>` (the chat page takes it in its settings), while `/`,
+`/healthz` and `/livez` stay open. Without it the API has no authentication: keep the port on a
+trusted network or behind a reverse proxy.
+
+With `RLI_GOOGLE_CLIENT_ID` set to an OAuth web client ID (its authorized JavaScript origin is the
+server's URL), anyone who signs in with Google may use `/v1/*`: the chat page shows the button, and
+the server checks each ID token's signature against Google's keys, its audience, issuer, expiry and
+verified email. The API key, if set, keeps working alongside it. The image doesn't build this in;
+use `cargo build --release -p rli-server --no-default-features --features google-auth`.
+
+Build it yourself with `docker build -t rli-server .`, or for both architectures with
+`docker buildx build --platform linux/amd64,linux/arm64 -t <name> --push .`.
+
+## Tool calls
+
+On models whose chat template has Qwen's tool format (Qwen2.5, Qwen3), `/v1/chat/completions`
+takes OpenAI `tools` and returns `tool_calls`. Function parameters are limited to an object of
+required strings, each optionally an `enum`; anything else and `tool_choice` other than `"auto"`
+or `"none"` are rejected with a 400. With `stream`, calls arrive as OpenAI's `delta.tool_calls`
+once each block closes, and Qwen3 reasoning as `delta.reasoning_content`. While the model writes a call, its
+sampling is constrained so the call can only name a listed function, give each of its keys once
+and pick enum values from their lists. Qwen3 answers tools requests without thinking first.
+Spark X2.5/X2.6 templates take tools too, in their own call format
+(`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`), but without that
+constraint: there is no grammar for it.
+
+Qwen4 takes what coding agents send: parameters of any JSON schema, and messages with
+`tool_calls`, `reasoning_content` and `tool` results. Its calls are constrained to the listed
+functions and their parameters, each given once; values are free text, and the schemas decide
+which are read as numbers, booleans or JSON. Nothing checks a value's type, or that every required
+parameter is there. For
+[opencode](https://opencode.ai), start the server with a larger context and a place to keep
+evaluated prompts (`rli-server -m <model> --ctx 32768 --prompt-cache ~/.cache/rli`) and add it to
+`~/.config/opencode/opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "rli/qwen4-35b-a3b",
+  "agent": { "title": { "disable": true } },
+  "permission": { "skill": "deny" },
+  "provider": {
+    "rli": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "rli (local)",
+      "options": { "baseURL": "http://127.0.0.1:8080/v1", "apiKey": "local", "timeout": false, "chunkTimeout": 3600000 },
+      "models": {
+        "qwen4-35b-a3b": {
+          "tool_call": true,
+          "reasoning": true,
+          "interleaved": { "field": "reasoning_content" },
+          "limit": { "context": 32768, "output": 8192 },
+          "variants": { "thinking": { "chat_template_kwargs": { "enable_thinking": true } } }
+        }
+      }
+    }
+  }
+}
+```
+
+The title agent is off because its request would replace the conversation in the server's one
+KV cache. Denying `skill` leaves the list of installed skills out of the prompt, which can be
+half of it.
+
+An agent's first prompt is thousands of tokens of instructions and tools. `--prompt-cache <dir>`
+(CPU and Metal) stores it in blocks of 1024 tokens, so later conversations that start the same
+way go on from the last block they share, after a restart too: on a 24 GB M4 Mac opencode's first
+action with Qwen4-35B-A3B came after 42 s instead of 317 s. The directory takes up to
+`--prompt-cache-gb` (4 by default) and holds what the prompts say.
+
+```sh
+curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d @- <<'JSON'
+{
+  "messages": [
+    {
+      "role": "system",
+      "content": "You operate a loan app by calling tools. The loan_application form has the fields amount, full_name and phone. The user may speak English, Swahili or both. Write amounts as digits (elfu = 1000, laki = 100000, milioni = 1000000)."
+    },
+    {
+      "role": "user",
+      "content": "Nifungulie fomu ya mkopo, jina ni Asha Juma, kiasi laki tano"
+    }
+  ],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "fill_field",
+        "description": "Fill one field of a form.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "form_id": {
+              "type": "string",
+              "enum": [
+                "loan_application"
+              ]
+            },
+            "field_id": {
+              "type": "string",
+              "enum": [
+                "amount",
+                "full_name",
+                "phone"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "form_id",
+            "field_id",
+            "value"
+          ],
+          "additionalProperties": false
+        },
+        "strict": true
+      }
+    }
+  ],
+  "tool_choice": "auto",
+  "temperature": 0
+}
+JSON
+```
+
+With Qwen3-8B Q4_K_M this returns two calls, `fill_field` with `full_name` = `Asha Juma` and with
+`amount` = `500000` (`finish_reason: "tool_calls"`). On an M4 Mac the request takes 2.3 s on
+Metal and 3.0 s on the CPU once the system prompt and tools are in the KV cache, nearly all of
+it the 78-token reply. Inside a call, the text the schemas leave no choice over (the JSON around
+the values, here the function name too) is evaluated in one batch instead of a token at a time,
+which halved that; the constraint itself adds about 0.1 ms a token (`docs/benchmarks.md`,
+2026-11-21).
+
+On 60 written English and Swahili requests (`scripts/tool_cases.json`), Qwen3-14B with thinking
+off and the draft below gets 59 right at a median of 1.8 s on an M4 Mac, Qwen3-8B 56 at 0.9 s,
+when the client first writes spoken amounts as digits (`scripts/number_words.py`); without that
+step the models get amounts wrong (elfu ishirini as 2000). Thinking did not help (58 of 60, about
+21 s). See `docs/benchmarks.md`, 2026-11-21.
+
+`--draft models/Qwen3-0.6B-Q8_0.gguf --draft-tokens 6` (rli-server and rli) speculates with the
+smaller model: it guesses the next tokens and the main model checks them in one pass. At
+temperature 0 it keeps those it would have chosen itself, so replies stay the same; above it,
+standard speculative sampling keeps the main model's distribution of replies (they did on every request of the
+tool-call eval, `scripts/eval_tool_calls.py`). The request above then takes about 1.2 s warm on
+Metal, and tool-call requests about half their time on Qwen3-8B and Qwen3-14B. The draft stops
+guessing while too few of its guesses stand (Qwen3-0.6B at Swahili prose). It needs its 0.64 GB
+of weights in memory, plus 0.3 GB measured for its cache and scratch on two requests (the cache
+grows with use, to 0.47 GB at 4096 positions).
+
+## Performance
+
+Against llama.cpp v0.9.0 on the same machines (`docs/verdict.md`, 2026-11-21), rli runs at
+1.13x its speed on a weighted average, 1.07x without one outlier, ahead in 37 of 64 cases and
+behind in 13. Speed ratios, rli / llama.cpp:
+
+| Backend | Prompts | Decode |
+|---|---:|---:|
+| CUDA (RTX 5090) | 1.12 | 0.97 |
+| Metal (Apple M4) | 0.97 | 1.04 |
+| Apple M4 CPU | 1.45 | 0.99 |
+| x86 CPU (two Xeons with AMX, an EPYC 7763) | 1.37 | 1.26 |
+
+One thread, Llama-3.2-1B Q4_K_M, on GitHub-hosted runners (CPUs vary from run to run, so
+compare within a row only):
+
+| CPU | rli prompt tok/s | llama.cpp | rli decode tok/s | llama.cpp | rli peak memory | llama.cpp |
+|---|---:|---:|---:|---:|---:|---:|
+| Xeon 6975P-C | 126.4 | 140.9 | 16.3 | 11.8 | 862 MiB | 1661 MiB |
+| Xeon 8573C | 100.8 | 71.3 | 12.7 | 10.1 | 862 MiB | 1331 MiB |
+| EPYC 7763 (Zen 3) | 52.0 | 48.3 | 17.9 | 17.3 | 862 MiB | 1331 MiB |
+
+By default the weights stay in the file mapping, which is why `rli` needs less memory. `--repack`
+copies the Q4_K weights into an interleaved layout at load, as llama.cpp does: one-thread decode
+on Zen 4 and Zen 5 gains up to 18%, and memory use rises to about llama.cpp's.
+
+Where rli is behind: Metal prompts on very small models (SmolLM2-135M 15-21%), Llama-3.2-1B on
+the M4 CPU (prompts 7-12%, one-thread decode 12%), long Mistral-7B prompts on the RTX 5090 (6-8%
+from 512 tokens), and CUDA decode (1-5%).
+
+Every number, the run that produced it, and the experiments that did not work are in
+[docs/benchmarks.md](docs/benchmarks.md).
+
+## Accuracy
+
+The fast CPU path quantizes activations to 8 bits. Against 32-bit float activations, on dense models
+the next-token choice agrees 96-99.6% of the time and perplexity stays within 0.3%. An exact mode
+matches an independent NumPy forward pass (`scripts/ref_forward.py`) to within 4e-5 on the CPU.
+
+NVFP4 models (NVIDIA's ModelOpt checkpoints) keep 8-bit activations too, on GPUs as well: on an
+RTX 5090, Qwen3-8B-NVFP4 agrees with 32-bit activations on 99.2% of next tokens. `--fp4-acts`
+runs their prompts with 4-bit activations on Blackwell's FP4 tensor cores instead, as llama.cpp
+does by default: up to 1.8x faster over long prompts, but 90% agreement.
+
+## Layout
+
+A Cargo workspace; dependencies flow downward only.
+
+| Crate | Contents |
+|---|---|
+| `crates/core` | Quantized block formats, matrix kernels (CPU SIMD, Metal, CUDA) and basic ops |
+| `crates/gguf` | Memory-mapped GGUF parser |
+| `crates/models` | Model graphs, KV cache, tokenizers, chat templates, sampling and the generation API |
+| `crates/cli` | The `rli` binary |
+| `crates/server` | The `rli-server` binary |
+
+`CLAUDE.md` holds the detailed design notes and the validation workflow.
+
+## Tests
+
+```sh
+cargo test --workspace --release
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## Licence
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT),
+at your option.
+//! Model + tokenizer + chat template, and the token generation loop shared by the CLI and server.
+
+use crate::chat::{self, ChatDefaults, ChatTemplate, Message, RenderOpts, Rendered};
+use crate::model::{Model, Session};
+use crate::prompt_cache::PromptCache;
+use crate::sampler::{Dist, Sampler, SamplerConfig};
+use crate::stop::StopMatcher;
+use crate::tokenizer::Tokenizer;
+use crate::tools::{Constraint, Grammar, TokenTable};
+use rli_gguf::{Error, Gguf, Result};
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub struct Engine {
+    pub model: Model,
+    pub tokenizer: Tokenizer,
+    pub template: ChatTemplate,
+    pub chat_defaults: ChatDefaults,
+    /// Set when `template` is a guess, for binaries to show if they use chat formatting.
+    pub template_warning: Option<String>,
+    pub model_name: String,
+    stop: Vec<u32>,
+    /// The vocabulary as bytes, for constrained tool calls; built on first use.
+    token_table: OnceLock<TokenTable>,
+    draft: Option<Draft>,
+    /// Keeps evaluated prompts on disk, for sessions that start with the same tokens.
+    pub prompt_cache: Option<PromptCache>,
+}
+
+/// A smaller model with the same vocabulary, whose guesses at the next tokens
+/// [`Engine::generate`] checks in one pass of the main model.
+struct Draft {
+    model: Model,
+    /// The most tokens it guesses a pass.
+    tokens: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GenParams {
+    pub max_tokens: usize,
+    pub sampler: SamplerConfig,
+    /// Generation ends before the first of these appears in the output.
+    pub stop: Vec<String>,
+    /// Restricts what `<tool_call>` blocks in the reply can contain to calls of these tools.
+    pub tools: Option<Arc<Grammar>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
+    /// End-of-turn token generated, or a stop string reached.
+    Stop,
+    /// `max_tokens` or the context limit was reached.
+    Length,
+    /// `is_cancelled` or the token callback asked to stop.
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenOutput {
+    pub text: String,
+    pub prompt_tokens: usize,
+    /// Prompt tokens actually evaluated (the rest were reused from the session's KV cache).
+    pub prompt_evaluated: usize,
+    pub completion_tokens: usize,
+    pub finish: Finish,
+    pub prefill_secs: f64,
+    pub decode_secs: f64,
+}
+
+/// The share of a draft's recent guesses that must stand for [`Engine::generate`] to keep
+/// drafting: about where a batch pass of 1.6-2x a token's time pays for itself.
+const MIN_DRAFT_RATE: f32 = 0.6;
+/// Most passes it goes without the draft while the draft keeps missing.
+const MAX_DRAFT_PAUSE: usize = 16;
+
+/// End-of-turn markers used by common chat formats, in addition to the declared EOS/EOT.
+const STOP_TOKENS: [&str; 6] = [
+    "</s>",
+    "<|im_end|>",
+    "<|eot_id|>",
+    "<|end_of_text|>",
+    "<|endoftext|>",
+    "<|end|>",
+];
+
+impl Engine {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let gguf = Gguf::open(path)?;
+        let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let jinja = gguf.get("tokenizer.chat_template").and_then(|v| v.as_str());
+        let detected = jinja.and_then(ChatTemplate::detect);
+        let template = detected.unwrap_or(ChatTemplate::ChatMl);
+        let chat_defaults = jinja.map_or_else(ChatDefaults::default, |j| {
+            ChatDefaults::from_jinja(template, j)
+        });
+        let template_warning = detected.is_none().then(|| {
+            let problem = if jinja.is_some() {
+                "has an unrecognized chat template"
+            } else {
+                "has no chat template"
+            };
+            format!("model {problem}; assuming ChatML, so chat output may be wrong")
+        });
+        let model_name = gguf
+            .get("general.name")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+        let mut stop: Vec<u32> = tokenizer.eos.into_iter().collect();
+        if let Some(eot) = gguf
+            .get("tokenizer.ggml.eot_token_id")
+            .and_then(|v| v.as_u64())
+        {
+            stop.push(eot as u32);
+        }
+        stop.extend(
+            STOP_TOKENS
+                .iter()
+                .filter_map(|s| tokenizer.token_id(s))
+                .filter(|&id| tokenizer.is_control(id)),
+        );
+        stop.sort_unstable();
+        stop.dedup();
+        let model = Model::load(gguf)?;
+        if model.n_vocab() != tokenizer.vocab_size() {
+            return Err(Error::Format(format!(
+                "{} tokens but {} embedding rows",
+                tokenizer.vocab_size(),
+                model.n_vocab()
+            )));
+        }
+        Ok(Self {
+            model,
+            tokenizer,
+            template,
+            chat_defaults,
+            template_warning,
+            model_name,
+            stop,
+            token_table: OnceLock::new(),
+            draft: None,
+            prompt_cache: None,
+        })
+    }
+
+    /// Speculates with `draft` (loaded, its backend attached): it guesses `tokens` tokens a
+    /// pass. At temperature 0 the replies stay what this model alone writes, up to float
+    /// rounding (a batch is evaluated in a different order than one token); above it they are
+    /// drawn from the same distribution, though not the same text for a seed.
+    pub fn set_draft(&mut self, draft: Engine, tokens: usize) -> std::result::Result<(), String> {
+        let (a, b) = (&self.tokenizer, &draft.tokenizer);
+        let same = a.vocab_size() == b.vocab_size()
+            && draft.model.n_vocab() == self.model.n_vocab()
+            && (0..a.vocab_size() as u32)
+                .all(|i| a.token_str(i) == b.token_str(i) && a.is_special(i) == b.is_special(i));
+        if !same {
+            return Err(format!(
+                "{} doesn't have {}'s vocabulary",
+                draft.model_name, self.model_name
+            ));
+        }
+        if self.model.logit_rows() < 2 {
+            return Err("this backend can't check drafted tokens in one pass".into());
+        }
+        if tokens == 0 {
+            return Err("a draft must guess at least one token".into());
+        }
+        self.draft = Some(Draft {
+            model: draft.model,
+            tokens,
+        });
+        Ok(())
+    }
+
+    pub fn new_session(&self, max_ctx: usize) -> Session {
+        let max_ctx = max_ctx.min(self.model.cfg.n_ctx_train);
+        let mut s = self.model.new_session(max_ctx);
+        s.draft = self
+            .draft
+            .as_ref()
+            .map(|d| Box::new(d.model.new_session(max_ctx)));
+        s
+    }
+
+    /// Up to `room` tokens the draft expects after `tokens` and `batch` (which its session `ds`
+    /// is brought up to first): `d.tokens` of its own choosing (`true`), each followed by the
+    /// text a tool call's grammar then forces (`false`), as `generate` would add it. None
+    /// without a draft.
+    ///
+    /// With no `sampler` the guesses are the draft's argmax. With one, each is drawn from the
+    /// draft's distribution after the sampler's transforms, which is returned with it, and a
+    /// stop token drawn ends the guesses as the last of them, for `generate` to check too.
+    fn propose(
+        &self,
+        ds: &mut Session,
+        mut c: Option<&mut Constraint>,
+        mut sampler: Option<&mut Sampler>,
+        tokens: &[u32],
+        batch: &[u32],
+        room: usize,
+    ) -> (Vec<(u32, bool)>, Vec<Dist>) {
+        let Some(d) = &self.draft else {
+            return (Vec::new(), Vec::new());
+        };
+        let all = || tokens.iter().chain(batch).copied();
+        let total = tokens.len() + batch.len();
+        let common = ds.tokens.iter().zip(all()).take_while(|(a, b)| **a == *b);
+        let keep = common.count().min(total - 1);
+        ds.truncate(keep, d.model.cfg.kv_dim());
+        let rest: Vec<u32> = all().skip(keep).collect();
+        let mut logits = d
+            .model
+            .forward_batch(ds, &rest, true)
+            .expect("logits requested");
+        let mut out = Vec::new();
+        let mut dists = Vec::new();
+        let mut history: Vec<u32> = match sampler {
+            Some(_) => all().collect(),
+            None => Vec::new(),
+        };
+        for i in 0..d.tokens {
+            if let Some(c) = c.as_deref_mut() {
+                c.mask(&mut logits);
+            }
+            let t = match sampler.as_deref_mut() {
+                None => argmax(&logits),
+                Some(s) => {
+                    // Whether a position gets a guess must not depend on the guess drawn.
+                    if out.len() >= room {
+                        break;
+                    }
+                    let q = s.probs(&mut logits, &history);
+                    let t = s.pick(&q);
+                    dists.push(q);
+                    if self.is_stop(t) {
+                        out.push((t, true));
+                        break;
+                    }
+                    t
+                }
+            };
+            if out.len() >= room || self.is_stop(t) {
+                break;
+            }
+            out.push((t, true));
+            let mut fresh = vec![t];
+            if let Some(c) = c.as_deref_mut() {
+                c.advance(t);
+                let forced = c.jump(|s| self.tokenizer.encode(s, false, false), room - out.len());
+                out.extend(forced.iter().map(|&f| (f, false)));
+                fresh.extend(forced);
+            }
+            if sampler.is_some() {
+                history.extend(&fresh);
+            }
+            // The last guess needs no logits; the next pass brings the session up to date.
+            if i + 1 < d.tokens && out.len() < room {
+                logits = d
+                    .model
+                    .forward_batch(ds, &fresh, true)
+                    .expect("logits requested");
+            }
+        }
+        (out, dists)
+    }
+
+    /// The chat prompt for `messages`, with today's date (UTC) where the template wants one.
+    pub fn render_chat(&self, messages: &[Message], opts: &RenderOpts) -> Rendered {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.template
+            .render_with(messages, &self.chat_defaults, &chat::format_date(now), opts)
+    }
+
+    pub fn chat_tokens(&self, messages: &[Message]) -> Vec<u32> {
+        self.chat_tokens_with(messages, &RenderOpts::default())
+    }
+
+    pub fn chat_tokens_with(&self, messages: &[Message], opts: &RenderOpts) -> Vec<u32> {
+        let p = self.render_chat(messages, opts);
+        self.tokenizer
+            .encode_rendered(&p.text, self.tokenizer.add_bos, &p.untrusted, &p.opaque)
+    }
+
+    pub fn token_table(&self) -> &TokenTable {
+        self.token_table
+            .get_or_init(|| TokenTable::new(&self.tokenizer))
+    }
+
+    pub fn is_stop(&self, id: u32) -> bool {
+        self.stop.binary_search(&id).is_ok()
+    }
+
+    /// Generates a continuation of `prompt` (the full token sequence, BOS included).
+    ///
+    /// If the session already holds a prefix of `prompt`, that prefix's KV cache is reused.
+    /// `on_text` receives decoded text as it becomes valid UTF-8 and returns `false` to cancel.
+    /// `is_cancelled` is polled before any work, between prompt slices and before each token, so
+    /// a caller that has lost interest doesn't need text to arrive to stop. Cancelling leaves the
+    /// session consistent: a retry reuses what was evaluated.
+    pub fn generate(
+        &self,
+        sess: &mut Session,
+        prompt: &[u32],
+        params: &GenParams,
+        is_cancelled: impl Fn() -> bool,
+        mut on_text: impl FnMut(&str) -> bool,
+    ) -> GenOutput {
+        // Before truncating: a request cancelled while queued, or one that can't fit, must not
+        // evict the cached prefix.
+        let fits = !prompt.is_empty() && prompt.len() <= sess.max_ctx;
+        let cancelled = is_cancelled();
+        if cancelled || !fits {
+            return GenOutput {
+                text: String::new(),
+                prompt_tokens: prompt.len(),
+                prompt_evaluated: 0,
+                completion_tokens: 0,
+                finish: if cancelled {
+                    Finish::Cancelled
+                } else {
+                    Finish::Length
+                },
+                prefill_secs: 0.0,
+                decode_secs: 0.0,
+            };
+        }
+        let t0 = Instant::now();
+        let kv_dim = self.model.cfg.kv_dim();
+        let shared = |sess: &Session| {
+            let pairs = sess.tokens.iter().zip(prompt);
+            pairs.take_while(|(a, b)| a == b).count()
+        };
+        let cache = self.prompt_cache.as_ref();
+        if let Some(c) = cache {
+            let common = shared(sess);
+            c.restore(&self.model, sess, prompt, common);
+        }
+        let common = shared(sess);
+        // Always re-evaluate at least the last prompt token: its logits are not cached.
+        let keep = common.min(prompt.len().saturating_sub(1));
+        sess.truncate(keep, kv_dim);
+
+        let mut out = GenOutput {
+            text: String::new(),
+            prompt_tokens: prompt.len(),
+            prompt_evaluated: prompt.len() - keep,
+            completion_tokens: 0,
+            finish: Finish::Length,
+            prefill_secs: 0.0,
+            decode_secs: 0.0,
+        };
+        let to_eval = &prompt[keep..];
+        let mut evaluated = 0;
+        let mut last = None;
+        while evaluated < to_eval.len() {
+            let mut n = self.model.prompt_slice().min(to_eval.len() - evaluated);
+            if let Some(c) = cache {
+                n = n.min(c.to_boundary(keep + evaluated));
+            }
+            let slice = &to_eval[evaluated..evaluated + n];
+            if evaluated > 0 && is_cancelled() {
+                out.prompt_evaluated = evaluated;
+                out.finish = Finish::Cancelled;
+                out.prefill_secs = t0.elapsed().as_secs_f64();
+                return out;
+            }
+            evaluated += slice.len();
+            last = self
+                .model
+                .forward_batch(sess, slice, evaluated == to_eval.len());
+            if let Some(c) = cache {
+                c.save(&self.model, sess);
+            }
+        }
+        let mut logits = last.expect("logits requested");
+        out.prefill_secs = t0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let mut sampler = Sampler::new(params.sampler.clone());
+        let mut constraint = params
+            .tools
+            .as_deref()
+            .map(|g| Constraint::new(g, self.token_table()));
+        let mut pending: Vec<u8> = Vec::new();
+        let mut stops = StopMatcher::new(&params.stop);
+        let mut stopped = false;
+        let mut draft_sess = self.draft.as_ref().and(sess.draft.take());
+        // Above temperature 0 the draft samples its guesses, from a stream of its own, and the
+        // target keeps or replaces each by speculative sampling (`Sampler::verify`), so what is
+        // written is distributed as without a draft. At 0 it guesses argmax, kept if the
+        // target's argmax agrees.
+        let sampling = params.sampler.temperature > 0.0;
+        let mut draft_sampler = Sampler::new(SamplerConfig {
+            seed: params.sampler.seed ^ 0xD1B5_4A32_D192_ED03,
+            ..params.sampler.clone()
+        });
+        // A token already chosen for the next position, by a rejection's residual draw.
+        let mut chosen = None;
+        let mut draft_constraint = params
+            .tools
+            .as_deref()
+            .map(|g| Constraint::new(g, self.token_table()));
+        let vocab = self.model.n_vocab();
+        // Checking guesses costs a batch pass, nearly the same for 2 rows as for 6 (Qwen3-14B
+        // on Metal: 1.75x a one-token pass, 2.1x for 5), so a draft guesses all it may, and
+        // only while enough of its recent guesses stand to pay for that: below that it waits
+        // `backoff` passes, doubled each time it is still below, before trying again. Qwen3-0.6B
+        // guesses ~86% of Qwen3-14B's tool calls and ~35% of its Swahili prose.
+        let mut rate = 1.0f32;
+        let (mut pause, mut backoff) = (0usize, 1);
+        'tokens: loop {
+            if out.completion_tokens >= params.max_tokens || sess.len() >= sess.max_ctx {
+                out.finish = Finish::Length;
+                break;
+            }
+            if is_cancelled() {
+                out.finish = Finish::Cancelled;
+                break;
+            }
+            let next = match chosen.take() {
+                Some(t) => t,
+                None => {
+                    if let Some(c) = &mut constraint {
+                        c.mask(&mut logits);
+                    }
+                    sampler.sample(&mut logits, &sess.tokens)
+                }
+            };
+            if let Some(c) = &mut constraint {
+                c.advance(next);
+            }
+            if self.is_stop(next) {
+                out.finish = Finish::Stop;
+                break;
+            }
+            // Inside a tool call, the text the schema leaves no choice over follows the token
+            // sampled, all evaluated in one pass.
+            let room =
+                (params.max_tokens - out.completion_tokens).min(sess.max_ctx - sess.len()) - 1;
+            let mut batch = vec![next];
+            if let Some(c) = &mut constraint {
+                batch.extend(c.jump(|s| self.tokenizer.encode(s, false, false), room));
+            }
+            // And the draft's guesses at what comes next, checked in the same pass.
+            let room = room + 1 - batch.len();
+            let drafting = pause == 0;
+            pause = pause.saturating_sub(1);
+            let (drafts, dists) = match draft_sess.as_deref_mut() {
+                Some(ds) if room > 0 && drafting => {
+                    if let (Some(dc), Some(c)) = (&mut draft_constraint, &constraint) {
+                        dc.follow(c);
+                    }
+                    let dc = draft_constraint.as_mut();
+                    let ds_sampler = sampling.then_some(&mut draft_sampler);
+                    self.propose(ds, dc, ds_sampler, &sess.tokens, &batch, room)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+            // A stop token the draft drew is checked against the last row, not evaluated.
+            let evaluated =
+                drafts.len() - usize::from(drafts.last().is_some_and(|d| self.is_stop(d.0)));
+            let base = sess.len();
+            let mut seq = batch.clone();
+            seq.extend(drafts[..evaluated].iter().map(|d| d.0));
+            let rows = self
+                .model
+                .forward_rows(sess, &seq, 1 + evaluated)
+                .expect("logits requested");
+            // A guess stands if the model would have chosen it there (at temperature 0), or
+            // if `Sampler::verify` keeps it; the text forced after it stands with it. Row j is
+            // the logits after `seq[batch.len() - 1 + j]`.
+            let mut kept = batch.len();
+            let (mut missed, mut hits) = (false, 0);
+            let mut q = dists.iter();
+            for &(tok, guessed) in &drafts {
+                if guessed {
+                    let row = kept - batch.len();
+                    let mut l = rows[row * vocab..(row + 1) * vocab].to_vec();
+                    if let Some(c) = &mut constraint {
+                        c.mask(&mut l);
+                    }
+                    let history = &sess.tokens[..base + kept];
+                    if sampling {
+                        let p = sampler.probs(&mut l, history);
+                        let q = q.next().expect("a distribution per guess");
+                        if let Some(t) = sampler.verify(&p, q, tok) {
+                            chosen = Some(t);
+                            missed = true;
+                            break;
+                        }
+                        if self.is_stop(tok) {
+                            chosen = Some(tok);
+                            hits += 1;
+                            break;
+                        }
+                    } else if sampler.sample(&mut l, history) != tok {
+                        missed = true;
+                        break;
+                    }
+                    hits += 1;
+                }
+                if let Some(c) = &mut constraint {
+                    c.advance(tok);
+                }
+                kept += 1;
+            }
+            if !drafts.is_empty() {
+                // Of the guesses checked: those that stood, and the one that didn't.
+                rate = (rate + hits as f32 / (hits + usize::from(missed)) as f32) / 2.0;
+                if rate < MIN_DRAFT_RATE {
+                    pause = backoff;
+                    backoff = (2 * backoff).min(MAX_DRAFT_PAUSE);
+                } else {
+                    backoff = 1;
+                }
+            }
+            sess.truncate(base + kept, kv_dim);
+            logits = if drafts.is_empty() {
+                rows
+            } else {
+                let row = kept - batch.len();
+                rows[row * vocab..(row + 1) * vocab].to_vec()
+            };
+            for (i, &id) in seq[..kept].iter().enumerate() {
+                out.completion_tokens += 1;
+                self.tokenizer.decode_bytes(id, &mut pending);
+                let valid = complete_utf8(&pending);
+                if valid == 0 {
+                    continue;
+                }
+                let chunk = String::from_utf8_lossy(&pending[..valid]).into_owned();
+                pending.drain(..valid);
+                let (ready, hit) = stops.push(&chunk);
+                out.text.push_str(&ready);
+                let wanted = ready.is_empty() || on_text(&ready);
+                if hit {
+                    out.finish = Finish::Stop;
+                    stopped = true;
+                    // The token that completed the stop is counted but not kept.
+                    sess.truncate(base + i, kv_dim);
+                    break 'tokens;
+                }
+                if !wanted {
+                    out.finish = Finish::Cancelled;
+                    // Keep the KV cache consistent with the tokens actually produced.
+                    sess.truncate(base + i + 1, kv_dim);
+                    break 'tokens;
+                }
+            }
+        }
+        if draft_sess.is_some() {
+            sess.draft = draft_sess;
+        }
+        if !stopped {
+            let rest = String::from_utf8_lossy(&pending).into_owned();
+            let (ready, hit) = stops.push(&rest);
+            let mut tail = ready.into_owned();
+            if hit {
+                out.finish = Finish::Stop;
+            } else {
+                tail.push_str(&stops.finish());
+            }
+            if !tail.is_empty() {
+                on_text(&tail);
+                out.text.push_str(&tail);
+            }
+        }
+        out.decode_secs = t1.elapsed().as_secs_f64();
+        out
+    }
+}
+
+fn argmax(l: &[f32]) -> u32 {
+    let mut best = 0;
+    for (i, &v) in l.iter().enumerate() {
+        if v > l[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// How many leading bytes of `pending` can be emitted: everything but an incomplete trailing
+/// sequence, which waits for the next token. Invalid bytes are emitted (lossily) so a bad token
+/// can't stall output, but only up to the end of the last one: a character that starts after it
+/// and is still incomplete keeps waiting.
+fn complete_utf8(pending: &[u8]) -> usize {
+    let mut n = 0;
+    loop {
+        match std::str::from_utf8(&pending[n..]) {
+            Ok(s) => return n + s.len(),
+            Err(e) => match e.error_len() {
+                None => return n + e.valid_up_to(),
+                Some(bad) => n += e.valid_up_to() + bad,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::complete_utf8;
+
+    #[test]
+    fn complete_utf8_holds_back_an_unfinished_character_after_an_invalid_byte() {
+        // 0x80 is invalid; E6 97 starts "日" (E6 97 A5) and must wait for its last byte.
+        assert_eq!(complete_utf8(&[b'a', 0x80, 0xE6, 0x97]), 2);
+        assert_eq!(complete_utf8("日".as_bytes()), 3);
+        assert_eq!(complete_utf8(&[0xE6, 0x97]), 0);
+        assert_eq!(complete_utf8(&[0x80, 0x80]), 2);
+    }
+}

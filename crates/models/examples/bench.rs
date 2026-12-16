@@ -4,19 +4,23 @@
 //!        [--threads N] [--precise] [--repack] [--coarse-acts] [--fp4-acts]
 //!
 //! `pp`: prompt processing of N tokens into an empty session (logits for the last one only).
-//! `tg`: N greedy decode steps, ignoring EOS, after `depth` prompt tokens (prefilled untimed),
-//! so decode can be measured at a long context. Each test runs once as a
-//! warm-up (page in the mapping, compile GPU pipelines), then `reps` timed runs.
+//! `tg`: N decode steps, after `depth` prompt tokens (prefilled untimed), so decode can be
+//! measured at a long context. Each test runs once as a warm-up (page in the mapping, compile GPU
+//! pipelines), then `reps` timed runs.
+//!
+//! The tokens are those of `bench_text.txt`, prose and code from this repository as it was on
+//! 2026-12-16 (82 KB; don't update it, or numbers stop comparing), each run taking up
+//! where the last ended. Decode is fed the text too, not what the model would write. One
+//! paragraph repeated, as it was before, keeps an MoE model to a few experts: where the model
+//! doesn't fit in memory, prompts ran at 3-4 times the speed of real ones.
 
 use rli_models::sampler::argmax;
 use rli_models::{Engine, Session};
+use std::cell::Cell;
+use std::hint::black_box;
 use std::time::Instant;
 
-const TEXT: &str = "The history of computing is a story of steadily shrinking machines and \
-growing ambitions. Early computers filled rooms and consumed enormous power, yet performed \
-fewer operations per second than a modern wristwatch. Over the decades, transistors replaced \
-vacuum tubes, integrated circuits replaced discrete components, and software grew from \
-hand-written machine code into vast layered systems. ";
+const TEXT: &str = include_str!("bench_text.txt");
 
 fn stats(xs: &[f64]) -> (f64, f64) {
     let n = xs.len() as f64;
@@ -47,34 +51,35 @@ fn main() {
         eprintln!("repacked: {} MiB", engine.model.repack() >> 20);
     }
 
-    let one = engine.tokenizer.encode(TEXT, false, false);
-    let start = engine.tokenizer.bos.unwrap_or(one[0]);
-    let mut prompt = vec![start];
-    while prompt.len() < pp.max(depth) {
-        prompt.extend(&one);
-    }
+    let text = engine.tokenizer.encode(TEXT, false, false);
+    let start = engine.tokenizer.bos.unwrap_or(text[0]);
+    // The start token and the `n` tokens of the text after those already used.
+    let used = Cell::new(0);
+    let next = |n: usize| -> Vec<u32> {
+        let from = used.replace(used.get() + n);
+        let tokens = text.iter().cycle().skip(from % text.len()).take(n);
+        std::iter::once(start).chain(tokens.copied()).collect()
+    };
     let ctx = pp.max(depth + tg) + 1;
     let m = &engine.model;
     let new_session = || -> Session { m.new_session(ctx) };
 
     let run_pp = || {
         let mut s = new_session();
+        let prompt = next(pp);
         let t = Instant::now();
         m.forward_batch(&mut s, &prompt[..pp], true);
         pp as f64 / t.elapsed().as_secs_f64()
     };
     let run_tg = || {
         let mut s = new_session();
-        let mut tok = start;
+        let tokens = next(depth + tg);
         if depth > 0 {
-            tok = argmax(
-                &m.forward_batch(&mut s, &prompt[..depth], true)
-                    .expect("logits"),
-            );
+            m.forward_batch(&mut s, &tokens[..depth], false);
         }
         let t = Instant::now();
-        for _ in 0..tg {
-            tok = argmax(&m.forward(&mut s, tok, true).expect("logits"));
+        for &tok in &tokens[depth..depth + tg] {
+            black_box(argmax(&m.forward(&mut s, tok, true).expect("logits")));
         }
         tg as f64 / t.elapsed().as_secs_f64()
     };

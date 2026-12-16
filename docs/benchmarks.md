@@ -45,6 +45,11 @@ experts, which stay in memory: it ran 84-89 tok/s at pp4096 in 128-token passes,
 pp2048 whatever the pass size. The Qwen4 prompt numbers on this Mac below, and their ratios to
 llama.cpp, come from that prompt and may flatter us; they have not been measured again.
 
+`bench` runs over prose and code from this repository since (`bench_text.txt`), a new stretch each
+run, and decode is fed that text too. MoE numbers from before don't compare with later ones; dense
+ones do (Llama-3.2-1B on Metal, two rounds alternated: pp512 1496 and 1484 tok/s before, 1489 and
+1484 after; tg128 109.3 and 109.5, then 109.3 and 109.7).
+
 ## 2026-12-08: CUDA decode with programmatic dependent launch (RTX 5090)
 
 Nsight (2026-12-07 traces): a Qwen4 token's kernels took 4.37 ms of a 4.81 ms token, with a
