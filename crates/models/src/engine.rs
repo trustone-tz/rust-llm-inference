@@ -2,6 +2,7 @@
 
 use crate::chat::{self, ChatDefaults, ChatTemplate, Message, RenderOpts, Rendered};
 use crate::model::{Model, Session};
+use crate::prompt_cache::PromptCache;
 use crate::sampler::{Dist, Sampler, SamplerConfig};
 use crate::stop::StopMatcher;
 use crate::tokenizer::Tokenizer;
@@ -23,6 +24,8 @@ pub struct Engine {
     /// The vocabulary as bytes, for constrained tool calls; built on first use.
     token_table: OnceLock<TokenTable>,
     draft: Option<Draft>,
+    /// Keeps evaluated prompts on disk, for sessions that start with the same tokens.
+    pub prompt_cache: Option<PromptCache>,
 }
 
 /// A smaller model with the same vocabulary, whose guesses at the next tokens
@@ -142,6 +145,7 @@ impl Engine {
             stop,
             token_table: OnceLock::new(),
             draft: None,
+            prompt_cache: None,
         })
     }
 
@@ -328,13 +332,18 @@ impl Engine {
                 decode_secs: 0.0,
             };
         }
+        let t0 = Instant::now();
         let kv_dim = self.model.cfg.kv_dim();
-        let common = sess
-            .tokens
-            .iter()
-            .zip(prompt)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let shared = |sess: &Session| {
+            let pairs = sess.tokens.iter().zip(prompt);
+            pairs.take_while(|(a, b)| a == b).count()
+        };
+        let cache = self.prompt_cache.as_ref();
+        if let Some(c) = cache {
+            let common = shared(sess);
+            c.restore(&self.model, sess, prompt, common);
+        }
+        let common = shared(sess);
         // Always re-evaluate at least the last prompt token: its logits are not cached.
         let keep = common.min(prompt.len().saturating_sub(1));
         sess.truncate(keep, kv_dim);
@@ -348,11 +357,15 @@ impl Engine {
             prefill_secs: 0.0,
             decode_secs: 0.0,
         };
-        let t0 = Instant::now();
         let to_eval = &prompt[keep..];
         let mut evaluated = 0;
         let mut last = None;
-        for slice in to_eval.chunks(self.model.prompt_slice()) {
+        while evaluated < to_eval.len() {
+            let mut n = self.model.prompt_slice().min(to_eval.len() - evaluated);
+            if let Some(c) = cache {
+                n = n.min(c.to_boundary(keep + evaluated));
+            }
+            let slice = &to_eval[evaluated..evaluated + n];
             if evaluated > 0 && is_cancelled() {
                 out.prompt_evaluated = evaluated;
                 out.finish = Finish::Cancelled;
@@ -363,6 +376,9 @@ impl Engine {
             last = self
                 .model
                 .forward_batch(sess, slice, evaluated == to_eval.len());
+            if let Some(c) = cache {
+                c.save(&self.model, sess);
+            }
         }
         let mut logits = last.expect("logits requested");
         out.prefill_secs = t0.elapsed().as_secs_f64();

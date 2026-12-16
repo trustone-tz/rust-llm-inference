@@ -14,10 +14,12 @@ use super::{KV_INITIAL, Kv, Metal, Scratch, ffn, gpu_expert_strides, gpu_routes,
 use crate::config::Qwen4 as Config4;
 use crate::model::qwen4::{CHECKPOINTS, HcMix, Mixer, Weights};
 use crate::model::{Ffn, Model, Weight};
+use crate::prompt_cache::{Reader, put_f32s};
 use rli_core::metal::{
     At, AttnParams, Batch, BatchAttnParams, Blocks, DeltaShape, Gpu, GpuBuf, Heads, RopeArgs,
 };
 use std::any::Any;
+use std::ops::Range;
 use std::sync::Mutex;
 
 enum Mixer4 {
@@ -174,6 +176,58 @@ impl State4 {
         // SAFETY: every pass waits for the GPU, so none is in flight between calls.
         let copy = self.recurrent().map(|b| unsafe { b.as_slice() }.to_vec());
         self.checkpoints.push((self.done, copy.collect()));
+    }
+
+    /// Each indexed layer's keys for positions `at`, and for the blocks they complete.
+    fn index_rows(&self, q: &Config4, at: Range<usize>) -> impl Iterator<Item = &mut [f32]> {
+        assert!(at.end <= self.index_cap || self.index.iter().all(Option::is_none));
+        let layers = self.index.iter().zip(&q.ratio);
+        layers.flat_map(move |(ix, &r)| {
+            let (d, at) = (q.idx_dim, at.clone());
+            ix.iter().flat_map(move |(raw, blocks)| {
+                // SAFETY: every pass waits for the GPU, so none is in flight between calls, and
+                // each buffer is given out once.
+                let (raw, blocks) = unsafe { (raw.as_mut_slice(), blocks.as_mut_slice()) };
+                [
+                    &mut raw[at.start * d..at.end * d],
+                    &mut blocks[at.start / r * d..at.end / r * d],
+                ]
+            })
+        })
+    }
+
+    pub(super) fn save_rows(&self, model: &Model, at: Range<usize>, out: &mut Vec<u8>) {
+        let q = model.cfg.qwen4.as_ref().expect("Qwen4 config");
+        self.kv.save_rows(at.clone(), out);
+        self.index_rows(q, at).for_each(|v| put_f32s(out, v));
+    }
+
+    pub(super) fn load_rows(
+        &mut self,
+        m: &Metal,
+        model: &Model,
+        at: Range<usize>,
+        r: &mut Reader<'_>,
+    ) -> Option<()> {
+        let q = model.cfg.qwen4.as_ref().expect("Qwen4 config");
+        self.kv.load_rows(m, at.clone(), r)?;
+        self.reserve(m, q, at.end, 0);
+        self.index_rows(q, at).try_for_each(|v| r.f32s(v))
+    }
+
+    pub(super) fn save_recurrent(&self, out: &mut Vec<u8>) {
+        // SAFETY: as in `checkpoint`.
+        self.recurrent()
+            .for_each(|b| put_f32s(out, unsafe { b.as_slice() }));
+    }
+
+    pub(super) fn load_recurrent(&mut self, pos: usize, r: &mut Reader<'_>) -> Option<()> {
+        // SAFETY: as in `checkpoint`.
+        self.recurrent()
+            .try_for_each(|b| r.f32s(unsafe { b.as_mut_slice() }))?;
+        self.done = pos;
+        self.checkpoint();
+        Some(())
     }
 
     /// Goes back to the checkpoint at `pos` (or to the start), the one the CPU's state went

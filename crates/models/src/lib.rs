@@ -4,6 +4,7 @@ pub mod chat;
 pub mod config;
 pub mod engine;
 pub mod model;
+pub mod prompt_cache;
 pub mod sampler;
 mod stop;
 pub mod tokenizer;
@@ -13,6 +14,7 @@ mod unicode_classes;
 pub use chat::{ChatDefaults, ChatTemplate, Message, PastCall, RenderOpts, Rendered};
 pub use engine::{Engine, Finish, GenOutput, GenParams};
 pub use model::{Accelerator, Model, Session, Weight};
+pub use prompt_cache::PromptCache;
 pub use sampler::SamplerConfig;
 pub mod backend;
 

@@ -15,6 +15,7 @@
 
 use super::{Ffn, KvCache, Model, Session, Weight, check_shape, moe_ffn, vector, weight};
 use crate::config::{Ple as PleConfig, Qwen4 as Config4};
+use crate::prompt_cache::{Reader, put_f32s};
 use rayon::prelude::*;
 use rli_core::ops::{self, Rope};
 use rli_core::simd;
@@ -178,6 +179,65 @@ impl State {
                 .truncate(cp.pos.checked_div(r).unwrap_or(0) * self.idx_dim);
         }
         self.done
+    }
+
+    /// Where the next pass would start after a [`rewind`](Self::rewind) to `n`.
+    pub(super) fn resume_at(&self, n: usize) -> usize {
+        if n >= self.done {
+            return self.done;
+        }
+        let mut at = self.checkpoints.iter().rev().map(|c| c.pos);
+        at.find(|&p| p <= n).unwrap_or(0)
+    }
+
+    /// The indexer keys of positions `at` and of the blocks they complete, for the prompt cache.
+    pub(super) fn save_rows(&self, at: Range<usize>, out: &mut Vec<u8>) {
+        let d = self.idx_dim;
+        for (ix, &r) in self.index.iter().zip(&self.ratios) {
+            // A layer without an indexer, or on the accelerator, holds none.
+            if ix.raw.is_empty() {
+                put_f32s(out, &[]);
+                put_f32s(out, &[]);
+                continue;
+            }
+            put_f32s(out, &ix.raw[at.start * d..at.end * d]);
+            put_f32s(out, &ix.blocks[at.start / r * d..at.end / r * d]);
+        }
+    }
+
+    pub(super) fn load_rows(&mut self, at: Range<usize>, r: &mut Reader<'_>) -> Option<()> {
+        for ix in &mut self.index {
+            for v in [&mut ix.raw, &mut ix.blocks] {
+                let n = r.0.first_chunk::<8>().map(|n| u64::from_le_bytes(*n) / 4)?;
+                let n = usize::try_from(n).ok()?;
+                if n > at.len() * self.idx_dim {
+                    return None;
+                }
+                let old = v.len();
+                v.resize(old + n, 0.0);
+                r.f32s(&mut v[old..])?;
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn save_recurrent(&self, out: &mut Vec<u8>) {
+        for d in &self.delta {
+            put_f32s(out, &d.s);
+            put_f32s(out, &d.tail);
+        }
+        put_f32s(out, &self.ple_tail);
+    }
+
+    pub(super) fn load_recurrent(&mut self, pos: usize, r: &mut Reader<'_>) -> Option<()> {
+        for d in &mut self.delta {
+            r.f32s(&mut d.s)?;
+            r.f32s(&mut d.tail)?;
+        }
+        r.f32s(&mut self.ple_tail)?;
+        self.done = pos;
+        self.checkpoint();
+        Some(())
     }
 
     fn checkpoint(&mut self) {

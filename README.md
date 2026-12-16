@@ -122,8 +122,9 @@ constraint: the grammar knows only Qwen's JSON form.
 Qwen4 takes what coding agents send: parameters of any JSON schema, and messages with
 `tool_calls`, `reasoning_content` and `tool` results. Its calls aren't constrained either; the
 schemas only decide which values are read as numbers, booleans or JSON. For
-[opencode](https://opencode.ai), start the server with a larger context
-(`rli-server -m <model> --ctx 32768`) and add it to `~/.config/opencode/opencode.json`:
+[opencode](https://opencode.ai), start the server with a larger context and a place to keep
+evaluated prompts (`rli-server -m <model> --ctx 32768 --prompt-cache ~/.cache/rli`) and add it to
+`~/.config/opencode/opencode.json`:
 
 ```json
 {
@@ -153,6 +154,12 @@ schemas only decide which values are read as numbers, booleans or JSON. For
 The title agent is off because its request would replace the conversation in the server's one
 KV cache. Denying `skill` leaves the list of installed skills out of the prompt, which can be
 half of it.
+
+An agent's first prompt is thousands of tokens of instructions and tools. `--prompt-cache <dir>`
+(CPU and Metal) stores it in blocks of 1024 tokens, so later conversations that start the same
+way go on from the last block they share, after a restart too: on a 24 GB M4 Mac opencode's first
+action with Qwen4-35B-A3B came after 42 s instead of 317 s. The directory takes up to
+`--prompt-cache-gb` (4 by default) and holds what the prompts say.
 
 ```sh
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d @- <<'JSON'

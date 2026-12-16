@@ -2,6 +2,7 @@
 //! over a mapped GGUF.
 
 use crate::config::{Arch, Config, Gating};
+use crate::prompt_cache::{Reader, put, put_f32s};
 use rayon::prelude::*;
 use rli_core::half::f32_to_f16;
 use rli_core::ops::{self, Rope};
@@ -9,6 +10,7 @@ use rli_core::{GgmlType, QMatrix, qdot, simd};
 use rli_gguf::{Error, Gguf, Result};
 use std::any::Any;
 use std::collections::HashMap;
+use std::ops::Range;
 
 pub(crate) mod qwen4;
 
@@ -114,6 +116,35 @@ pub trait Accelerator: Send + Sync {
     /// (`qwen4::State`). A later [`Accelerator::forward_streams`] that starts before what the
     /// state has taken in starts at such a checkpoint: the one the CPU's state went back to.
     fn checkpoint(&self, _state: &mut (dyn Any + Send)) {}
+    /// Whether the four methods below work, which the prompt cache needs.
+    fn saves_state(&self) -> bool {
+        false
+    }
+    /// Appends the cache rows of positions `at` to `out`.
+    fn save_rows(&self, _: &Model, _: &(dyn Any + Send), _at: Range<usize>, _out: &mut Vec<u8>) {
+        unreachable!("{} does not save its state", self.name())
+    }
+    /// Takes back what `save_rows` wrote for `at`; `None` if it isn't that.
+    fn load_rows(
+        &self,
+        _: &Model,
+        _: &mut (dyn Any + Send),
+        _at: Range<usize>,
+        _: &mut Reader<'_>,
+    ) -> Option<()> {
+        None
+    }
+    /// As `save_rows`, for what isn't kept by position.
+    fn save_recurrent(&self, _: &(dyn Any + Send), _out: &mut Vec<u8>) {}
+    /// Takes back what `save_recurrent` wrote at position `pos`, and checkpoints it.
+    fn load_recurrent(
+        &self,
+        _: &mut (dyn Any + Send),
+        _pos: usize,
+        _: &mut Reader<'_>,
+    ) -> Option<()> {
+        Some(())
+    }
 }
 
 /// The byte strides between consecutive experts' gate, up and down matrices, if every expert
@@ -300,6 +331,26 @@ impl KvCache {
         }
     }
 
+    /// Appends the rows of positions `at` of the `n` held.
+    fn save(&self, n: usize, at: Range<usize>, out: &mut Vec<u8>) {
+        match self {
+            KvCache::F32(c) => put_f32s(out, &c[at.start * (c.len() / n)..at.end * (c.len() / n)]),
+            KvCache::F16(c) => put(out, &c[at.start * (c.len() / n)..at.end * (c.len() / n)]),
+        }
+    }
+
+    /// Appends saved rows.
+    fn load(&mut self, r: &mut Reader<'_>) -> Option<()> {
+        let b = r.bytes()?;
+        match self {
+            KvCache::F32(c) => {
+                c.extend(b.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)))
+            }
+            KvCache::F16(c) => c.extend_from_slice(b),
+        }
+        Some(())
+    }
+
     fn bytes(&self) -> usize {
         match self {
             KvCache::F32(c) => 4 * c.len(),
@@ -371,6 +422,11 @@ impl Session {
         for c in self.k.iter_mut().chain(self.v.iter_mut()) {
             c.truncate(kept * kv_dim);
         }
+    }
+
+    /// Where the next pass would start after [`truncate`](Self::truncate) to `n`.
+    pub(crate) fn resume_at(&self, n: usize) -> usize {
+        self.rec.as_ref().map_or(n, |r| r.resume_at(n))
     }
 
     /// Bytes held by the CPU layers' KV cache (and a recurrent state and its checkpoints).
@@ -789,6 +845,82 @@ impl Model {
                 ))
             }),
         }
+    }
+
+    /// Empties `sess`, its accelerator's state included, but not its draft's session.
+    pub(crate) fn reset_session(&self, sess: &mut Session) {
+        // Freed before the new one is made.
+        sess.accel = None;
+        let draft = sess.draft.take();
+        *sess = self.new_session(sess.max_ctx);
+        sess.draft = draft;
+    }
+
+    /// Whether a session's state can be saved, which takes the accelerator's support.
+    pub(crate) fn saves_state(&self) -> bool {
+        self.accel.as_ref().is_none_or(|a| a.saves_state())
+    }
+
+    /// The cache rows of positions `at`, for [`load_rows`](Self::load_rows). `sess` has just run
+    /// a pass, so its state has taken in all its tokens.
+    pub(crate) fn save_rows(&self, sess: &Session, at: Range<usize>) -> Vec<u8> {
+        let mut out = Vec::new();
+        for c in sess.k.iter().chain(&sess.v) {
+            c.save(sess.len(), at.clone(), &mut out);
+        }
+        if let Some(r) = &sess.rec {
+            r.save_rows(at.clone(), &mut out);
+        }
+        if let (Some(a), Some(s)) = (&self.accel, &sess.accel) {
+            a.save_rows(self, s.as_ref(), at, &mut out);
+        }
+        out
+    }
+
+    /// Adds saved rows to a session holding those of the positions before `at`.
+    pub(crate) fn load_rows(&self, sess: &mut Session, at: Range<usize>, b: &[u8]) -> Option<()> {
+        let mut r = Reader(b);
+        for c in sess.k.iter_mut().chain(&mut sess.v) {
+            c.load(&mut r)?;
+        }
+        if let Some(rec) = &mut sess.rec {
+            rec.load_rows(at.clone(), &mut r)?;
+        }
+        if let Some(a) = &self.accel {
+            let state = sess.accel.get_or_insert_with(|| a.new_state(sess.max_ctx));
+            a.load_rows(self, state.as_mut(), at, &mut r)?;
+        }
+        r.0.is_empty().then_some(())
+    }
+
+    /// A recurrent state (Qwen4's) as it is now; empty for other models.
+    pub(crate) fn save_recurrent(&self, sess: &Session) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(r) = &sess.rec {
+            r.save_recurrent(&mut out);
+        }
+        if let (Some(a), Some(s)) = (&self.accel, &sess.accel) {
+            a.save_recurrent(s.as_ref(), &mut out);
+        }
+        out
+    }
+
+    /// Completes a session whose rows are loaded: its tokens and their recurrent state.
+    pub(crate) fn load_recurrent(
+        &self,
+        sess: &mut Session,
+        tokens: &[u32],
+        b: &[u8],
+    ) -> Option<()> {
+        let mut r = Reader(b);
+        if let Some(rec) = &mut sess.rec {
+            rec.load_recurrent(tokens.len(), &mut r)?;
+        }
+        if let (Some(a), Some(s)) = (&self.accel, &mut sess.accel) {
+            a.load_recurrent(s.as_mut(), tokens.len(), &mut r)?;
+        }
+        sess.tokens = tokens.to_vec();
+        r.0.is_empty().then_some(())
     }
 
     /// Rows of the embedding matrix, which must match the tokenizer's vocabulary.

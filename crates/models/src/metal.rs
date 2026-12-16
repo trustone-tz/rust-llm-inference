@@ -14,6 +14,7 @@ use crate::model::{
     Accelerator, Expert, Ffn, Layer, MlaLayer, Model, Weight, expert_strides, forward_each, route,
     rows_in,
 };
+use crate::prompt_cache::{Reader, put};
 use rli_core::GgmlType;
 use rli_core::metal::{
     ATTN_CHUNK, At, AttnParams, Batch, BatchAttnParams, Gpu, GpuBuf, Heads, KvBuf, RopeArgs,
@@ -147,6 +148,31 @@ impl Kv {
             unsafe { new.copy_from(old) };
         }
         *self = grown;
+    }
+
+    /// Each cache's bytes for positions `at`, which must be within `cap`.
+    fn rows(&self, at: Range<usize>) -> impl Iterator<Item = &mut [u8]> {
+        assert!(at.end <= self.cap);
+        self.k.iter().chain(&self.v).map(move |b| {
+            // SAFETY: every pass waits for the GPU, so none is in flight between calls, and each
+            // buffer is given out once.
+            let b = unsafe { b.bytes_mut() };
+            let row = b.len() / self.cap.next_multiple_of(8);
+            &mut b[at.start * row..at.end * row]
+        })
+    }
+
+    fn save_rows(&self, at: Range<usize>, out: &mut Vec<u8>) {
+        self.rows(at).for_each(|b| put(out, b));
+    }
+
+    fn load_rows(&mut self, m: &Metal, at: Range<usize>, r: &mut Reader<'_>) -> Option<()> {
+        self.reserve(m, at.end);
+        for to in self.rows(at) {
+            let b = r.bytes().filter(|b| b.len() == to.len())?;
+            to.copy_from_slice(b);
+        }
+        Some(())
     }
 }
 
@@ -1045,6 +1071,60 @@ impl Accelerator for Metal {
             .downcast_mut()
             .expect("state created by this accelerator");
         st.checkpoint();
+    }
+
+    fn saves_state(&self) -> bool {
+        true
+    }
+
+    fn save_rows(
+        &self,
+        model: &Model,
+        state: &(dyn Any + Send),
+        at: Range<usize>,
+        out: &mut Vec<u8>,
+    ) {
+        match state.downcast_ref::<qwen4::State4>() {
+            Some(st) => st.save_rows(model, at, out),
+            None => state
+                .downcast_ref::<Kv>()
+                .expect("state created by this accelerator")
+                .save_rows(at, out),
+        }
+    }
+
+    fn load_rows(
+        &self,
+        model: &Model,
+        state: &mut (dyn Any + Send),
+        at: Range<usize>,
+        r: &mut Reader<'_>,
+    ) -> Option<()> {
+        if let Some(st) = state.downcast_mut::<qwen4::State4>() {
+            return st.load_rows(self, model, at, r);
+        }
+        state
+            .downcast_mut::<Kv>()
+            .expect("state created by this accelerator")
+            .load_rows(self, at, r)
+    }
+
+    fn save_recurrent(&self, state: &(dyn Any + Send), out: &mut Vec<u8>) {
+        if let Some(st) = state.downcast_ref::<qwen4::State4>() {
+            st.save_recurrent(out);
+        }
+    }
+
+    fn load_recurrent(
+        &self,
+        state: &mut (dyn Any + Send),
+        pos: usize,
+        r: &mut Reader<'_>,
+    ) -> Option<()> {
+        match state.downcast_mut::<qwen4::State4>() {
+            Some(st) => st.load_recurrent(pos, r),
+            None => Some(()),
+        }
     }
 
     fn forward(

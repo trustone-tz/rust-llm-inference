@@ -70,6 +70,12 @@ Workspace crates (dependencies flow downward only):
   CPU forward; its recurrent state can't be truncated, so `Session::truncate` goes back to a
   checkpoint of it (taken after each pass of several tokens and every 512 tokens; the last 4 kept)
   and the tokens after it run again on the next pass.
+  `prompt_cache.rs` (`--prompt-cache`) keeps evaluated prompts on disk in blocks of 1024 tokens, a
+  file each named by the hash of all tokens up to its end: the block's own cache rows
+  (`save_rows`) and the recurrent state at its end (`save_recurrent`, 63 MB for Qwen4-35B-A3B).
+  `Engine::generate` cuts prompt slices at block ends to store them, and loads a longer stored
+  beginning than the session holds. An `Accelerator` opts in with `saves_state` (Metal does,
+  CUDA doesn't); new per-session state must be added to these methods.
 - **rli** (`crates/cli`) and **rli-server** (`crates/server`): thin binaries. The server is
   std-only HTTP (one thread per connection, `Connection: close`) with one shared session behind a
   mutex held only during generation. A client disconnect or a 30 s write stall cancels generation;

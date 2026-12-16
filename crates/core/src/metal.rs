@@ -253,6 +253,16 @@ impl KvBuf {
         if self.half { 2 } else { 4 }
     }
 
+    /// The elements as they are stored.
+    ///
+    /// # Safety
+    /// As [`GpuBuf::as_mut_slice`].
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn bytes_mut(&self) -> &mut [u8] {
+        let n = self.len * self.elem();
+        unsafe { std::slice::from_raw_parts_mut(self.buf.contents().as_ptr().cast(), n) }
+    }
+
     /// Copies all of `src` into the start of `self` (same element type, `self` at least as large).
     ///
     /// # Safety
