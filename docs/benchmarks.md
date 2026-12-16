@@ -54,7 +54,20 @@ first session evaluates the whole prompt (6891 tokens), the later ones take 6144
 
 So an MoE model larger than Metal's working set runs on the CPU by default (`fitting_layers`);
 `--gpu-layers 29` is still the faster start on a prompt never seen. Qwen3-30B-A3B, which is within
-it, keeps its 47 of 48 layers. Not measured: this Mac with Docker closed, or one with more memory.
+it, keeps its 47 of 48 layers. Not measured: a Mac with more memory.
+
+**With Docker and an iOS simulator closed** (swap 2.9 -> 1.7 GB; a few hours later, with the
+experts of a prompt pass asked for at once, the section above), tok/s:
+
+| layers on Metal | decode, three rounds | prompt, two runs |
+|---:|---:|---:|
+| 29 | 15.9, 16.5, 16.9 | 60.6, 59.8 |
+| 22 | 17.0, 16.3, 17.3 | |
+| 0 | 13.9, 15.5, 15.1 | 69.1, 73.4 |
+
+One paragraph repeated decodes at 18.2 on the CPU. The opencode task took 149 s in its first
+session and 44 and 44 in later ones with no layer offloaded, 181, 52 and 54 with 22. So the memory
+other programs hold is worth more than any setting here, and the default is the same either way.
 
 ## 2026-12-16: Qwen4-35B-A3B as a coding agent on a Mac it doesn't fit (M4, 24 GB)
 
