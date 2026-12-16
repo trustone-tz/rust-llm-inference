@@ -12,6 +12,7 @@ rli-core = { path = "crates/core" }
 rli-gguf = { path = "crates/gguf" }
 rli-models = { path = "crates/models" }
 memmap2 = "0.9"
+libc = "0.2"
 rayon = "1.12"
 # preserve_order: tool schemas and replayed call arguments keep the client's and model's key order.
 serde_json = { version = "1.0", features = ["preserve_order"] }

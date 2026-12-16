@@ -452,6 +452,37 @@ impl Gguf {
         &self.maps[i][at..at + len]
     }
 
+    /// Asks the system to read `len` bytes at `offset` in from disk, if they aren't in memory,
+    /// without waiting for them.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    pub fn will_need(&self, offset: usize, len: usize) {
+        #[cfg(unix)]
+        {
+            let i = self.bases.partition_point(|&b| b <= offset) - 1;
+            // Only a hint: without it the pages are read when touched.
+            let _ =
+                self.maps[i].advise_range(memmap2::Advice::WillNeed, offset - self.bases[i], len);
+        }
+    }
+
+    /// Whether the files are larger than the machine's memory, so that they can't all stay in it.
+    /// `false` where its size isn't known.
+    pub fn exceeds_memory(&self) -> bool {
+        #[cfg(unix)]
+        {
+            // SAFETY: `sysconf` only reads its argument; it returns -1 for a name it doesn't know.
+            let (pages, size) = unsafe {
+                (
+                    libc::sysconf(libc::_SC_PHYS_PAGES),
+                    libc::sysconf(libc::_SC_PAGESIZE),
+                )
+            };
+            pages > 0 && size > 0 && self.data_len() / size as usize > pages as usize
+        }
+        #[cfg(not(unix))]
+        false
+    }
+
     /// Bytes in all files together: offsets from here on are in none of them.
     pub fn data_len(&self) -> usize {
         self.bases.last().copied().unwrap_or(0) + self.maps.last().map_or(0, |m| m.len())

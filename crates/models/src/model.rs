@@ -1551,6 +1551,16 @@ impl Model {
         if n == 1 {
             return self.moe_token(ffn, &chosen, xs, out);
         }
+        // All the experts' reads at once: 15-42% on the prompts of Qwen4-35B-A3B (33 GB) with
+        // 24 GB of memory. It cost Qwen3-30B-A3B (18.5 GB) 15% there, reading more from disk
+        // than without, and one token's few experts gained nothing.
+        if self.gguf.exceeds_memory() {
+            for (e, _) in experts.iter().zip(&rows).filter(|(_, r)| !r.is_empty()) {
+                for w in [&e.gate, &e.up, &e.down] {
+                    self.gguf.will_need(w.offset, w.n_bytes());
+                }
+            }
+        }
         // The used experts side by side: each one's matmuls over its few rows were a parallel
         // pass too small to keep the threads busy (V2-Lite's 64 experts a layer).
         let used: Vec<_> = experts

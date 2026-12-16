@@ -3,6 +3,31 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-16: asking for a pass's experts at once (M4, 24 GB, CPU only)
+
+`madvise(WILLNEED)` on every expert a pass will use, right after routing (`Gguf::will_need`).
+Qwen4-35B-A3B (33 GB of files), `bench --pp 2048 --tg 0 --reps 2`, tok/s, a pair of runs a row, the
+order changed between them; the last two with the code as committed:
+
+| without | with |
+|---:|---:|
+| 34.0 | 41.2 |
+| 34.5 | 40.4 |
+| 27.4 | 35.4 |
+| 27.7 | 35.2 |
+| 29.4 | 33.8 |
+| 24.9 | 32.3 |
+| 25.5 | 36.3 |
+
+opencode's first session (the task below, nothing stored, alternated): 352 and 341 s without, 287
+and 308 with; its first action after 308 and 291 s, and 235 and 255.
+
+- Decode gained nothing: 12.3, 14.1, 13.4 tok/s without, 12.8, 12.9, 12.4 with (`--tg 96`). With one
+  paragraph repeated, nearly all in memory, it is 17.9, so the disk costs it about a quarter.
+- A model that fits loses: Qwen3-30B-A3B (18.5 GB) pp512 71.5-73.6 without (four runs), 59.8-64.7
+  with, reading 23-33 GiB from disk where it read 17-19. So only where the files are larger than the
+  machine's memory; with that, 68.7 and 68.9 against 69.0 and 65.7 without the code.
+
 ## 2026-12-16: how many of Qwen4-35B-A3B's layers a 24 GB Mac should offload (none)
 
 The default was 29 of 40, chosen with one paragraph repeated as the text. Over real text

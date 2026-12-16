@@ -414,6 +414,7 @@ dependencies = [
 name = "rli-gguf"
 version = "0.3.0"
 dependencies = [
+ "libc",
  "memmap2",
  "rli-core",
 ]
