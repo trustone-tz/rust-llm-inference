@@ -21,6 +21,13 @@ A fourth run (512-token passes, prompt stored) ended after 27 s: the model wrote
 Qwen4 to its call format. It was not the stored prompt: over 24 sampled calls and two 150-token
 replies at temperature 1, a restored prompt gave exactly what the evaluated one gave.
 
+**With a grammar for the calls** (`tools/qwen4.rs`) the same task ended with the bug fixed in ten
+runs of ten (one server, one prompt cache, empty at first), no call malformed. They took 131-307 s
+(median 151), not 86: Docker's VM and an iOS simulator were running, with 4.5 GB in swap, and the
+server without the grammar, alternated with it on one three-turn tool conversation, wrote the same
+replies just as slowly (0.5-3.9 tok/s, against 1.7-3.5). `bench_tool_grammar` on Qwen4's
+vocabulary: 0.1 ms a token, and 93 ms over a request's first two calls.
+
 **Pass size.** Two texts of 3914 and 3407 tokens cut from this file, sharing no beginning, 64
 tokens of reply, a new server for each setting, two rounds alternated, tok/s (mean of four) and
 what was read from disk a prompt:

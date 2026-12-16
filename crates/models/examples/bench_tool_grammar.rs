@@ -1,10 +1,13 @@
 //! Cost of constrained tool-call decoding on a real vocabulary: building the token table (once
 //! per model), then masking the logits for each token of a typical reply, with the per-state
-//! cache cold (a request's first call) and warm.
+//! cache cold (a request's first call) and warm. The call is in the model's own format, and every
+//! token of it must be allowed.
 //! usage: bench_tool_grammar <model.gguf>
 
 use rli_models::Engine;
-use rli_models::tools::{Constraint, Grammar, TokenTable, parse_tools};
+use rli_models::tools::{
+    Constraint, Grammar, TokenTable, ToolFormat, parse_any_tools, parse_tools,
+};
 use std::time::Instant;
 
 const TOOLS: &str = r#"[
@@ -23,6 +26,10 @@ const REPLY: &str = "<tool_call>\n{\"name\": \"navigate\", \"arguments\": {\"pag
 <tool_call>\n{\"name\": \"fill_field\", \"arguments\": {\"form_id\": \"loan_application\", \"field_id\": \"full_name\", \"value\": \"Asha Juma\"}}\n</tool_call>\n\
 <tool_call>\n{\"name\": \"fill_field\", \"arguments\": {\"form_id\": \"loan_application\", \"field_id\": \"amount\", \"value\": \"500000\"}}\n</tool_call>";
 
+const QWEN4_REPLY: &str = "<tool_call>\n<function=navigate>\n<parameter=page>\nloans\n</parameter>\n</function>\n</tool_call>\n\
+<tool_call>\n<function=fill_field>\n<parameter=value>\nif a < b {\n    x[\"<tool_call>\"] = \"</parameter>\";\n}\n\nAsha \u{1f600}\n</parameter>\n\
+<parameter=form_id>\nloan_application\n</parameter>\n<parameter=field_id>\nfull_name\n</parameter>\n</function>\n</tool_call>";
+
 fn main() {
     let path = std::env::args()
         .nth(1)
@@ -35,9 +42,15 @@ fn main() {
         table.has_call_tokens(),
         "no <tool_call> tokens in this vocabulary"
     );
-    let tools = parse_tools(&serde_json::from_str(TOOLS).unwrap()).unwrap();
-    let grammar = Grammar::new(&tools);
-    let reply = e.tokenizer.encode(REPLY, false, true);
+    let tools = serde_json::from_str(TOOLS).unwrap();
+    let (grammar, reply) = match e.chat_defaults.tools {
+        Some(ToolFormat::Qwen4) => (
+            Grammar::qwen4(&parse_any_tools(&tools).unwrap()),
+            QWEN4_REPLY,
+        ),
+        _ => (Grammar::new(&parse_tools(&tools).unwrap()), REPLY),
+    };
+    let reply = e.tokenizer.encode(reply, false, true);
     let n_vocab = e.tokenizer.vocab_size();
     println!(
         "vocabulary {n_vocab}, token table built in {:.1} ms",

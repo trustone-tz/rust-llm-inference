@@ -565,15 +565,16 @@ fn complete(
         Err(msg) => return bad(w, &msg),
     };
     // The format a tools reply's calls are read in; a call the model writes can only be one the
-    // schemas allow, where there is a grammar for the format (Hermes; Spark and Qwen4 run unconstrained).
+    // schemas allow, where there is a grammar for the format (Spark runs unconstrained).
     let tool_format = tool_req
         .as_deref()
         .filter(|t| !t.is_empty())
         .and(e.chat_defaults.tools);
-    params.tools = tool_req
-        .as_deref()
-        .filter(|_| tool_format == Some(ToolFormat::Hermes))
-        .map(|t| Arc::new(Grammar::new(t)));
+    params.tools = match (tool_req.as_deref(), tool_format) {
+        (Some(t), Some(ToolFormat::Hermes)) => Some(Arc::new(Grammar::new(t))),
+        (Some(t), Some(ToolFormat::Qwen4)) => Some(Arc::new(Grammar::qwen4(t))),
+        _ => None,
+    };
     let stream = match boolean(&req, "stream") {
         Ok(s) => s,
         Err(msg) => return bad(w, &msg),

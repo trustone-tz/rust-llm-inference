@@ -58,7 +58,7 @@ Workspace crates (dependencies flow downward only):
   no merge makes a piece holding a digit), and GPT-2 byte-level BPE with per-model pre-tokenizers; DeepSeek's are HF `Split`
   sequences, `split_seq`, V3's over Unicode classes generated into `unicode_classes.rs` by
   `scripts/gen_unicode_classes.py`), `chat.rs` (format chosen by
-  fingerprinting the GGUF Jinja template, default system text read from it), `sampler.rs`, `tools.rs` (OpenAI tools in Qwen's Hermes format, and Spark's and Qwen4's `ToolFormat`s parsed without a grammar, Qwen4's with any schema, past calls and tool results, for coding agents; the others: schema subset, rendering, `<tool_call>`
+  fingerprinting the GGUF Jinja template, default system text read from it), `sampler.rs`, `tools.rs` (OpenAI tools in Qwen's Hermes format, and Spark's and Qwen4's `ToolFormat`s, Spark's parsed without a grammar, Qwen4's with any schema and a grammar of its own in `tools/qwen4.rs` (strict on names, keys and tags only where `parse_qwen4` has already ended a value, since a value may hold the tags themselves; no `jump`), past calls and tool results, for coding agents; the others: schema subset, rendering, `<tool_call>`
   parsing, and the byte-level grammar that masks logits inside a call; `Constraint::jump` gives the text
   it forces, which `Engine::generate` evaluates in one batch with the token sampled before it), and `engine.rs` (the generation API the
   binaries share, including KV prefix reuse, `stop.rs`'s stop strings, and speculative decoding with an

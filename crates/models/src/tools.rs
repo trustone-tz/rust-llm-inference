@@ -2,19 +2,21 @@
 //! on: definitions go into the system turn inside `<tools></tools>`, and the model answers with
 //! `<tool_call>{"name": ..., "arguments": {...}}</tool_call>` blocks. Spark's templates do the
 //! same with their own call syntax ([`ToolFormat::Spark`]), which has no grammar yet, and so do
-//! Qwen4's ([`ToolFormat::Qwen4`]).
+//! Qwen4's ([`ToolFormat::Qwen4`]), whose grammar is in `tools/qwen4.rs`.
 //!
 //! For the first two only a subset of JSON Schema is accepted: an object whose properties are all
 //! required strings, optionally limited to an enum. Anything else is an error rather than ignored,
 //! so a client never believes a constraint holds that the server doesn't know about. Qwen4 takes
-//! any schema ([`parse_any_tools`]), as coding agents need: the model is shown it, and it says
-//! which type a value is read as, but nothing holds the model to it.
+//! any schema ([`parse_any_tools`]), as coding agents need: the model is held to the functions and
+//! parameters it names, and it says which type a value is read as, but values are free text.
 
 use crate::tokenizer::Tokenizer;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io::{self, Write};
+
+mod qwen4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tool {
@@ -562,6 +564,8 @@ struct ToolGrammar {
 pub struct Grammar {
     names: Trie,
     tools: Vec<ToolGrammar>,
+    /// Qwen4's calls, in place of the fields above.
+    qwen4: Option<qwen4::Calls>,
 }
 
 impl Grammar {
@@ -589,6 +593,23 @@ impl Grammar {
                     },
                 })
                 .collect(),
+            qwen4: None,
+        }
+    }
+
+    /// For calls in [`ToolFormat::Qwen4`], with tools from [`parse_any_tools`].
+    pub fn qwen4(tools: &[Tool]) -> Self {
+        Self {
+            names: Trie::default(),
+            tools: Vec::new(),
+            qwen4: Some(qwen4::Calls::new(tools)),
+        }
+    }
+
+    fn start(&self) -> St {
+        match self.qwen4 {
+            Some(_) => St::Qwen4(qwen4::St::Start),
+            None => St::Start,
         }
     }
 }
@@ -650,6 +671,22 @@ enum St {
     /// The call is complete: an optional newline, then `</tool_call>`.
     End,
     EndNl,
+    Qwen4(qwen4::St),
+}
+
+impl St {
+    /// `</tool_call>` may follow.
+    fn can_close(self) -> bool {
+        match self {
+            St::Qwen4(s) => s.can_close(),
+            _ => matches!(self, St::End | St::EndNl),
+        }
+    }
+
+    /// In a Qwen4 value, where tags are text like any other.
+    fn takes_tags(self) -> bool {
+        matches!(self, St::Qwen4(s) if s.in_value())
+    }
 }
 
 impl Grammar {
@@ -776,6 +813,7 @@ impl Grammar {
             }
             St::End if b == b'\n' => St::EndNl,
             St::End | St::EndNl => return None,
+            St::Qwen4(s) => St::Qwen4(self.qwen4.as_ref()?.step(s, b)?),
         })
     }
 }
@@ -790,6 +828,11 @@ pub struct TokenTable {
     in_string: Vec<u64>,
     /// The other text tokens.
     not_in_string: Vec<u32>,
+    /// Text tokens without a `<`, which stay inside a Qwen4 value, and those with one.
+    untagged: Vec<u64>,
+    tagged: Vec<u32>,
+    /// The text of special tokens that have one, such as `<think>`.
+    tags: HashMap<u32, Vec<u8>>,
     open: Option<u32>,
     close: Option<u32>,
 }
@@ -806,7 +849,15 @@ impl TokenTable {
             })
             .collect();
         let special = |s| tok.token_id(s).filter(|&id| tok.is_special(id));
-        Self::from_bytes(bytes, special(CALL_OPEN), special(CALL_CLOSE))
+        let mut t = Self::from_bytes(bytes, special(CALL_OPEN), special(CALL_CLOSE));
+        for id in (0..tok.vocab_size() as u32).filter(|&id| tok.is_special(id)) {
+            let mut b = Vec::new();
+            tok.decode_bytes(id, &mut b);
+            if !b.is_empty() {
+                t.tags.insert(id, b);
+            }
+        }
+        t
     }
 
     /// From each token's bytes (empty for special tokens) and the ids that open and close a call.
@@ -815,6 +866,9 @@ impl TokenTable {
             by_first: vec![Vec::new(); 256],
             in_string: vec![0; bytes.len().div_ceil(64)],
             not_in_string: Vec::new(),
+            untagged: vec![0; bytes.len().div_ceil(64)],
+            tagged: Vec::new(),
+            tags: HashMap::new(),
             bytes: Vec::new(),
             open,
             close,
@@ -828,10 +882,23 @@ impl TokenTable {
                 } else {
                     t.not_in_string.push(id);
                 }
+                if b.contains(&b'<') {
+                    t.tagged.push(id);
+                } else {
+                    t.untagged[id as usize / 64] |= 1 << (id % 64);
+                }
             }
         }
         t.bytes = bytes;
         t
+    }
+
+    /// What a token writes, empty if nothing.
+    fn bytes_of(&self, id: u32) -> &[u8] {
+        match self.tags.get(&id) {
+            Some(b) => b,
+            None => self.bytes.get(id as usize).map_or(&[], |b| b),
+        }
     }
 
     /// Whether this vocabulary marks tool calls with tokens of their own.
@@ -883,6 +950,16 @@ impl<'a> Constraint<'a> {
             for &id in self.t.not_in_string.iter().filter(|id| ok(id)) {
                 set(&mut bits, id);
             }
+        } else if matches!(s, St::Qwen4(q) if q.free_to_tag()) {
+            bits.copy_from_slice(&self.t.untagged);
+            for &id in self.t.tagged.iter().filter(|id| ok(id)) {
+                set(&mut bits, id);
+            }
+            for (&id, b) in &self.t.tags {
+                if s.takes_tags() && self.walk(s, b).is_some() {
+                    set(&mut bits, id);
+                }
+            }
         } else {
             for (b, ids) in self.t.by_first.iter().enumerate() {
                 if first[b] {
@@ -892,7 +969,7 @@ impl<'a> Constraint<'a> {
                 }
             }
         }
-        if matches!(s, St::End | St::EndNl)
+        if s.can_close()
             && let Some(close) = self.t.close
         {
             set(&mut bits, close);
@@ -915,6 +992,11 @@ impl<'a> Constraint<'a> {
         let Some(mut s) = self.state else {
             return (out, false);
         };
+        // A Qwen4 call has a few tokens of it, and a pass of several costs its recurrent
+        // state a checkpoint.
+        if self.g.qwen4.is_some() {
+            return (out, false);
+        }
         loop {
             let b = match s {
                 St::EndNl => break,
@@ -1002,15 +1084,13 @@ impl<'a> Constraint<'a> {
     /// Moves past the token chosen.
     pub fn advance(&mut self, id: u32) {
         self.state = match self.state {
-            None => (Some(id) == self.t.open).then_some(St::Start),
-            Some(_) if Some(id) == self.t.close => None,
+            None => (Some(id) == self.t.open).then(|| self.g.start()),
+            Some(s) if Some(id) == self.t.close && !s.takes_tags() => None,
             // A token the mask didn't allow (only when it had nothing to allow): stop checking.
-            Some(s) => self
-                .t
-                .bytes
-                .get(id as usize)
-                .filter(|b| !b.is_empty())
-                .and_then(|b| self.walk(s, b)),
+            Some(s) => match self.t.bytes_of(id) {
+                [] => None,
+                b => self.walk(s, b),
+            },
         };
     }
 }

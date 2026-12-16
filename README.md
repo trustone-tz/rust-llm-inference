@@ -117,11 +117,13 @@ sampling is constrained so the call can only name a listed function, give each o
 and pick enum values from their lists. Qwen3 answers tools requests without thinking first.
 Spark X2.5/X2.6 templates take tools too, in their own call format
 (`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`), but without that
-constraint: the grammar knows only Qwen's JSON form.
+constraint: there is no grammar for it.
 
 Qwen4 takes what coding agents send: parameters of any JSON schema, and messages with
-`tool_calls`, `reasoning_content` and `tool` results. Its calls aren't constrained either; the
-schemas only decide which values are read as numbers, booleans or JSON. For
+`tool_calls`, `reasoning_content` and `tool` results. Its calls are constrained to the listed
+functions and their parameters, each given once; values are free text, and the schemas decide
+which are read as numbers, booleans or JSON. Nothing checks a value's type, or that every required
+parameter is there. For
 [opencode](https://opencode.ai), start the server with a larger context and a place to keep
 evaluated prompts (`rli-server -m <model> --ctx 32768 --prompt-cache ~/.cache/rli`) and add it to
 `~/.config/opencode/opencode.json`:
