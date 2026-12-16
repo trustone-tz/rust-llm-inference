@@ -418,6 +418,11 @@ pub(super) fn forward(
     let logits = logits.filter(|_| m.covers_all);
     let rows = logits.as_ref().map_or(0, |l| l.len() / vocab);
     let mut guard = q4.scratch.lock().unwrap_or_else(|p| p.into_inner());
+    // With layers left to the CPU the model doesn't fit in memory, and what a prompt's buffers
+    // hold is taken from the weights a reply reads.
+    if n == 1 && !m.covers_all && guard.as_ref().is_some_and(|(s, _)| s.cap > 1) {
+        *guard = None;
+    }
     if guard
         .as_ref()
         .is_none_or(|(s, _)| s.cap < n || s.logit_rows < rows.max(1))

@@ -3,6 +3,41 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-16: Qwen4-35B-A3B as a coding agent on a Mac it doesn't fit (M4, 24 GB)
+
+opencode 1.18.5 against `rli-server -m <model> --ctx 32768 --prompt-cache <dir>`, 29 of 40 layers
+on Metal, Docker and a browser open: read a small script, fix its bug, run it (a scratch project
+allowing only those tools; a first prompt of 6891 tokens). Seconds to the first action and to the
+end of the task, one run each:
+
+| | first action | task |
+|---|---:|---:|
+| 128-token passes, nothing stored | 317 | 368 |
+| the same, prompt stored, server restarted | 42 | 86 |
+| 512-token passes, nothing stored | 147 | 205 |
+
+A fourth run (512-token passes, prompt stored) ended after 27 s: the model wrote
+`<tool_call>read>` for `<function=read>`, at opencode's temperature of 0.55, and nothing holds
+Qwen4 to its call format. It was not the stored prompt: over 24 sampled calls and two 150-token
+replies at temperature 1, a restored prompt gave exactly what the evaluated one gave.
+
+**Pass size.** Two texts of 3914 and 3407 tokens cut from this file, sharing no beginning, 64
+tokens of reply, a new server for each setting, two rounds alternated, tok/s (mean of four) and
+what was read from disk a prompt:
+
+| | prompt | reply | paged in |
+|---|---:|---:|---:|
+| 128-token passes | 24.7 | 8.4 | 87-110 GiB |
+| 512, prompt buffers kept | 48.5 | 5.9 | 54-66 GiB |
+| 512, prompt buffers freed before the reply | 53.7 | 7.6 | 48-59 GiB |
+
+A round before, with 16 tokens of reply: 128 11-26, 512 47-56, 1024 55-73 (its replies 0.4-3.2).
+
+**`bench` hides this.** Its prompt repeats one sentence, so an MoE model keeps to the same few
+experts, which stay in memory: it ran 84-89 tok/s at pp4096 in 128-token passes, and 80-100 at
+pp2048 whatever the pass size. The Qwen4 prompt numbers on this Mac below, and their ratios to
+llama.cpp, come from that prompt and may flatter us; they have not been measured again.
+
 ## 2026-12-08: CUDA decode with programmatic dependent launch (RTX 5090)
 
 Nsight (2026-12-07 traces): a Qwen4 token's kernels took 4.37 ms of a 4.81 ms token, with a
