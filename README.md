@@ -38,7 +38,7 @@ Useful flags: `--gpu-layers N` (`0` keeps everything on the CPU), `--threads N`,
 
 On a Mac, a mixture-of-experts model larger than the GPU's memory still runs there: the experts used
 most stay in memory and the others are read from disk as they are needed. On a 24 GB M4,
-Qwen4-35B-A3B (33 GB of files) reads prompts at 195-298 tok/s and writes 15-18. The cache takes what a
+Qwen4-35B-A3B (33 GB of files) reads prompts at 195-298 tok/s and writes 18-19. The cache takes what a
 5 GB margin leaves of the GPU's memory, about 11 GB there; `--expert-cache-gb N` makes it smaller, for
 other programs' sake, or larger.
 

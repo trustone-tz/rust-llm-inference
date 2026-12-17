@@ -20,6 +20,9 @@ use std::time::Duration;
 
 /// Tokens after which a token's choice of an expert counts half.
 const HALF_LIFE: f64 = 2048.0;
+/// How many of a prompt's tokens a reply's counts as. A reply uses other experts than the prompt
+/// before it, whose thousands of tokens otherwise keep theirs in memory for most of the reply.
+const REPLY_WEIGHT: f64 = 16.0;
 /// A prompt pass reads an expert of the next layer ahead if about this many of its tokens should
 /// choose it, going by the tokens before.
 const AHEAD_MIN: f64 = 0.5;
@@ -74,8 +77,11 @@ struct State {
 }
 
 impl State {
-    /// Counts `used`, as [`ExpertCache::hold`] takes it, for expert `first + e` each.
-    fn count(&mut self, first: usize, used: impl Iterator<Item = (usize, usize)>, tokens: f64) {
+    /// Counts `used`, as [`ExpertCache::hold`] takes it for a pass of `n` tokens, for expert
+    /// `first + e` each. Every layer counts the same tokens, so a layer's share of them passes.
+    fn count(&mut self, first: usize, used: impl Iterator<Item = (usize, usize)>, n: usize) {
+        let times = if n == 1 { REPLY_WEIGHT } else { 1.0 };
+        let tokens = times * n as f64 / self.asked.len() as f64;
         self.tokens += tokens;
         if self.tokens > 512.0 * HALF_LIFE {
             let scale = (-self.tokens / HALF_LIFE).exp2();
@@ -86,7 +92,7 @@ impl State {
         let weight = (self.tokens / HALF_LIFE).exp2();
         self.total += weight * tokens;
         for (e, count) in used {
-            self.score[first + e] += weight * count as f64;
+            self.score[first + e] += weight * times * count as f64;
         }
     }
 
@@ -315,10 +321,8 @@ impl ExpertCache {
         let mut st = self.state();
         let st = &mut *st;
         st.pass += 1;
-        // Every layer counts the same tokens, so a layer's share of them passes.
-        let layers = st.slot.len() / self.n_expert;
         let first = layer * self.n_expert;
-        st.count(first, used.iter().copied(), n as f64 / layers as f64);
+        st.count(first, used.iter().copied(), n);
         let key = |e: usize| first + e;
         for &(e, _) in used {
             st.used[key(e)] = st.pass;
@@ -446,14 +450,13 @@ impl ExpertCache {
         );
         let mut st = self.state();
         let st = &mut *st;
-        let layers = self.moe.len();
         let log = m.log.words().chunks_exact(self.k);
         for (layer, (chosen, _)) in log.zip(&self.moe).enumerate().filter(|(_, (_, moe))| **moe) {
             let first = layer * self.n_expert;
             // `hold` has counted those of a layer that asked.
             if !std::mem::take(&mut st.asked[layer]) {
                 let chosen = chosen.iter().map(|e| (e.load(Relaxed) as usize, 1));
-                st.count(first, chosen, 1.0 / layers as f64);
+                st.count(first, chosen, 1);
             }
         }
     }
@@ -508,5 +511,20 @@ mod tests {
                 assert_eq!(held.missing[0], pass == 0, "pass {pass}, layer {l}");
             }
         }
+    }
+
+    /// A reply's experts push out those a longer prompt chose more often.
+    #[test]
+    fn hold_lets_a_reply_replace_the_prompts_experts() {
+        let ffns = [layer(6)];
+        let cache = ExpertCache::new(ffns.iter(), 0, 6, 2);
+        let mut st = cache.state();
+        st.holds.truncate(4); // fewer slots than a layer's experts, so that some must go
+        drop(st);
+        cache.hold(0, &[(0, 9), (1, 9), (2, 10), (3, 10)], 20);
+        cache.hold(0, &[(4, 1), (5, 1)], 1);
+        cache.hold(0, &[(0, 1), (1, 1)], 1);
+        let held = cache.hold(0, &[(4, 1), (5, 1)], 1);
+        assert_eq!(held.missing, [false, false]);
     }
 }

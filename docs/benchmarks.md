@@ -3,6 +3,31 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-17: Qwen4 replies on the Mac: which experts stay in memory (M4, 24 GB)
+
+Qwen4-35B-A3B Q4_K_M, 6213 of 10240 experts in memory, `rli-server --ctx 65536`. One conversation of four turns
+(prompts of 2907, 321, 2132 and 25 new tokens, replies of 300, 250, 200 and 150), temperature 0, a fresh server each
+run, 2 minutes of rest before it, in the order old, new, new, old, old, new. The text was the same in all six.
+
+| a reply's token counts as | prompt tok/s | reply tok/s | conversation |
+|---|---:|---:|---:|
+| one of a prompt's (before) | 191, 198, 196 | 15.9, 15.2, 15.0 | 85, 86, 88 s |
+| **16** (`REPLY_WEIGHT`) | 200, 205, 201 | 18.5, 18.9, 18.5 | 76, 74, 76 s |
+
+- Where a token's time went: 46 ms in `bench`, 4 of them waiting for the disk; 58 through the server after a
+  prompt of 2900 tokens, 11-31 waiting. The prompt's experts stayed in memory on their thousands of tokens' choices while
+  the reply needed others.
+- Simulated on the experts two replies chose (685 and 485 tokens after 2900): 19.9 and 23.5 read a token before, 10.6 and
+  11.8 at 16, 4.9 and 5.7 with perfect foresight. 8 and 32 are close to 16; least recently used 14.0 and
+  15.5. Over a conversation put together from both, replies read 47% fewer and later prompts 9% more.
+- Reading a reply's experts ahead was not built: simulated, the best guess (the next layer's router, on the streams mixed as
+  that layer mixes them) finds 46-66% of the missing ones with about one read in vain for each, and the disk
+  is what the GPU waits for: 17-20 ms of waiting a token would become 16-19. An expert takes 0.8 ms to read
+  (2.2 GB/s, 2.9 for three at once) in however many parts.
+- The rest of a token is memory speed: it reads 3.3 GB of weights (1.7 GB Q8_0 matrices, 0.57 experts, 0.54 the output head,
+  0.38 BF16), and every large kernel streams at 96-106 GB/s. That is 32 of the 42 ms; small
+  dispatches and waits between them are the others.
+
 ## 2026-12-17: Qwen4 prompts on the Mac: kernels, and reading experts ahead (M4, 24 GB)
 
 Qwen4-35B-A3B Q4_K_M with 6213 of its 10240 experts in memory (the section below), `bench --tg 0 --reps 2

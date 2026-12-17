@@ -259,7 +259,8 @@ Design points that span files:
 - **Expert streaming on Metal** (`metal/experts.rs`, `stream.metal`) runs an MoE model larger than
   the working set with every layer on the GPU. `ExpertCache` is one buffer of equal slots, an expert
   each, addressed as weight offsets past the file's end (`Gpu::add_slab`), so the usual kernels run
-  on it with slots for expert ids. It evicts by use count, halved every 2048 tokens, not by age: a
+  on it with slots for expert ids. It evicts by use count, halved every 2048 tokens, a decoded token
+  counting as 16 (`REPLY_WEIGHT`: a reply needs other experts than its prompt; replies +21%), not by age: a
   pass goes through every layer, so the oldest are the ones needed next. Experts are read with
   `Gguf::read` (`F_NOCACHE`, not the mapping, which would hold them twice). A prompt pass is routed by the
   CPU (a sync a layer): the experts at hand start while the missing ones are read, and a thread
