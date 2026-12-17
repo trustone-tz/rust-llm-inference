@@ -38,7 +38,7 @@ Useful flags: `--gpu-layers N` (`0` keeps everything on the CPU), `--threads N`,
 
 On a Mac, a mixture-of-experts model larger than the GPU's memory still runs there: the experts used
 most stay in memory and the others are read from disk as they are needed. On a 24 GB M4,
-Qwen4-35B-A3B (33 GB of files) reads prompts at 140-163 tok/s and writes 14-19. The cache takes what a
+Qwen4-35B-A3B (33 GB of files) reads prompts at 195-298 tok/s and writes 15-18. The cache takes what a
 5 GB margin leaves of the GPU's memory, about 11 GB there; `--expert-cache-gb N` makes it smaller, for
 other programs' sake, or larger.
 
@@ -166,7 +166,7 @@ half of it.
 An agent's first prompt is thousands of tokens of instructions and tools. `--prompt-cache <dir>`
 (CPU and Metal) stores it in blocks of 1024 tokens, so later conversations that start the same
 way go on from the last block they share, after a restart too: on a 24 GB M4 Mac opencode's first
-action with Qwen4-35B-A3B came after about 10 s instead of 50 s. The directory takes up to
+action with Qwen4-35B-A3B came after about 7 s instead of 31 s. The directory takes up to
 `--prompt-cache-gb` (4 by default) and holds what the prompts say.
 
 ```sh

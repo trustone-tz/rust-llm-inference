@@ -116,7 +116,12 @@ const FEW_SIMDGROUPS: usize = 8;
 /// the head sizes that kernel is compiled for; other sizes and f32 caches take the general one.
 const ATTN_STAGED_HEADS: u32 = 4;
 const ATTN_STAGED_DIMS: [usize; 5] = [16, 32, 64, 96, 128];
-const OTHER_KERNELS: [&str; 61] = [
+/// The head size of `attention_*_staged_256`.
+const ATTN_WIDE_DIM: usize = 256;
+/// The key size `delta_chunks` is compiled for, and the fewest tokens worth it.
+const DELTA_CHUNKS_DIM: usize = 128;
+const DELTA_CHUNKS_MIN: usize = 4;
+const OTHER_KERNELS: [&str; 64] = [
     "layernorm",
     "gelu_bias",
     "mix",
@@ -178,6 +183,9 @@ const OTHER_KERNELS: [&str; 61] = [
     "attention_batch_staged_64",
     "attention_batch_staged_96",
     "attention_batch_staged_128",
+    "attention_batch_staged_256",
+    "attention_sparse_staged_256",
+    "delta_chunks",
 ];
 
 /// A shared (CPU- and GPU-visible) f32 buffer.
@@ -2295,7 +2303,11 @@ impl Batch<'_> {
                 scale: 1.0 / (dk as f32).sqrt(),
             },
         );
-        self.dispatch(self.gpu.other("delta_net"), n_v, dk);
+        if dk == DELTA_CHUNKS_DIM && n >= DELTA_CHUNKS_MIN {
+            self.dispatch(self.gpu.other("delta_chunks"), n_v, dk);
+        } else {
+            self.dispatch(self.gpu.other("delta_net"), n_v, dk);
+        }
     }
 
     /// `a *= sigmoid(b)` for `m` tokens of `nh` heads of `w` values: `a` contiguous, `b` laid
@@ -2489,6 +2501,24 @@ impl Batch<'_> {
         assert!(b.n >= 1 && b.keep >= 1 && b.n * b.keep <= sel.len);
         assert!(k.half == v.half && (b.pos + b.n) * p.kv_dim as usize <= k.len.min(v.len));
         assert!(q.1 + b.n * n_head * hd <= q.0.len && out.1 + b.n * n_head * hd <= out.0.len);
+        let rows = (b.pos + b.n).next_multiple_of(8) * p.kv_dim as usize;
+        if b.n > 1 && k.half && hd == ATTN_WIDE_DIM && 32 % b.ratio == 0 && rows <= k.len.min(v.len)
+        {
+            self.bind(0, q);
+            self.bind_kv(1, k);
+            self.bind_kv(2, v);
+            self.bind(3, out);
+            self.bind(5, sel.into());
+            let p = BatchAttnParams {
+                n_head: p.n_head,
+                n_kv: p.n_kv,
+                head_dim: p.head_dim,
+                pos: u32::try_from(b.pos).expect("fits u32"),
+                kv_dim: p.kv_dim,
+                scale: p.scale,
+            };
+            return self.attention_wide(&p, b.n, Some(b));
+        }
         let n_pos = b.pos + 1;
         let attended = (n_pos / b.ratio).min(b.keep) * b.ratio + n_pos % b.ratio;
         let n_parts = if b.n == 1 {
@@ -2781,6 +2811,9 @@ impl Batch<'_> {
         }
         self.params(4, &Params { p: *p, n: n as u32 });
         let tiles = n.div_ceil(8);
+        if k.half && hd == ATTN_WIDE_DIM {
+            return self.attention_wide(p, n, None);
+        }
         if k.half && ATTN_STAGED_DIMS.contains(&hd) {
             let subs = (p.n_head / p.n_kv).div_ceil(ATTN_STAGED_HEADS) as usize;
             let grid = (p.n_kv as usize * subs, tiles);
@@ -2795,6 +2828,38 @@ impl Batch<'_> {
             "attention_batch_f32"
         };
         self.dispatch2(self.gpu.other(kernel), (p.n_head as usize, tiles), 32);
+    }
+
+    /// The kernel of both batched attentions for heads of [`ATTN_WIDE_DIM`] over an f16 cache, their
+    /// buffers bound; with `blocks`, over the key blocks kept for each query.
+    fn attention_wide(&mut self, p: &BatchAttnParams, n: usize, blocks: Option<Blocks>) {
+        #[repr(C)]
+        struct Params {
+            p: BatchAttnParams,
+            n: u32,
+            ratio: u32,
+            keep: u32,
+        }
+        let u = |v: usize| u32::try_from(v).expect("fits u32");
+        let (ratio, keep) = blocks.map_or((0, 0), |b| (u(b.ratio), u(b.keep)));
+        let n_tok = u(n);
+        self.params(
+            4,
+            &Params {
+                p: *p,
+                n: n_tok,
+                ratio,
+                keep,
+            },
+        );
+        let kernel = match blocks {
+            Some(_) => "attention_sparse_staged_256",
+            None => "attention_batch_staged_256",
+        };
+        let subs = (p.n_head / p.n_kv).div_ceil(ATTN_STAGED_HEADS) as usize;
+        let grid = (p.n_kv as usize * subs, n.div_ceil(16));
+        let threads = 128 * ATTN_STAGED_HEADS as usize;
+        self.dispatch2(self.gpu.other(kernel), grid, threads);
     }
 
     /// Whether [`Batch::attention_mla`] takes latent attention with these dims.

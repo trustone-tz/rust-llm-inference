@@ -119,6 +119,37 @@ fn main() {
             s * 1e3
         );
     }
+    // Qwen4's: wide heads, a prompt pass of 1024 tokens.
+    let (n_head, n_kv, hd, n) = (16u32, 2u32, 256u32, 1024usize);
+    let kv_dim = (n_kv * hd) as usize;
+    let q = gpu.upload(&vec![0.01; n * (n_head * hd) as usize]);
+    let out = gpu.alloc(n * (n_head * hd) as usize);
+    let k = gpu.alloc_kv(6144 * kv_dim, true);
+    let v = gpu.alloc_kv(6144 * kv_dim, true);
+    for pos in [0u32, 1024, 5120] {
+        let p = BatchAttnParams {
+            n_head,
+            n_kv,
+            head_dim: hd,
+            pos,
+            kv_dim: kv_dim as u32,
+            scale: 0.0625,
+        };
+        let run = |iters: usize| {
+            let t = Instant::now();
+            for _ in 0..iters {
+                let mut b = gpu.batch();
+                b.attention_batch(At(&q, 0), &k, &v, At(&out, 0), n, &p);
+                b.finish();
+            }
+            t.elapsed().as_secs_f64() / iters as f64
+        };
+        run(2);
+        println!(
+            "attention_batch f16 KV, 16x256 heads, n={n} at pos {pos}: {:.3} ms",
+            run(10) * 1e3
+        );
+    }
 }
 
 #[cfg(not(all(feature = "metal", target_os = "macos")))]

@@ -13,12 +13,16 @@ use crate::model::{Expert, Ffn, Weight};
 use rayon::prelude::*;
 use rli_core::metal::{Gpu, Mail};
 use rli_gguf::Gguf;
-use std::sync::Mutex;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 /// Tokens after which a token's choice of an expert counts half.
 const HALF_LIFE: f64 = 2048.0;
+/// A prompt pass reads an expert of the next layer ahead if about this many of its tokens should
+/// choose it, going by the tokens before.
+const AHEAD_MIN: f64 = 0.5;
 /// Where matrices start in a slot: a multiple of this many bytes.
 const ALIGN: usize = 64;
 const NONE: u32 = u32::MAX;
@@ -38,6 +42,15 @@ pub(super) struct ExpertCache {
     /// For tokens routed on the GPU; `None` where it can't wait for the CPU in a kernel.
     mail: Option<Mail>,
     state: Mutex<State>,
+    /// The thread that reads experts ahead, during a pass of [`ExpertCache::reading_ahead`].
+    ahead: Mutex<Option<Ahead>>,
+}
+
+struct Ahead {
+    jobs: Sender<Vec<(Expert, u32)>>,
+    done: Receiver<()>,
+    /// A job was sent and its end not yet waited for.
+    reading: bool,
 }
 
 struct State {
@@ -48,6 +61,8 @@ struct State {
     /// Each expert's choices so far, the one at token `t` counting 2^(t / HALF_LIFE).
     score: Vec<f64>,
     tokens: f64,
+    /// What the score of an expert that every token chose would be.
+    total: f64,
     /// The pass each expert was last used in: its slot isn't free during it.
     used: Vec<u64>,
     pass: u64,
@@ -65,12 +80,34 @@ impl State {
         if self.tokens > 512.0 * HALF_LIFE {
             let scale = (-self.tokens / HALF_LIFE).exp2();
             self.score.iter_mut().for_each(|s| *s *= scale);
+            self.total *= scale;
             self.tokens = 0.0;
         }
         let weight = (self.tokens / HALF_LIFE).exp2();
+        self.total += weight * tokens;
         for (e, count) in used {
             self.score[first + e] += weight * count as f64;
         }
+    }
+
+    /// Slots for `need` experts: the empty ones, then the least chosen experts', except those the
+    /// pass uses and those to `keep`.
+    fn free(&self, need: usize, keep: impl Fn(u32) -> bool) -> Vec<u32> {
+        let mut free: Vec<(f64, u32)> = Vec::new();
+        if need > 0 {
+            free.extend(
+                (self.holds.iter().zip(0..)).filter_map(|(&k, slot)| match k {
+                    NONE => Some((-1.0, slot)),
+                    k if self.used[k as usize] == self.pass || keep(k) => None,
+                    k => Some((self.score[k as usize], slot)),
+                }),
+            );
+        }
+        if need < free.len() {
+            free.select_nth_unstable_by(need, |a, b| a.0.total_cmp(&b.0));
+            free.truncate(need);
+        }
+        free.into_iter().map(|(_, slot)| slot).collect()
     }
 }
 
@@ -155,13 +192,82 @@ impl ExpertCache {
                 holds: vec![NONE; slots],
                 score: vec![0.0; layers * n_expert],
                 tokens: 0.0,
+                total: 0.0,
                 used: vec![0; layers * n_expert],
                 pass: 0,
                 seq: 0,
                 answered: 0,
                 asked: vec![false; layers],
             }),
+            ahead: Mutex::new(None),
         }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn ahead(&self) -> MutexGuard<'_, Option<Ahead>> {
+        self.ahead.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Runs a prompt pass with a thread beside it for [`ExpertCache::read_ahead`].
+    pub(super) fn reading_ahead(&self, gpu: &Gpu, file: &Gguf, pass: impl FnOnce()) {
+        /// Ends the thread, whose jobs end with their sender, also when the pass panics.
+        struct End<'a>(&'a ExpertCache);
+        impl Drop for End<'_> {
+            fn drop(&mut self) {
+                *self.0.ahead() = None;
+            }
+        }
+        std::thread::scope(|scope| {
+            let ((jobs, todo), (finished, done)) = (channel::<Vec<(Expert, u32)>>(), channel());
+            *self.ahead() = Some(Ahead {
+                jobs,
+                done,
+                reading: false,
+            });
+            let _end = End(self);
+            scope.spawn(move || {
+                for job in todo {
+                    let job: Vec<(&Expert, u32)> = job.iter().map(|(e, slot)| (e, *slot)).collect();
+                    // SAFETY: the slots `read_ahead` gave these experts. Nothing reads them, nor
+                    // are they given again, before `hold` has waited for this.
+                    unsafe { self.read(gpu, file, &job) };
+                    if finished.send(()).is_err() {
+                        return;
+                    }
+                }
+            });
+            pass();
+        });
+    }
+
+    /// Starts reading the experts of `layer`, the next one, that a pass of `n` tokens will likely
+    /// choose and that aren't in memory, while the GPU works on the layer [`ExpertCache::hold`]
+    /// was last called for. To be called in a pass of [`ExpertCache::reading_ahead`].
+    pub(super) fn read_ahead(&self, layer: usize, experts: &[Expert], n: usize) {
+        let mut ahead = self.ahead();
+        let Some(ahead) = ahead.as_mut().filter(|a| !a.reading) else {
+            return;
+        };
+        let mut st = self.state();
+        let st = &mut *st;
+        let first = layer * self.n_expert;
+        // A score is out of `total`, the tokens before weighted as it is.
+        let enough = AHEAD_MIN * st.total / n as f64;
+        let likely: Vec<usize> = (first..first + self.n_expert)
+            .filter(|&key| st.slot[key] == NONE && st.score[key] > 0.0 && st.score[key] >= enough)
+            .collect();
+        let mine = first as u32..(first + self.n_expert) as u32;
+        let slots = st.free(likely.len(), |key| mine.contains(&key));
+        let job: Vec<(Expert, u32)> = (likely.iter().zip(slots))
+            .map(|(&key, slot)| {
+                self.place(st, key, slot);
+                (experts[key - first], slot)
+            })
+            .collect();
+        ahead.reading = !job.is_empty() && ahead.jobs.send(job).is_ok();
     }
 
     pub(super) fn slots(&self) -> usize {
@@ -187,10 +293,26 @@ impl ExpertCache {
         }
     }
 
+    /// Puts expert `key` in `slot` in place of the one there.
+    fn place(&self, st: &mut State, key: usize, slot: u32) {
+        let old = std::mem::replace(&mut st.holds[slot as usize], key as u32);
+        if old != NONE {
+            st.slot[old as usize] = NONE;
+            self.tell(old as usize, NONE);
+        }
+        st.slot[key] = slot;
+        self.tell(key, slot);
+    }
+
     /// Gives each of `used` a slot: experts of `layer` and how many of the pass's `n` tokens
-    /// chose them. No GPU work may be in flight.
+    /// chose them. No GPU work may be in flight. Waits for what is being read ahead.
     pub(super) fn hold(&self, layer: usize, used: &[(usize, usize)], n: usize) -> Held {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(a) = self.ahead().as_mut()
+            && std::mem::take(&mut a.reading)
+        {
+            a.done.recv().expect("the thread reading ahead");
+        }
+        let mut st = self.state();
         let st = &mut *st;
         st.pass += 1;
         // Every layer counts the same tokens, so a layer's share of them passes.
@@ -203,28 +325,10 @@ impl ExpertCache {
         }
         let missing: Vec<bool> = used.iter().map(|&(e, _)| st.slot[key(e)] == NONE).collect();
         let need = missing.iter().filter(|&&m| m).count();
-        if need > 0 {
-            // The slots to give: the empty ones, then the least chosen experts'.
-            let mut free: Vec<(f64, u32)> = (st.holds.iter().enumerate())
-                .filter_map(|(slot, &k)| match k {
-                    NONE => Some((-1.0, slot as u32)),
-                    k if st.used[k as usize] == st.pass => None,
-                    k => Some((st.score[k as usize], slot as u32)),
-                })
-                .collect();
-            if need < free.len() {
-                free.select_nth_unstable_by(need, |a, b| a.0.total_cmp(&b.0));
-            }
-            let absent = used.iter().zip(&missing).filter(|(_, m)| **m);
-            for ((&(e, _), _), &(_, slot)) in absent.zip(&free) {
-                let old = std::mem::replace(&mut st.holds[slot as usize], key(e) as u32);
-                if old != NONE {
-                    st.slot[old as usize] = NONE;
-                    self.tell(old as usize, NONE);
-                }
-                st.slot[key(e)] = slot;
-                self.tell(key(e), slot);
-            }
+        let slots = st.free(need, |_| false);
+        let absent = used.iter().zip(&missing).filter(|(_, m)| **m);
+        for ((&(e, _), _), slot) in absent.zip(slots) {
+            self.place(st, key(e), slot);
         }
         let slots = used.iter().map(|&(e, _)| st.slot[key(e)]).collect();
         Held { slots, missing }
@@ -282,7 +386,7 @@ impl ExpertCache {
 
     /// The number for the next layer of a token to ask with.
     pub(super) fn next_request(&self) -> u32 {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.state();
         st.seq = st.seq.wrapping_add(1).max(1);
         st.seq
     }
@@ -294,7 +398,7 @@ impl ExpertCache {
         let (mail, k) = (m.mail.words(), self.k);
         let seq = mail[0].load(Acquire);
         {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut st = self.state();
             if seq == st.answered {
                 drop(st);
                 std::thread::sleep(Duration::from_micros(20));
@@ -307,7 +411,7 @@ impl ExpertCache {
             .map(|e| (e.load(Relaxed) as usize, 1))
             .collect();
         let held = self.hold(layer, &used, 1);
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).asked[layer] = true;
+        self.state().asked[layer] = true;
         let experts = experts(layer);
         let mut parts = Vec::new();
         let mut place = 0;
@@ -340,7 +444,7 @@ impl ExpertCache {
             m.mail.words()[2].load(Acquire) == 0,
             "Metal gave up waiting for experts"
         );
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut st = self.state();
         let st = &mut *st;
         let layers = self.moe.len();
         let log = m.log.words().chunks_exact(self.k);

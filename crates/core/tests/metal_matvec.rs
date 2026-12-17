@@ -710,14 +710,15 @@ fn metal_attention_mla_matches_cpu() {
 #[test]
 fn metal_sparse_attention_matches_cpu() {
     use rli_core::metal::{At, AttnParams, Blocks, attention_part_len};
-    let (nh, nkv, hd, ih, di) = (4usize, 2usize, 64usize, 2usize, 32usize);
+    let (nh, nkv, ih, di) = (6usize, 1usize, 2usize, 32usize);
     let (ratio, keep) = (4usize, 128usize);
-    let kv_dim = nkv * hd;
     let mut page = Pages::new(PAGE);
     // SAFETY: page-aligned memory that outlives the device; no weights are read.
     let gpu = unsafe { Gpu::new(page.bytes(), &[]) }.expect("Metal device");
     let wave = |i: usize, k: usize| ((i * k) % 997) as f32 / 498.5 - 1.0;
-    for (pos, n) in [(700, 1), (500, 20)] {
+    // Heads of 256 over an f16 cache have a kernel of their own for several queries.
+    for (pos, n, hd) in [(700, 1, 64), (500, 20, 64), (500, 20, 256), (603, 5, 256)] {
+        let kv_dim = nkv * hd;
         let end = pos + n;
         let nb = end / ratio;
         let rows = end.next_multiple_of(8);
@@ -829,10 +830,121 @@ fn metal_sparse_attention_matches_cpu() {
                     }
                 }
             }
+            let tol = if half && n > 1 && hd == 256 {
+                2e-3
+            } else {
+                1e-5
+            };
             assert!(
-                err < 1e-5,
-                "pos {pos} n {n} half {half}: max |diff| = {err}"
+                err < tol,
+                "pos {pos} n {n} head {hd} half {half}: max |diff| = {err}"
             );
+        }
+    }
+}
+
+/// A prompt's DeltaNet kernel, 16 tokens a step, against the one that takes them one by one:
+/// outputs and the state left behind, from a state that isn't zero.
+#[test]
+fn metal_delta_net_in_chunks_matches_one_token_at_a_time() {
+    use rli_core::metal::{At, DeltaShape};
+    let (dk, n_k, n_v) = (128usize, 2usize, 4usize);
+    let shape = DeltaShape {
+        dk,
+        n_k,
+        n_v,
+        eps: 1e-6,
+    };
+    let (vd, ch) = (dk * n_v, dk * (2 * n_k + n_v));
+    let mut page = Pages::new(PAGE);
+    // SAFETY: page-aligned memory that outlives the device; no weights are read.
+    let gpu = unsafe { Gpu::new(page.bytes(), &[]) }.expect("Metal device");
+    let wave = |i: usize, k: usize| ((i * k) % 997) as f32 / 498.5 - 1.0;
+    let of = |len: usize, k: usize| gpu.upload(&(0..len).map(|i| wave(i, k)).collect::<Vec<_>>());
+    for n in [5, 16, 37, 64] {
+        let (qkv, z, ba) = (of(n * ch, 31), of(n * vd, 53), of(n * 2 * n_v, 17));
+        let (dt, norm) = (of(n_v, 41), of(dk, 29));
+        // Decays from slight to one that leaves next to nothing after a token.
+        let a = gpu.upload(&[-0.001, -0.1, -1.0, -60.0]);
+        let run = |step: usize| {
+            let (s, o) = (of(n_v * dk * dk, 11), gpu.alloc(n * vd));
+            let mut b = gpu.batch();
+            for t in (0..n).step_by(step) {
+                let (x, zt, bt) = (At(&qkv, t * ch), At(&z, t * vd), At(&ba, t * 2 * n_v));
+                let m = step.min(n - t);
+                b.delta_net(x, zt, vd, bt, &dt, &a, &norm, &s, At(&o, t * vd), m, shape);
+            }
+            b.finish();
+            // SAFETY: the batch has completed.
+            unsafe { (o.as_slice().to_vec(), s.as_slice().to_vec()) }
+        };
+        let (one, all) = (run(1), run(n));
+        for (what, got, want) in [("output", &all.0, &one.0), ("state", &all.1, &one.1)] {
+            let diff = |(a, b): (&f32, &f32)| (a - b).abs();
+            let err = got.iter().zip(want).map(diff).fold(0.0, f32::max);
+            assert!(want.iter().any(|v| v.abs() > 0.1));
+            assert!(got.iter().all(|v| v.is_finite()));
+            assert!(err < 2e-5, "{n} tokens, {what}: max |diff| = {err}");
+        }
+    }
+}
+
+/// Batched causal attention with heads of 256, over an f16 cache (a kernel of its own) and an f32
+/// one, against the decode kernel a query at a time.
+#[test]
+fn metal_attention_of_wide_heads_matches_one_query_at_a_time() {
+    use rli_core::metal::{At, AttnParams, BatchAttnParams, attention_part_len};
+    let (nh, nkv, hd) = (12usize, 2usize, 256usize);
+    let (row, kv_dim, scale) = (nh * hd, nkv * hd, 1.0 / 16.0);
+    let (n_head, n_kv, head_dim) = (nh as u32, nkv as u32, hd as u32);
+    let mut page = Pages::new(PAGE);
+    // SAFETY: page-aligned memory that outlives the device; no weights are read.
+    let gpu = unsafe { Gpu::new(page.bytes(), &[]) }.expect("Metal device");
+    let wave = |i: usize, k: usize| ((i * k) % 997) as f32 / 498.5 - 1.0;
+    for (pos, n) in [(0usize, 8usize), (0, 45), (301, 13)] {
+        let rows = (pos + n).next_multiple_of(8);
+        let of = |len: usize, k| gpu.upload(&(0..len).map(|i| wave(i, k)).collect::<Vec<_>>());
+        let (k, v, q) = (
+            of(rows * kv_dim, 31),
+            of(rows * kv_dim, 53),
+            of(n * row, 17),
+        );
+        for half in [false, true] {
+            let kc = gpu.alloc_kv(rows * kv_dim, half);
+            let vc = gpu.alloc_kv(rows * kv_dim, half);
+            let (one, all) = (gpu.alloc(n * row), gpu.alloc(n * row));
+            let part = gpu.alloc(attention_part_len(nh, hd, pos + n));
+            let mut b = gpu.batch();
+            b.store_kv(At(&k, 0), &kc, 0, rows * kv_dim);
+            b.store_kv(At(&v, 0), &vc, 0, rows * kv_dim);
+            for t in 0..n {
+                let p = AttnParams {
+                    n_head,
+                    n_kv,
+                    head_dim,
+                    n_pos: (pos + t + 1) as u32,
+                    kv_dim: kv_dim as u32,
+                    scale,
+                };
+                b.attention(At(&q, t * row), &kc, &vc, At(&one, t * row), &part, &p);
+            }
+            let p = BatchAttnParams {
+                n_head,
+                n_kv,
+                head_dim,
+                pos: pos as u32,
+                kv_dim: kv_dim as u32,
+                scale,
+            };
+            b.attention_batch(At(&q, 0), &kc, &vc, At(&all, 0), n, &p);
+            b.finish();
+            // SAFETY: the batch has completed.
+            let (one, all) = unsafe { (one.as_slice(), all.as_slice()) };
+            let diffs = one.iter().zip(all).map(|(a, b)| (a - b).abs());
+            let err = diffs.fold(0.0, f32::max);
+            assert!(all.iter().all(|v| v.is_finite()));
+            let tol = if half { 2e-3 } else { 1e-5 };
+            assert!(err < tol, "pos {pos} n {n} half {half}: max |diff| = {err}");
         }
     }
 }

@@ -635,6 +635,14 @@ impl Metal {
         }
     }
 
+    /// Runs a pass of `n` tokens, with streamed experts read ahead if it is a prompt's.
+    fn reading_ahead(&self, model: &Model, n: usize, run: impl FnOnce()) {
+        match &self.cache {
+            Some(cache) if n > 1 => cache.reading_ahead(&self.gpu, model.gguf(), run),
+            _ => run(),
+        }
+    }
+
     /// Queues the rest of a token's MoE FFN once `s.route` holds the chosen experts' ids and,
     /// in its second half, their weights (then the gated shared expert's): `e` is expert 0, the
     /// others lie at the strides from it.
@@ -853,6 +861,9 @@ impl Metal {
                 unsafe { cache.read(&self.gpu, model.gguf(), &absent) };
                 b.free = false;
                 split(true).for_each(|r| gate_up(&mut b, r));
+            }
+            if let Some(Ffn::Moe { experts, .. }) = ffns(model).get(layer + 1) {
+                cache.read_ahead(layer + 1, experts, n);
             }
         } else {
             runs.iter().for_each(|r| gate_up(&mut b, r));
@@ -1157,7 +1168,7 @@ impl Metal {
         let rows = logits.as_ref().map_or(0, |l| l.len() / model.output.rows);
         // SAFETY: callers hold the scratch lock and no GPU work is in flight.
         unsafe { s.x.as_mut_slice()[..xs.len()].copy_from_slice(xs) };
-        self.run(model, kv, s, n, pos, rows);
+        self.reading_ahead(model, n, || self.run(model, kv, s, n, pos, rows));
         // SAFETY: `run` waited for the GPU.
         unsafe {
             xs.copy_from_slice(&s.x.as_slice()[..xs.len()]);

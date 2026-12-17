@@ -448,7 +448,7 @@ pub(super) fn forward(
             bf.emb.as_mut_slice()[..e.len()].copy_from_slice(e);
         }
     }
-    run(m, q4, model, st, s, bf, n, pos, rows);
+    m.reading_ahead(model, n, || run(m, q4, model, st, s, bf, n, pos, rows));
     st.done = pos + n;
     // SAFETY: `run` waited for the GPU.
     unsafe {

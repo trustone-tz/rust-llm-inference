@@ -3,6 +3,37 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-17: Qwen4 prompts on the Mac: kernels, and reading experts ahead (M4, 24 GB)
+
+Qwen4-35B-A3B Q4_K_M with 6213 of its 10240 experts in memory (the section below), `bench --tg 0 --reps 2
+--expert-slots 6213`, tok/s. 3 minutes of rest before each run, the order mirrored, except "before", which had
+20 s and may read low for it: this Mac has no fan, and with 20 s runs of one build spread by up to 25.
+
+| | pp2048 | pp6144 |
+|---|---:|---:|
+| before | 189.5, 189.1 | 175.4, 179.1 |
+| the kernels below | 239.6, 245.9 | 226.4, 228.4 |
+| and the next layer's experts read ahead | 323.4, 310.3 | 286.0, 288.3 |
+| that in passes of 2048 tokens (not used) | 326.2, 331.6 | 297.3, 293.8 |
+| **as committed** (passes of 1024) | 307.3 | 288.7 |
+
+Decode, untouched: 21.3 (`--tg 256`).
+
+- `delta_chunks`, 16 tokens a step as matrix products, for `delta_net`'s one: 27.6 -> 4.9 ms a layer of 1024
+  tokens.
+- Heads of 256 had no staged attention kernel. With one, `bench_metal`'s 16 heads of 256 and 1024 tokens at
+  positions 0, 1024 and 5120: 13.9, 39.7 and 145.8 ms with 8 queries a threadgroup, 6.1, 15.8 and 59.4
+  with 16, which share each copy of K and V.
+- Reading ahead, over 12288 tokens: experts the GPU waited for 55197 -> 16200 (31.9 -> 9.9 s of reading); 53620
+  read ahead, 75% of them used (87% in passes of 2048). Expecting 0.15 tokens of a pass to choose an expert
+  did as well as 0.5; 2 did worse.
+- Through the server (the section below's requests and task, one round): prompts 195, 298, 258 tok/s, replies 15.2-18.3;
+  opencode 58 s with nothing stored, then 32 and 28. Magnitude wasn't run again: 276-373, 21.3-23.9, 42-44 s and
+  26 s below.
+- Logits: the same to the bit with 400 and 6213 experts in memory over 3 passes. `--precise` against the code
+  before: 0.0008 at 4000 characters of prompt and 0.002 at 7500. **Open:** Metal and the CPU under `--precise` are 0.18 and
+  0.83 apart there, before this change as after (1.6e-4 at 1500 characters); the top token is the same.
+
 ## 2026-12-17: streaming experts to the GPU (M4, 24 GB)
 
 Qwen4-35B-A3B Q4_K_M (33 GB of files, 18.1 GB of it experts) with every layer on Metal and part of its

@@ -133,6 +133,11 @@ Design points that span files:
   slower for it). Decode uses matvec, and attention split over
   chunks of 256 cached positions that run in parallel and are merged (`attention_part_*` +
   `attention_merge`), so decode speed holds up at long context.
+  Heads of 256 (Qwen4) over an f16 cache have `attention_batch_staged_256` and, for the key blocks its
+  indexer keeps, `attention_sparse_staged_256` (`attention_wide_impl`): two simdgroups a head, K and V
+  taking turns in the same threadgroup memory, 16 queries a threadgroup (8 took 2.4x as long: copying K and V in
+  was most of the time). Its DeltaNet layers take 16 tokens a step as matrix products (`delta_chunks`, dk 128, from 4
+  tokens; 5.5x `delta_net`, which is still decode's).
   head_dim not a multiple of 8 or above 256 falls back to one token at a time.
   The output and down projections add into the residual stream (`matmul_add`: a whole tile adds
   y after its last step; seeding the sums with y under a run-time test ran 3x slower).
@@ -257,7 +262,11 @@ Design points that span files:
   on it with slots for expert ids. It evicts by use count, halved every 2048 tokens, not by age: a
   pass goes through every layer, so the oldest are the ones needed next. Experts are read with
   `Gguf::read` (`F_NOCACHE`, not the mapping, which would hold them twice). A prompt pass is routed by the
-  CPU (a sync a layer): the experts at hand start while the missing ones are read. A decoded token
+  CPU (a sync a layer): the experts at hand start while the missing ones are read, and a thread
+  (`reading_ahead`, `read_ahead`) reads those of the next layer that aren't in memory and that the scores say
+  about half a token or more of the pass will choose, while the GPU works on this layer (75% of them are used;
+  the GPU waited for 16200 experts instead of 55200 over 12288 tokens, prompts +26-32%). `hold` waits for that thread first, so nothing is
+  evicted under it. A decoded token
   has no sync: `moe_topk_held` looks its experts up in a map the CPU writes and, if any is missing, posts a
   request and spins; the CPU (`serve`) reads them into a staging area and answers, and `moe_land` copies
   them into slots. A sync a layer instead ran 8.5-11.3 tok/s, this 22. Plain loads of memory
