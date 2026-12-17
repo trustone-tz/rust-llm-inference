@@ -3,6 +3,28 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-17: Qwen4 on the Mac against Magnitude, side by side (M4, 24 GB)
+
+Magnitude 0.3.35 (no drafter, its setting so far) and rli after the two sections below, `--lookup` at its default. The same Q4_K_M file and
+requests, 32K of context, temperature 0, in the order rli, Magnitude, rli, Magnitude with 2 minutes of rest and only one
+engine loaded; 4.1-5.1 GB of swap in use. Timed from outside (a prompt by its first token). Means of 2 runs:
+
+| | rli | Magnitude | rli / Magnitude |
+|---|---:|---:|---:|
+| three prompts of 2087-2850 tokens, tok/s | 252 | **312** | 0.81 |
+| their replies of 256 | 20.0 | 20.5 | 0.98 |
+| rewrite a file with more comments | 20.7 | 19.5 | 1.06 |
+| write tests for it | 18.3 | 16.1 | 1.14 |
+| question about a readme | 15.5 | 16.4 | 0.94 |
+| short script | 15.1 | 15.6 | 0.97 |
+| repeat the file with one rename | **33.8** | 14.5 | 2.33 |
+| conversation of those five turns, s | **92.9** | 117.5 | |
+| opencode, nothing stored, s | 71, 73 | **56, 61** | |
+| opencode, repeated, s | 30, 32 | 27, 36 | |
+
+Both fixed opencode's bug every time and copied 46 of 47 lines as they were (the 47th has the rename). opencode's
+first request is 6900 tokens, 48-49 s of rli's 71-73.
+
 ## 2026-12-17: the GPU slowing down between syncs (M4, 24 GB)
 
 In the conversation of the next section a pass of 13 tokens took 385 ms, in a benchmark that decoded tokens between such passes 187. The
@@ -53,8 +75,6 @@ right ones, 4-12, off, 4-12. Mean reply tok/s:
   token at a time, 0.00120 (0.030) in passes of 5, 0.00124 (0.027) of 13; for prose 0.00186 (0.091), 0.00169 (0.044),
   0.00146 (0.024). Passes of 1, 5 and 13 had the same top choice at all 512 positions, and another than the CPU's
   at 7 and 3 of 256.
-- opencode fixed the bug in a small file in 3 of 3 runs: 70 s with an empty prompt cache, then 33 and 26 (58, 32 and 28 s before
-  guessing, in earlier runs).
 - CUDA has the same checkpoints, compiled but not run; guessing is off there unless asked for.
 - A pass takes 51 ms for one token, 95 for 2, 116 for 5, 180 for 12, 195 for 16 (depth 3000).
 - Simulated on an opencode session's replies (15177 tokens) with those times: x1.38 over all, edits x1.77, summaries x1.54, new files x1.25,
