@@ -197,8 +197,8 @@ impl Engine {
     }
 
     /// What to give [`Engine::set_lookup`] unless told otherwise: 12 for Qwen4 with every layer on
-    /// Metal, the only place it has been measured (replies that repeat a file 1.6x as fast, new text
-    /// up to 7% slower), else 0.
+    /// Metal, the only place it has been measured (replies that repeat a file 2.3x as fast, new text
+    /// up to 3% slower), else 0.
     pub fn default_lookup(&self) -> usize {
         let m = &self.model;
         let metal = cfg!(all(feature = "metal", target_os = "macos"));

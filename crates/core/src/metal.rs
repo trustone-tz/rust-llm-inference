@@ -18,7 +18,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::ptr::NonNull;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const SOURCE: &str = include_str!("metal.metal");
@@ -430,6 +430,7 @@ pub struct Gpu {
     other: Vec<(&'static str, Pipeline)>,
     /// `moe_topk_held` and `moe_land` ([`Gpu::enable_waiting`]).
     stream: Option<[Pipeline; 2]>,
+    waker: Option<Waker>,
     /// Each pipeline's address and kernel name, for the profile.
     kernels: Vec<(usize, String)>,
     name: String,
@@ -547,6 +548,28 @@ struct IdParams {
 /// `moe_land` copies this many 16-byte units a thread, threads a threadgroup.
 const LAND_UNITS: usize = 16;
 const LAND_THREADS: usize = 256;
+
+/// `stay_awake`, on a queue of its own.
+struct Waker {
+    pipeline: Pipeline,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    started: AtomicU32,
+    /// The number of the last one that ended.
+    ended: GpuBuf,
+    spins: GpuBuf,
+}
+
+/// The GPU kept from slowing down until this is dropped ([`Gpu::keep_awake`]).
+pub struct Awake<'g> {
+    waker: &'g Waker,
+    seq: u32,
+}
+
+impl Drop for Awake<'_> {
+    fn drop(&mut self) {
+        self.waker.ended.words()[0].store(self.seq, Ordering::Release);
+    }
+}
 
 /// What [`Batch::moe_topk_held`] and the CPU tell each other, u32s but for `staging`. The CPU
 /// writes `map`, `staging` and the answer while a kernel waits, or between batches.
@@ -944,6 +967,7 @@ impl Gpu {
             matvec_id,
             other,
             stream: None,
+            waker: None,
             kernels: kernels.into_inner(),
             name,
             scales: HashMap::new(),
@@ -992,7 +1016,44 @@ impl Gpu {
             self.kernels.push((at, name.to_string()));
         }
         self.stream = Some(both);
+        self.waker = Some(Waker {
+            pipeline: pipeline("stay_awake")?,
+            queue: (self.device.newCommandQueue())
+                .ok_or("could not create a Metal command queue")?,
+            started: AtomicU32::new(0),
+            ended: self.alloc(1),
+            spins: self.alloc(1),
+        });
         Ok(())
+    }
+
+    /// Keeps the GPU from slowing down in a pass that waits for the CPU many times, with a thread
+    /// that does nothing beside it: passes of 13 tokens back to back took 110 ms of the GPU's
+    /// time at first and 200-430 from the seventh or so. None without [`Gpu::enable_waiting`].
+    pub fn keep_awake(&self) -> Option<Awake<'_>> {
+        let waker = self.waker.as_ref()?;
+        let seq = waker
+            .started
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        let cmd = waker.queue.commandBuffer().expect("Metal command buffer");
+        let enc = cmd.computeCommandEncoder().expect("Metal compute encoder");
+        enc.setComputePipelineState(&waker.pipeline);
+        // SAFETY: live buffers of a word each, as the kernel has them; `seq` is copied.
+        unsafe {
+            enc.setBuffer_offset_atIndex(Some(&waker.ended.buf), 0, 0);
+            enc.setBytes_length_atIndex(NonNull::from(&seq).cast(), 4, 1);
+            enc.setBuffer_offset_atIndex(Some(&waker.spins.buf), 0, 2);
+        }
+        let one = MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(one, one);
+        enc.endEncoding();
+        cmd.commit();
+        Some(Awake { waker, seq })
     }
 
     /// Adds an empty buffer of `len` bytes that weight offsets `base..base + len` read, for the
@@ -2945,7 +3006,35 @@ impl Batch<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_GAP, buffer_spans, file_spans};
+    use super::{Gpu, MAX_GAP, Ordering, buffer_spans, file_spans};
+    use std::time::{Duration, Instant};
+
+    /// Else it would spin on for the seconds its patience lasts, after every pass.
+    #[test]
+    fn keep_awake_ends_when_dropped() {
+        // SAFETY: no bytes at an aligned address, and no weights to wrap.
+        let mut gpu = unsafe {
+            let none =
+                std::slice::from_raw_parts(std::ptr::without_provenance(super::page_size()), 0);
+            Gpu::new(none, &[]).expect("Metal device")
+        };
+        if gpu.enable_waiting().is_err() {
+            return;
+        }
+        for _ in 0..2 {
+            let awake = gpu.keep_awake().expect("enabled");
+            let spins = &gpu.waker.as_ref().expect("enabled").spins.words()[0];
+            spins.store(0, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(spins.load(Ordering::Acquire), 0, "ended by itself");
+            drop(awake);
+            let dropped = Instant::now();
+            while spins.load(Ordering::Acquire) == 0 {
+                assert!(dropped.elapsed() < Duration::from_secs(2), "still running");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
 
     #[test]
     fn buffer_spans_pack_units_in_file_order_up_to_the_cap() {

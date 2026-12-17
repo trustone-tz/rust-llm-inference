@@ -277,7 +277,10 @@ Design points that span files:
   the CPU writes during a command buffer can be stale, hence `volatile coherent(system)` and the staging copy.
   Those kernels are a compile of their own; where it fails, decode has the sync. **Only a pass of one token
   is served** (`gpu_tokens(pass)`): a batch whose last layer computes one row must not take the
-  waiting path, as nobody answers it. Results don't depend on the cache's size, bit for bit. Prompt passes are 1024 tokens for Qwen4
+  waiting path, as nobody answers it. **A pass with a sync a layer leaves the GPU idle in between, and macOS then
+  slows it to less than half its speed** (passes of 13 tokens back to back: 110 ms of GPU time, then 200-430), so
+  `Gpu::keep_awake` runs a thread that only spins (`stay_awake`) beside every streamed pass of several tokens. A benchmark that
+  decodes between such passes doesn't show it. Results don't depend on the cache's size, bit for bit. Prompt passes are 1024 tokens for Qwen4
   (`STREAM_SLICE`), since each pass reads an expert again. The slots are memory macOS can't take back,
   so the margin is the user's other programs.
 - **Accuracy.** The fast CPU path quantizes activations to int8 (Q8 blocks): logits differ from

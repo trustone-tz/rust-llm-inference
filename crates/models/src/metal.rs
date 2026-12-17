@@ -638,7 +638,10 @@ impl Metal {
     /// Runs a pass of `n` tokens, with streamed experts read ahead if it is a prompt's.
     fn reading_ahead(&self, model: &Model, n: usize, run: impl FnOnce()) {
         match &self.cache {
-            Some(cache) if n > 1 => cache.reading_ahead(&self.gpu, model.gguf(), run),
+            Some(cache) if n > 1 => {
+                let _awake = self.gpu.keep_awake();
+                cache.reading_ahead(&self.gpu, model.gguf(), run);
+            }
             _ => run(),
         }
     }

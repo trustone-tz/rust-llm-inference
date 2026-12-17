@@ -3,6 +3,34 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-17: the GPU slowing down between syncs (M4, 24 GB)
+
+In the conversation of the next section a pass of 13 tokens took 385 ms, in a benchmark that decoded tokens between such passes 187. The
+GPU's own time for the same work had gone from 134 ms to 250-350 and back once single tokens followed. A pass whose
+experts the CPU routes has the GPU wait at every layer, which the system takes for a light load. With one GPU thread that only
+spins for as long as the pass lasts (`Gpu::keep_awake`, on a queue of its own), 60 passes of 13 tokens back to back, twice:
+
+| | GPU time, first 6 | GPU time, later | pass, later |
+|---|---:|---:|---:|
+| before | 106-118 ms | mostly 200-430 ms | mostly 280-550 ms |
+| **kept awake** | 104-120 ms | 100-122 ms | mostly 170-230 ms |
+
+The conversation of the next section again, order on, off, on, off, 2 runs each; reply tok/s:
+
+| turn (tokens) | off | on (`--lookup 12`) | on, before |
+|---|---:|---:|---:|
+| rewrite a file with more comments (300) | 19.4 | 20.0 | 19.3 |
+| write tests for it (250) | 19.4 | 19.0 | 18.3 |
+| question about a readme (200) | 18.7 | 18.2 | 17.6 |
+| short script (150; 76 with guesses) | 18.8 | 17.2 | 18.0 |
+| repeat the file with one rename (600) | 17.5 | **40.2** | 27.6 |
+| all | 18.4 | **24.5** | 21.2 |
+
+(The readme had changed since, so turns 3 and 4 aren't the same text as before.) Prompts gain too, `bench --expert-slots 6213`, 2 runs
+each: pp2048 317 and 323 -> 334 and 333 tok/s, pp100 99 and 104 -> 119 and 117 (±20%).
+
+What is left of a 13-token pass (187 ms): 113 of GPU time, 64 reading experts, 10 for the syncs.
+
 ## 2026-12-17: Qwen4 replies on the Mac: guessing from the conversation (M4, 24 GB)
 
 `--lookup 12`: where the reply's last 8 tokens stood before, the 12 that followed them there are checked in one pass.
