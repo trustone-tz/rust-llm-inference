@@ -124,3 +124,29 @@ fn the_cache_stays_within_its_size() {
     generate(&e, &mut e.new_session(256), &prompt(&e));
     assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
 }
+
+/// Longer prompts in between push the prompt's own blocks out of Qwen4's checkpoints while the
+/// one at its very end may stay, which is no use: its last token is always evaluated again.
+#[test]
+fn a_repeated_prompt_goes_on_from_the_stored_blocks() {
+    for &layers in offloads() {
+        let d = dir(&format!("repeated_{layers}"));
+        let e = load("tiny_qwen4", layers, &d, 1 << 30);
+        let p = prompt(&e);
+        let stored = (p.len() - 1) / BLOCK * BLOCK;
+        let want = generate(&e, &mut e.new_session(256), &p).text;
+        for longer in 0..5 {
+            let mut sess = e.new_session(256);
+            generate(&e, &mut sess, &p);
+            let mut q = p.clone();
+            for _ in 0..longer {
+                q.extend_from_slice(&p[1..3]);
+                generate(&e, &mut sess, &q);
+            }
+            let again = generate(&e, &mut sess, &p);
+            let what = format!("{layers} layers, {longer} longer prompts");
+            assert_eq!(again.prompt_evaluated, p.len() - stored, "{what}");
+            assert_eq!(again.text, want, "{what}");
+        }
+    }
+}

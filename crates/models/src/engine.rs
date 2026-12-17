@@ -334,24 +334,25 @@ impl Engine {
         }
         let t0 = Instant::now();
         let kv_dim = self.model.cfg.kv_dim();
-        let shared = |sess: &Session| {
-            let pairs = sess.tokens.iter().zip(prompt);
+        // Always re-evaluate at least the last prompt token: its logits are not cached.
+        let reusable = |sess: &Session| {
+            let pairs = sess.tokens.iter().zip(&prompt[..prompt.len() - 1]);
             pairs.take_while(|(a, b)| a == b).count()
         };
         let cache = self.prompt_cache.as_ref();
         if let Some(c) = cache {
-            let common = shared(sess);
-            c.restore(&self.model, sess, prompt, common);
+            let keep = reusable(sess);
+            c.restore(&self.model, sess, prompt, keep);
         }
-        let common = shared(sess);
-        // Always re-evaluate at least the last prompt token: its logits are not cached.
-        let keep = common.min(prompt.len().saturating_sub(1));
+        let keep = reusable(sess);
+        // A recurrent state may have to start earlier than `keep`.
+        let from = sess.resume_at(keep);
         sess.truncate(keep, kv_dim);
 
         let mut out = GenOutput {
             text: String::new(),
             prompt_tokens: prompt.len(),
-            prompt_evaluated: prompt.len() - keep,
+            prompt_evaluated: prompt.len() - from,
             completion_tokens: 0,
             finish: Finish::Length,
             prefill_secs: 0.0,
@@ -367,7 +368,7 @@ impl Engine {
             }
             let slice = &to_eval[evaluated..evaluated + n];
             if evaluated > 0 && is_cancelled() {
-                out.prompt_evaluated = evaluated;
+                out.prompt_evaluated = keep + evaluated - from;
                 out.finish = Finish::Cancelled;
                 out.prefill_secs = t0.elapsed().as_secs_f64();
                 return out;
