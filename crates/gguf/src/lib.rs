@@ -168,6 +168,8 @@ impl TensorInfo {
 pub struct Gguf {
     /// The first file's mapping, then the other shards' of a split model.
     maps: Vec<Mmap>,
+    /// The same files, open for [`Gguf::read`].
+    files: Vec<File>,
     /// Where each mapping starts in the offsets of [`TensorInfo::offset`].
     bases: Vec<usize>,
     pub version: u32,
@@ -249,11 +251,19 @@ impl<'a> Cursor<'a> {
     }
 }
 
-fn map(path: &Path) -> Result<Mmap> {
+/// A file's mapping, and the file open for reads that leave nothing in the system's cache.
+fn map(path: &Path) -> Result<(Mmap, File)> {
     let file = File::open(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: sets a flag on a descriptor this function owns. Only a hint: without it the
+        // reads work the same and stay cached.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    }
     // SAFETY: the mapping is read-only; mutating the file while it is open is unsupported, as
     // with every mmap-based model loader.
-    Ok(unsafe { Mmap::map(&file)? })
+    Ok((unsafe { Mmap::map(&file)? }, file))
 }
 
 /// The path of shard `no` (from 1) of `count`, from the first shard's path.
@@ -274,7 +284,13 @@ fn shard_path(first: &Path, no: usize, count: usize) -> Result<std::path::PathBu
 impl Gguf {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let mut g = Self::parse(map(path)?)?;
+        let load = |path: &Path| {
+            let (mmap, file) = map(path)?;
+            let mut g = Self::parse(mmap)?;
+            g.files.push(file);
+            Ok::<_, Error>(g)
+        };
+        let mut g = load(path)?;
         let count = g.get("split.count").and_then(Value::as_u64).unwrap_or(1) as usize;
         if count <= 1 {
             return Ok(g);
@@ -283,7 +299,7 @@ impl Gguf {
             return Err(Error::Format("split.no of the first file is not 0".into()));
         }
         for no in 1..count {
-            let shard = Self::parse(map(&shard_path(path, no + 1, count)?)?)?;
+            let shard = load(&shard_path(path, no + 1, count)?)?;
             if shard.get("split.no").and_then(Value::as_u64) != Some(no as u64) {
                 return Err(Error::Format(format!(
                     "shard {} has the wrong split.no",
@@ -318,6 +334,7 @@ impl Gguf {
         }
         self.bases.push(base);
         self.maps.extend(shard.maps);
+        self.files.extend(shard.files);
         Ok(())
     }
 
@@ -401,6 +418,7 @@ impl Gguf {
         }
         Ok(Self {
             maps: vec![mmap],
+            files: Vec::new(),
             bases: vec![0],
             version,
             metadata,
@@ -463,6 +481,15 @@ impl Gguf {
             let _ =
                 self.maps[i].advise_range(memmap2::Advice::WillNeed, offset - self.bases[i], len);
         }
+    }
+
+    /// Reads `out.len()` bytes at `offset` into `out` from the file, not through the mapping: on
+    /// macOS they don't stay in the system's cache too, for a caller that keeps its own.
+    #[cfg(unix)]
+    pub fn read(&self, offset: usize, out: &mut [u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        let i = self.bases.partition_point(|&b| b <= offset) - 1;
+        self.files[i].read_exact_at(out, (offset - self.bases[i]) as u64)
     }
 
     /// Whether the files are larger than the machine's memory, so that they can't all stay in it.

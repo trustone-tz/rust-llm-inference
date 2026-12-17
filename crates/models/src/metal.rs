@@ -24,7 +24,10 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Mutex;
 
+mod experts;
 mod qwen4;
+
+use experts::ExpertCache;
 
 struct GpuLayer {
     attn_norm: GpuBuf,
@@ -55,6 +58,11 @@ struct GpuLayer {
 /// Most prompt tokens processed per GPU pass; bounds the batch scratch buffers.
 const BATCH_CHUNK: usize = 512;
 const _: () = assert!(BATCH_CHUNK.is_multiple_of(crate::model::PROMPT_SLICE));
+/// The same for Qwen4 when its experts are streamed: a longer pass reads an expert from disk once
+/// for more tokens (over 2048 tokens 1024 a pass ran 14% faster than 512). A multiple of
+/// [`BATCH_CHUNK`], which is still the pass of the other models.
+const STREAM_SLICE: usize = 1024;
+const _: () = assert!(STREAM_SLICE.is_multiple_of(BATCH_CHUNK));
 /// Positions a session's GPU KV cache holds at first; it doubles as needed, up to `max_ctx`.
 const KV_INITIAL: usize = 256;
 
@@ -244,9 +252,12 @@ struct Metal {
     batch: Mutex<Option<Scratch>>,
     /// Qwen4's layers, which are its own (`model::qwen4`): `layers` is empty then.
     q4: Option<qwen4::Q4Gpu>,
+    /// The experts in use, when the model's don't all fit ([`attach_streaming`]).
+    cache: Option<ExpertCache>,
 }
 
-fn experts_of(f: &Ffn) -> Vec<&Expert> {
+/// The experts of a layer; without the routed ones unless `routed`.
+fn experts_of(f: &Ffn, routed: bool) -> Vec<&Expert> {
     match f {
         Ffn::Dense(e) => vec![e],
         Ffn::Gelu { .. } => unreachable!("ffn_weights handles the GELU MLP"),
@@ -257,6 +268,7 @@ fn experts_of(f: &Ffn) -> Vec<&Expert> {
             ..
         } => experts
             .iter()
+            .filter(|_| routed)
             .chain(shared.as_ref().map(|(_, e)| e))
             .chain(ungated.as_deref())
             .collect(),
@@ -437,6 +449,7 @@ impl Metal {
                     b.attention_batch(At(&s.q, 0), &kv.k[l], &kv.v[l], At(&s.att, 0), n, &p);
                 }
             }
+            let pass = n;
             let n = m;
             let ffn_norm = |b: &mut Batch<'_>| {
                 let nb = g.ffn_norm_b.as_ref();
@@ -489,20 +502,25 @@ impl Metal {
                     bias,
                 } => match g.expert_strides {
                     // `moe_topk` takes a softmax's top k, optionally renormalized.
-                    Some(strides) if n == 1 && gpu_routes(c, bias.as_deref()) => self.moe_decode(
-                        model,
-                        &mut b,
-                        s,
-                        x_at,
-                        router,
-                        experts,
-                        shared.as_ref(),
-                        ungated.as_deref(),
-                        strides,
-                    ),
+                    Some(strides)
+                        if n == 1 && self.gpu_tokens(pass) && gpu_routes(c, bias.as_deref()) =>
+                    {
+                        self.moe_decode(
+                            model,
+                            &mut b,
+                            s,
+                            x_at,
+                            router,
+                            experts,
+                            shared.as_ref(),
+                            ungated.as_deref(),
+                            strides,
+                            l,
+                        )
+                    }
                     _ => {
                         let e = (experts.as_slice(), shared.as_ref(), ungated.as_deref());
-                        b = self.moe(model, b, s, x_at, router, e, bias.as_deref(), n);
+                        b = self.moe(model, b, s, x_at, router, e, bias.as_deref(), n, l);
                     }
                 },
             }
@@ -521,7 +539,7 @@ impl Metal {
             );
             mm(&mut b, &model.output, At(&s.xb, 0), At(&s.logits, 0), rows);
         }
-        b.finish();
+        self.finish(model, b, n);
     }
 
     /// Queues one token's MoE FFN over `s.xb`, adding into the row at `x`, routed on the GPU so the
@@ -537,9 +555,10 @@ impl Metal {
         experts: &[Expert],
         shared: Option<&(Weight, Expert)>,
         ungated: Option<&Expert>,
-        [gate_stride, up_stride, down_stride]: [usize; 3],
+        strides: [usize; 3],
+        layer: usize,
     ) {
-        let (c, ne, n_embd) = (&model.cfg, experts.len(), model.cfg.n_embd);
+        let (c, ne) = (&model.cfg, experts.len());
         let k = c.n_expert_used;
         mm(b, router, At(&s.xb, 0), At(&s.router, 0), 1);
         if let Some((gi, _)) = shared {
@@ -559,13 +578,81 @@ impl Metal {
         }
         let (ids, w) = (At(&s.route, 0), At(&s.route, s.route.len() / 2));
         let (rx, sg) = (At(&s.router, 0), At(&s.shared_gate, 0));
-        b.moe_topk(rx, sg, ids, w, ne, k, c.norm_topk, shared.is_some());
+        let shared_gate = shared.is_some();
+        if let Some(cache) = &self.cache {
+            let mail = cache.mail().expect("checked by `gpu_tokens`");
+            let at = (layer, cache.next_request());
+            let slab = (cache.base(), cache.stride(), cache.slots());
+            b.moe_topk_held(
+                rx,
+                sg,
+                ids,
+                w,
+                [ne, k],
+                c.norm_topk,
+                shared_gate,
+                mail,
+                at,
+                slab,
+            );
+        } else {
+            b.moe_topk(rx, sg, ids, w, ne, k, c.norm_topk, shared_gate);
+        }
         if let Some(e) = early {
             b.free = true;
             mm_add(b, &e.down, At(&s.up, 0), x, 1);
             b.free = false;
         }
-        let e = &experts[0];
+        let ungated = ungated.filter(|_| early.is_none());
+        // Slots are a stack of experts too, the ids being theirs.
+        let (e, strides, ne) = match &self.cache {
+            Some(cache) => (cache.expert(0), [cache.stride(); 3], cache.slots()),
+            None => (experts[0], strides, ne),
+        };
+        self.moe_chosen(model, b, s, x, &e, strides, ne, shared, ungated);
+    }
+
+    /// Whether one row's experts can be routed on the GPU, given its routing can, in a pass of
+    /// `n` tokens: streamed ones need [`Metal::finish`] to answer, which it does for one token.
+    fn gpu_tokens(&self, n: usize) -> bool {
+        (self.cache.as_ref()).is_none_or(|c| n == 1 && c.mail().is_some())
+    }
+
+    /// Runs a pass of `n` tokens, answering for the experts a token waits for.
+    fn finish(&self, model: &Model, b: Batch<'_>, n: usize) {
+        match &self.cache {
+            Some(cache) if n == 1 && cache.mail().is_some() => {
+                let ffns = ffns(model);
+                b.finish_serving(|| {
+                    cache.serve(model.gguf(), |l| match ffns[l] {
+                        Ffn::Moe { experts, .. } => experts,
+                        _ => unreachable!("only MoE layers ask"),
+                    })
+                });
+                cache.settle();
+            }
+            _ => b.finish(),
+        }
+    }
+
+    /// Queues the rest of a token's MoE FFN once `s.route` holds the chosen experts' ids and,
+    /// in its second half, their weights (then the gated shared expert's): `e` is expert 0, the
+    /// others lie at the strides from it.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_chosen(
+        &self,
+        model: &Model,
+        b: &mut Batch<'_>,
+        s: &Scratch,
+        x: At<'_>,
+        e: &Expert,
+        [gate_stride, up_stride, down_stride]: [usize; 3],
+        ne: usize,
+        shared: Option<&(Weight, Expert)>,
+        ungated: Option<&Expert>,
+    ) {
+        let (n_embd, k) = (model.cfg.n_embd, model.cfg.n_expert_used);
+        let (ids, w) = (At(&s.route, 0), At(&s.route, s.route.len() / 2));
         let ff = e.gate.rows;
         let (xb, gate, up, tmp) = (At(&s.xb, 0), At(&s.gate, 0), At(&s.up, 0), At(&s.tmp, 0));
         let (g, u) = (&e.gate, &e.up);
@@ -618,14 +705,11 @@ impl Metal {
         if let Some((_, e)) = shared {
             ffn(b, s, e, xb, At(&s.tmp, k * n_embd), 1);
         }
-        match (early, ungated) {
-            (Some(_), _) | (None, None) => {}
-            (None, Some(e)) => {
-                assert!(shared.is_none(), "one kind of shared expert");
-                let out = At(&s.tmp, k * n_embd);
-                ffn(b, s, e, xb, out, 1);
-                b.add(x, out, n_embd);
-            }
+        if let Some(e) = ungated {
+            assert!(shared.is_none(), "one kind of shared expert");
+            let out = At(&s.tmp, k * n_embd);
+            ffn(b, s, e, xb, out, 1);
+            b.add(x, out, n_embd);
         }
         let n_shared = usize::from(shared.is_some());
         if !fused {
@@ -649,6 +733,7 @@ impl Metal {
         (experts, shared, ungated): (&[Expert], Option<&(Weight, Expert)>, Option<&Expert>),
         bias: Option<&[f32]>,
         n: usize,
+        layer: usize,
     ) -> Batch<'g> {
         let (c, ne, n_embd) = (&model.cfg, experts.len(), model.cfg.n_embd);
         let mut b = b;
@@ -666,8 +751,34 @@ impl Metal {
         };
         // As the CPU routes (`route`).
         let (k, ff) = (c.n_expert_used, experts[0].gate.rows);
-        let mut lists: Vec<Vec<(u32, f32)>> = vec![Vec::new(); ne];
         let mut chosen = Vec::new();
+        if let (Some(cache), 1) = (&self.cache, n) {
+            route(c, &mut router_out.clone(), bias, &mut chosen);
+            let used: Vec<(usize, usize)> = chosen.iter().map(|&(e, _)| (e, 1)).collect();
+            let held = cache.hold(layer, &used, 1);
+            let absent: Vec<(&Expert, u32)> = (used.iter().zip(&held.slots))
+                .zip(&held.missing)
+                .filter(|(_, m)| **m)
+                .map(|((&(e, _), &slot), _)| (&experts[e], slot))
+                .collect();
+            // SAFETY: the slots `hold` gave these experts; nothing is in flight.
+            unsafe {
+                cache.read(&self.gpu, model.gguf(), &absent);
+                s.route.write_u32(0, &held.slots);
+                let w = &mut s.route.as_mut_slice()[s.route.len() / 2..];
+                for (w, &(_, p)) in w.iter_mut().zip(&chosen) {
+                    *w = p;
+                }
+                w[k] = 1.0 / (1.0 + (-gates[0]).exp());
+            }
+            let mut b = self.gpu.batch();
+            b.half = self.kv_half;
+            let (e, strides) = (cache.expert(0), [cache.stride(); 3]);
+            let slots = cache.slots();
+            self.moe_chosen(model, &mut b, s, x, &e, strides, slots, shared, ungated);
+            return b;
+        }
+        let mut lists: Vec<Vec<(u32, f32)>> = vec![Vec::new(); ne];
         for (t, row) in router_out.chunks_exact(ne).enumerate() {
             route(c, &mut row.to_vec(), bias, &mut chosen);
             for &(e, w) in &chosen {
@@ -707,19 +818,50 @@ impl Metal {
         for (e, list) in experts.iter().zip(&lists).filter(|(_, l)| !l.is_empty()) {
             assert_eq!(e.gate.rows, ff);
             let off = runs.last().map_or(0, |&(_, off, m)| off + m);
-            runs.push((e, off, list.len()));
+            runs.push((*e, off, list.len()));
         }
-        for &(e, off, m) in &runs {
+        let gate_up = |b: &mut Batch<'_>, &(e, off, m): &(Expert, usize, usize)| {
             let x = At(&s.gx, off * n_embd);
-            mm(&mut b, &e.gate, x, At(&s.gate, off * ff), m);
+            mm(b, &e.gate, x, At(&s.gate, off * ff), m);
             b.free = true;
-            mm(&mut b, &e.up, x, At(&s.up, off * ff), m);
+            mm(b, &e.up, x, At(&s.up, off * ff), m);
+        };
+        if let Some(cache) = &self.cache {
+            let used: Vec<(usize, usize)> = (lists.iter().enumerate())
+                .filter(|(_, l)| !l.is_empty())
+                .map(|(e, l)| (e, l.len()))
+                .collect();
+            let held = cache.hold(layer, &used, n);
+            let mut absent = Vec::new();
+            for ((run, &(e, _)), (&slot, &missing)) in
+                (runs.iter_mut().zip(&used)).zip(held.slots.iter().zip(&held.missing))
+            {
+                run.0 = cache.expert(slot);
+                if missing {
+                    absent.push((&experts[e], slot));
+                }
+            }
+            // The GPU works on the experts at hand while the others are read.
+            let split = |missing: bool| {
+                let of = runs.iter().zip(&held.missing);
+                of.filter(move |(_, m)| **m == missing).map(|(r, _)| r)
+            };
+            split(false).for_each(|r| gate_up(&mut b, r));
+            if !absent.is_empty() {
+                b.start();
+                // SAFETY: the slots `hold` gave these experts; the work started reads others.
+                unsafe { cache.read(&self.gpu, model.gguf(), &absent) };
+                b.free = false;
+                split(true).for_each(|r| gate_up(&mut b, r));
+            }
+        } else {
+            runs.iter().for_each(|r| gate_up(&mut b, r));
         }
         b.free = false;
         b.swiglu(At(&s.gate, 0), At(&s.up, 0), pairs * ff);
-        for &(e, off, m) in &runs {
+        for (e, off, m) in &runs {
             let (x, y) = (At(&s.gate, off * ff), At(&s.tmp, off * n_embd));
-            mm(&mut b, &e.down, x, y, m);
+            mm(&mut b, &e.down, x, y, *m);
             b.free = true;
         }
         b.free = false;
@@ -1040,7 +1182,10 @@ impl Accelerator for Metal {
     }
 
     fn prompt_slice(&self) -> usize {
-        BATCH_CHUNK
+        match self.cache {
+            Some(_) => STREAM_SLICE,
+            None => BATCH_CHUNK,
+        }
     }
 
     fn logit_rows(&self) -> usize {
@@ -1229,18 +1374,18 @@ fn gpu_routes(c: &Config, bias: Option<&[f32]>) -> bool {
     c.gating == Gating::Softmax && bias.is_none() && c.n_group <= 1 && c.expert_scale == 1.0
 }
 
-/// The matrices one layer's offload reads.
-fn layer_weights(layer: &Layer) -> Vec<&Weight> {
+/// The matrices one layer's offload reads, the routed experts' only if `experts`.
+fn layer_weights(layer: &Layer, experts: bool) -> Vec<&Weight> {
     let mut weights = vec![&layer.wq, &layer.wk, &layer.wv, &layer.wo];
     if let Some(a) = &layer.mla {
         weights.extend(a.q_a.as_ref().map(|(w, _)| w));
         weights.extend(a.k_b.iter().chain(&a.v_b));
     }
-    weights.extend(ffn_weights(&layer.ffn));
+    weights.extend(ffn_weights(&layer.ffn, experts));
     weights
 }
 
-fn ffn_weights(ffn: &Ffn) -> Vec<&Weight> {
+fn ffn_weights(ffn: &Ffn, experts: bool) -> Vec<&Weight> {
     if let Ffn::Gelu { up, down, .. } = ffn {
         return vec![up, down];
     }
@@ -1249,17 +1394,19 @@ fn ffn_weights(ffn: &Ffn) -> Vec<&Weight> {
         weights.push(router);
         weights.extend(shared.as_ref().map(|(g, _)| g));
     }
-    for e in experts_of(ffn) {
+    for e in experts_of(ffn, experts) {
         weights.extend([&e.gate, &e.up, &e.down]);
     }
     weights
 }
 
-/// Each layer's matrices.
-fn all_layer_weights(model: &Model) -> Vec<Vec<&Weight>> {
+/// Each layer's matrices, the routed experts' only if `experts`.
+fn all_layer_weights(model: &Model, experts: bool) -> Vec<Vec<&Weight>> {
     match &model.qwen4 {
-        Some(w) => qwen4::layer_weights(w),
-        None => model.layers.iter().map(layer_weights).collect(),
+        Some(w) => qwen4::layer_weights(w, experts),
+        None => (model.layers.iter())
+            .map(|l| layer_weights(l, experts))
+            .collect(),
     }
 }
 
@@ -1275,7 +1422,7 @@ fn head_weights(model: &Model) -> Vec<&Weight> {
 /// The matrices the GPU reads when the first `n` layers are offloaded (plus the output head
 /// when that is all of them).
 fn offloaded_weights(model: &Model, n: usize) -> Vec<&Weight> {
-    let mut weights: Vec<&Weight> = all_layer_weights(model)
+    let mut weights: Vec<&Weight> = all_layer_weights(model, true)
         .into_iter()
         .take(n)
         .flatten()
@@ -1334,8 +1481,8 @@ fn runs(weights: &[&Weight]) -> Vec<Range<usize>> {
 /// The file ranges the GPU wraps when the first `n` layers are offloaded: per layer and file,
 /// the [`runs`] of its tensors (so a stacked expert tensor, or experts at a stride, are never
 /// split across buffers; a split model can have a layer's tensors in two files), and the
-/// output head with all of them.
-fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
+/// output head with all of them. Without `experts`, the routed experts are left out.
+fn offload_units(model: &Model, n: usize, experts: bool) -> Vec<Range<usize>> {
     // Matrices made at load are past the files' end, in a buffer of their own.
     let files: Vec<Range<usize>> = model
         .gguf()
@@ -1343,7 +1490,7 @@ fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
         .iter()
         .map(|&(b, m)| b..b + m.len())
         .collect();
-    let mut units: Vec<Range<usize>> = all_layer_weights(model)
+    let mut units: Vec<Range<usize>> = all_layer_weights(model, experts)
         .into_iter()
         .take(n)
         .flat_map(|w| {
@@ -1379,6 +1526,11 @@ fn offload_units(model: &Model, n: usize) -> Vec<Range<usize>> {
 /// window server when choosing how many layers to offload.
 const WORKING_SET_MARGIN: usize = 1 << 30;
 
+/// The same when the experts are streamed, whose slots macOS can't take back for other programs.
+/// On a 24 GB Mac it leaves Qwen4-35B-A3B 6200 of its 10240 experts: 6800 ran
+/// prompts and replies about 8% faster but pushed 1.7 GB of other programs into swap.
+const STREAM_MARGIN: usize = 5 << 30;
+
 /// The most leading layers whose weights fit Metal's recommended working set (less
 /// [`WORKING_SET_MARGIN`]) in buffers of at most `maxBufferLength`, or `None` without a device.
 ///
@@ -1405,7 +1557,7 @@ pub fn fitting_layers(model: &Model) -> Option<usize> {
         .collect();
     let bytes = |w: &Weight| w.rows * w.ty.row_bytes(w.cols);
     let cpu = |n: usize| -> usize {
-        let layers = all_layer_weights(model).into_iter().skip(n).flatten();
+        let layers = all_layer_weights(model, true).into_iter().skip(n).flatten();
         layers.chain(head_weights(model)).map(bytes).sum()
     };
     let spills = cpu(0) > working_set;
@@ -1420,7 +1572,7 @@ pub fn fitting_layers(model: &Model) -> Option<usize> {
         }
     };
     let fits = |n| {
-        file_spans(&files, &offload_units(model, n), max).is_ok_and(|spans| {
+        file_spans(&files, &offload_units(model, n, true), max).is_ok_and(|spans| {
             spans.iter().map(|(_, s)| wrapped_len(s)).sum::<usize>() + cpu(n) / 2 <= budget
         })
     };
@@ -1433,7 +1585,7 @@ pub fn fitting_layers(model: &Model) -> Option<usize> {
 }
 
 pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
-    attach_with(model, layers, None)
+    attach_with(model, layers, None, None)
 }
 
 /// [`attach`] with the weights wrapped in buffers of at most `max_buffer` bytes, so tests can
@@ -1444,15 +1596,73 @@ pub fn attach_capped(
     layers: usize,
     max_buffer: usize,
 ) -> Result<(), BackendError> {
-    attach_with(model, layers, Some(max_buffer))
+    attach_with(model, layers, Some(max_buffer), None)
 }
 
-fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(), BackendError> {
+/// Every MoE layer's FFN, and the other layers' (which have no experts to stream).
+fn ffns(model: &Model) -> Vec<&Ffn> {
+    match &model.qwen4 {
+        Some(w) => w.layers.iter().map(|l| &l.ffn).collect(),
+        None => model.layers.iter().map(|l| &l.ffn).collect(),
+    }
+}
+
+/// The expert slots a model too large for the GPU's memory gets by default: what its other
+/// weights leave of Metal's recommended working set, less [`STREAM_MARGIN`]. `None` if the
+/// model's experts can't be streamed, or a layer's don't fit. `gb` sizes them instead.
+pub fn expert_slots(model: &Model, gb: Option<usize>) -> Option<usize> {
+    use rli_core::metal::{file_spans, max_buffer_len, working_set_len, wrapped_len};
+    let bytes = experts::slot_bytes(ffns(model).into_iter(), Gpu::id_kernels)?;
+    let max = max_buffer_len()?;
+    let files: Vec<(usize, usize)> = model
+        .gguf()
+        .files()
+        .iter()
+        .map(|&(b, m)| (b, m.len()))
+        .collect();
+    let units = offload_units(model, model.cfg.n_layer, false);
+    let fixed: usize = file_spans(&files, &units, max)
+        .ok()?
+        .iter()
+        .map(|(_, s)| wrapped_len(s))
+        .sum();
+    let room = match gb {
+        Some(gb) => gb.saturating_mul(1_000_000_000),
+        None => working_set_len()?.checked_sub(STREAM_MARGIN + fixed)?,
+    };
+    let slots = (room.min(max) / bytes).min(model.cfg.n_layer * model.cfg.n_expert);
+    (slots >= model.cfg.n_expert).then_some(slots)
+}
+
+/// Offloads every layer, with `slots` experts in memory at a time and the rest read from the
+/// file as they are chosen.
+pub fn attach_streaming(model: &mut Model, slots: usize) -> Result<(), BackendError> {
+    let all = model.cfg.n_layer * model.cfg.n_expert;
+    if experts::slot_bytes(ffns(model).into_iter(), Gpu::id_kernels).is_none() {
+        return Err(BackendError(
+            "this model has no experts that can be streamed to the GPU".into(),
+        ));
+    }
+    if slots < model.cfg.n_expert {
+        return Err(BackendError(format!(
+            "room for {slots} experts; streaming needs a layer's, {}",
+            model.cfg.n_expert
+        )));
+    }
+    attach_with(model, model.cfg.n_layer, None, Some(slots.min(all)))
+}
+
+fn attach_with(
+    model: &mut Model,
+    layers: usize,
+    cap: Option<usize>,
+    slots: Option<usize>,
+) -> Result<(), BackendError> {
     let c = model.cfg.clone();
     let n = layers.min(c.n_layer);
     let covers_all = n == c.n_layer;
     let weights = offloaded_weights(model, n);
-    let units = offload_units(model, n);
+    let units = offload_units(model, n, slots.is_none());
     let data_len = model.gguf().data_len();
     // SAFETY: the GPU views the model's own mappings, and `Model` drops its accelerator before
     // them (field order), so the views never outlive them.
@@ -1460,6 +1670,23 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
         unsafe { Gpu::new_files(&model.gguf().files(), &units, cap) }.map_err(BackendError)?;
     if weights.iter().any(|w| w.offset >= data_len) {
         gpu.add_owned(data_len, &model.owned);
+    }
+    let mut cache = slots.map(|slots| {
+        let base = (data_len + model.owned.len()).next_multiple_of(1 << 14);
+        ExpertCache::new(ffns(model).into_iter(), base, slots, c.n_expert_used)
+    });
+    if let Some(c) = &mut cache {
+        gpu.add_slab(c.base(), c.len()).map_err(BackendError)?;
+        // Where a token is routed on the GPU at all (`moe_decode`).
+        let on_gpu = ffns(model).into_iter().all(|f| match f {
+            Ffn::Moe { bias, .. } => {
+                gpu_routes(&model.cfg, bias.as_deref()) && gpu_expert_strides(&gpu, f).is_some()
+            }
+            _ => true,
+        });
+        if on_gpu {
+            c.enable_waiting(&mut gpu);
+        }
     }
     for w in weights.iter().filter(|w| w.ty == GgmlType::NVFP4) {
         gpu.set_scale(w.offset, w.scale);
@@ -1502,7 +1729,7 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
     // The widest FFN among the layers. Not the output head, which has n_embd columns too:
     // counting its rows made the gate and up scratch a chunk of vocabulary-sized rows each
     // (622 MB on Qwen3-30B-A3B).
-    let max_ff = all_layer_weights(model)
+    let max_ff = all_layer_weights(model, true)
         .into_iter()
         .take(n)
         .flatten()
@@ -1554,6 +1781,7 @@ fn attach_with(model: &mut Model, layers: usize, cap: Option<usize>) -> Result<(
     let q4 = model.qwen4.is_some().then(|| qwen4::attach(&gpu, model, n));
     let accel = Metal {
         q4,
+        cache,
         batchable,
         kv_half: !model.precise,
         max_ff,

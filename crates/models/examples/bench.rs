@@ -1,6 +1,6 @@
 //! Fixed-length throughput benchmark, independent of EOS and sampling.
 //!
-//! usage: bench <model.gguf> [--pp 512] [--tg 128] [--depth 0] [--reps 3] [--gpu-layers N]
+//! usage: bench <model.gguf> [--pp 512] [--tg 128] [--depth 0] [--reps 3] [--gpu-layers N] [--expert-slots N]
 //!        [--threads N] [--precise] [--repack] [--coarse-acts] [--fp4-acts]
 //!
 //! `pp`: prompt processing of N tokens into an empty session (logits for the last one only).
@@ -46,7 +46,11 @@ fn main() {
     engine.model.precise = a.iter().any(|x| x == "--precise");
     engine.model.coarse_acts = a.iter().any(|x| x == "--coarse-acts");
     engine.model.fp4_acts = a.iter().any(|x| x == "--fp4-acts");
-    rli_models::backend::attach(&mut engine.model, gpu_layers).expect("attach backend");
+    match opt("--expert-slots", 0) {
+        0 => rli_models::backend::attach(&mut engine.model, gpu_layers),
+        slots => rli_models::backend::attach_experts(&mut engine.model, slots),
+    }
+    .expect("attach backend");
     if a.iter().any(|x| x == "--repack") {
         eprintln!("repacked: {} MiB", engine.model.repack() >> 20);
     }

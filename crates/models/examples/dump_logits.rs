@@ -1,8 +1,9 @@
 //! Debug aid: tokenizes a prompt, runs it, and writes the last position's logits.
 //! usage: dump_logits <model.gguf> <prompt> <out.f32> [--precise] [--coarse-acts] [--fp4-acts]
-//!        [--gpu-layers=N] [--per-token]
+//!        [--gpu-layers=N | --expert-slots=N] [--per-token]
 //! Prints the token ids. `--precise` keeps CPU activations in f32 so results can be compared
-//! tightly with a reference; `--gpu-layers` offloads layers (metal/cuda builds); `--per-token`
+//! tightly with a reference; `--gpu-layers` offloads layers (metal/cuda builds),
+//! `--expert-slots` every layer with that many experts in memory (metal); `--per-token`
 //! runs the prompt one token at a time, as decoding does, instead of batched.
 
 fn main() {
@@ -18,6 +19,9 @@ fn main() {
         } else if let Some(n) = flag.strip_prefix("--gpu-layers=") {
             rli_models::backend::attach(&mut engine.model, n.parse().expect("layer count"))
                 .expect("attach backend");
+        } else if let Some(n) = flag.strip_prefix("--expert-slots=") {
+            let slots = n.parse().expect("expert count");
+            rli_models::backend::attach_experts(&mut engine.model, slots).expect("attach backend");
         }
     }
     let tokens = engine

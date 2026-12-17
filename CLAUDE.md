@@ -73,7 +73,8 @@ Workspace crates (dependencies flow downward only):
   `prompt_cache.rs` (`--prompt-cache`) keeps evaluated prompts on disk in blocks of 1024 tokens, a
   file each named by the hash of all tokens up to its end: the block's own cache rows
   (`save_rows`) and the recurrent state at its end (`save_recurrent`, 63 MB for Qwen4-35B-A3B).
-  `Engine::generate` cuts prompt slices at block ends to store them, and loads a longer stored
+  `Engine::generate` asks it with what it can reuse, at most all but the last token (a checkpoint at a
+  repeated prompt's very end is no use), cuts prompt slices at block ends to store them, and loads a longer stored
   beginning than the session holds. An `Accelerator` opts in with `saves_state` (Metal does,
   CUDA doesn't); new per-session state must be added to these methods.
 - **rli** (`crates/cli`) and **rli-server** (`crates/server`): thin binaries. The server is
@@ -250,6 +251,22 @@ Design points that span files:
   Metal fails a command buffer with "Insufficient Memory" when its buffers can't all be
   wired, and a few tens of MB decide it. Check `/usr/bin/time -l` (peak memory footprint)
   after changing what is allocated.
+- **Expert streaming on Metal** (`metal/experts.rs`, `stream.metal`) runs an MoE model larger than
+  the working set with every layer on the GPU. `ExpertCache` is one buffer of equal slots, an expert
+  each, addressed as weight offsets past the file's end (`Gpu::add_slab`), so the usual kernels run
+  on it with slots for expert ids. It evicts by use count, halved every 2048 tokens, not by age: a
+  pass goes through every layer, so the oldest are the ones needed next. Experts are read with
+  `Gguf::read` (`F_NOCACHE`, not the mapping, which would hold them twice). A prompt pass is routed by the
+  CPU (a sync a layer): the experts at hand start while the missing ones are read. A decoded token
+  has no sync: `moe_topk_held` looks its experts up in a map the CPU writes and, if any is missing, posts a
+  request and spins; the CPU (`serve`) reads them into a staging area and answers, and `moe_land` copies
+  them into slots. A sync a layer instead ran 8.5-11.3 tok/s, this 22. Plain loads of memory
+  the CPU writes during a command buffer can be stale, hence `volatile coherent(system)` and the staging copy.
+  Those kernels are a compile of their own; where it fails, decode has the sync. **Only a pass of one token
+  is served** (`gpu_tokens(pass)`): a batch whose last layer computes one row must not take the
+  waiting path, as nobody answers it. Results don't depend on the cache's size, bit for bit. Prompt passes are 1024 tokens for Qwen4
+  (`STREAM_SLICE`), since each pass reads an expert again. The slots are memory macOS can't take back,
+  so the margin is the user's other programs.
 - **Accuracy.** The fast CPU path quantizes activations to int8 (Q8 blocks): logits differ from
   f32 by ~0.1–0.6 but top-1 matches. `Model.precise` (the `--precise` flag in `dump_logits`)
   keeps f32 activations and matches the NumPy reference to ≤4e-5 on the CPU and ≤1.1e-4 with Metal
@@ -554,9 +571,9 @@ Design points that span files:
 unless `--gpu-layers N` says otherwise (`0` = CPU only). Without the flag, a model larger than
 Metal's recommended working set (19.1 GB here, less a 1 GB margin) offloads as many leading
 layers as fit, with half the weights left to the CPU counted against it too when the whole model
-exceeds the working set; an MoE model that exceeds it runs on the CPU alone (the GPU holds every
-expert of its layers in memory, the CPU those in use: Qwen4-35B-A3B decodes real text at 4.5 tok/s
-with 29 layers offloaded, 12 with none, though prompts are 1.3-1.5x slower; `fitting_layers`), and a GPU that can't take the model at
+exceeds the working set (`fitting_layers`); an MoE model that exceeds it has every layer offloaded
+and its experts streamed (see "Expert streaming" above; `--expert-cache-gb N` sizes their cache,
+by default what a 5 GB margin leaves), or runs on the CPU alone where they can't be, and a GPU that can't take the model at
 all (no device or driver, unsupported quant, not enough VRAM) falls back to the CPU; both warn.
 With the flag, either is an error (`rli_models::backend::attach_default`).
 

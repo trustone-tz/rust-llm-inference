@@ -225,3 +225,70 @@ fn deepseek_on_gpu_matches_reference_logits() {
         }
     }
 }
+
+/// Experts streamed from the file into room for one layer's (so every layer takes the slots of
+/// another's): token by token, where the GPU waits for them in a kernel, as one pass, and in
+/// turns over a longer text, against the reference and the model held whole.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn streamed_experts_match_reference_logits() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let load = |name: &str, stream: bool| {
+        let mut engine = Engine::load(format!("{dir}/{name}.gguf")).expect("load fixture");
+        engine.model.precise = true;
+        let (layers, slots) = (engine.model.cfg.n_layer, engine.model.cfg.n_expert);
+        if stream {
+            rli_models::backend::attach_experts(&mut engine.model, slots)
+        } else {
+            rli_models::backend::attach(&mut engine.model, layers)
+        }
+        .expect("attach");
+        engine
+    };
+    for name in [
+        "tiny_mixtral",
+        "tiny_qwen2moe",
+        "tiny_deepseek_v2",
+        "tiny_deepseek_v3",
+        "tiny_qwen4",
+    ] {
+        let (streamed, whole) = (load(name, true), load(name, false));
+        let tokens = whole
+            .tokenizer
+            .encode(PROMPT, whole.tokenizer.add_bos, true);
+        for batched in [true, false] {
+            let mut sess = streamed.new_session(256);
+            let mut logits = None;
+            if batched {
+                logits = streamed.model.forward_batch(&mut sess, &tokens, true);
+            } else {
+                for (i, &t) in tokens.iter().enumerate() {
+                    logits = (streamed.model).forward(&mut sess, t, i + 1 == tokens.len());
+                }
+            }
+            assert_matches_reference(name, &logits.expect("logits"));
+        }
+        let (mut a, mut b) = (streamed.new_session(256), whole.new_session(256));
+        for (i, part) in tokens.repeat(5).chunks(9).enumerate() {
+            if i % 2 == 0 {
+                let got = streamed.model.forward_batch(&mut a, part, true);
+                let want = whole.model.forward_batch(&mut b, part, true);
+                assert_close(name, &got.expect("logits"), &want.expect("logits"));
+                continue;
+            }
+            for &t in part {
+                let got = streamed.model.forward(&mut a, t, true).expect("logits");
+                let want = whole.model.forward(&mut b, t, true).expect("logits");
+                assert_close(name, &got, &want);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+fn assert_close(name: &str, got: &[f32], want: &[f32]) {
+    let err = (got.iter().zip(want))
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(err < 1e-3, "{name}: max |diff| = {err}");
+}

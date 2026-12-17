@@ -320,7 +320,7 @@ pub(super) fn new_state(m: &Metal, max_ctx: usize) -> State4 {
 }
 
 /// Each layer's matrices the GPU reads.
-pub(super) fn layer_weights(w: &Weights) -> Vec<Vec<&Weight>> {
+pub(super) fn layer_weights(w: &Weights, experts: bool) -> Vec<Vec<&Weight>> {
     w.layers
         .iter()
         .map(|l| {
@@ -337,7 +337,7 @@ pub(super) fn layer_weights(w: &Weights) -> Vec<Vec<&Weight>> {
             if let Some(p) = &l.ple {
                 v.extend([&p.key, &p.value]);
             }
-            v.extend(super::ffn_weights(&l.ffn));
+            v.extend(super::ffn_weights(&l.ffn, experts));
             v
         })
         .collect()
@@ -698,20 +698,22 @@ fn run(
                 ungated,
                 bias,
             } => match g.expert_strides {
-                Some(strides) if n == 1 && gpu_routes(c, bias.as_deref()) => m.moe_decode(
-                    model,
-                    &mut b,
-                    s,
-                    out,
-                    router,
-                    experts,
-                    shared.as_ref(),
-                    ungated.as_deref(),
-                    strides,
-                ),
+                Some(strides) if n == 1 && m.gpu_tokens(n) && gpu_routes(c, bias.as_deref()) => m
+                    .moe_decode(
+                        model,
+                        &mut b,
+                        s,
+                        out,
+                        router,
+                        experts,
+                        shared.as_ref(),
+                        ungated.as_deref(),
+                        strides,
+                        l,
+                    ),
                 _ => {
                     let e = (experts.as_slice(), shared.as_ref(), ungated.as_deref());
-                    b = m.moe(model, b, s, out, router, e, bias.as_deref(), n);
+                    b = m.moe(model, b, s, out, router, e, bias.as_deref(), n, l);
                 }
             },
             Ffn::Dense(e) => ffn(&mut b, s, e, xb, out, n),
@@ -726,5 +728,5 @@ fn run(
         hc_mix(&mut b, bf, &w.out_hc, norm, last, xb, rows, q, d, eps);
         mm(&mut b, &model.output, xb, At(&s.logits, 0), rows);
     }
-    b.finish();
+    m.finish(model, b, n);
 }

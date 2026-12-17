@@ -21,6 +21,8 @@ usage: rli -m <model.gguf> [options]
       --seed <n>
       --gpu-layers <n>      layers to run on the GPU (default: all, if this build has a
                             GPU backend; 0 = CPU only)
+      --expert-cache-gb <n> memory for the experts of an MoE model larger than the GPU's
+                            memory (Metal), the rest read from disk as they are needed
       --repack              copy Q4_K weights into a layout x86 decodes faster from; costs
                             about their size in extra memory
       --coarse-acts         CPU prompts: one activation scale per 256 values, not per 32;
@@ -47,6 +49,7 @@ struct Args {
     info: bool,
     embed: Option<String>,
     gpu_layers: Option<usize>,
+    expert_cache_gb: Option<usize>,
     repack: bool,
     coarse_acts: bool,
     fp4_acts: bool,
@@ -67,6 +70,7 @@ fn parse_args() -> Result<Args, String> {
         info: false,
         embed: None,
         gpu_layers: None,
+        expert_cache_gb: None,
         repack: false,
         coarse_acts: false,
         fp4_acts: false,
@@ -107,6 +111,7 @@ fn parse_args() -> Result<Args, String> {
             "--repeat-penalty" => s.repeat_penalty = num(&flag, it.next())?,
             "--seed" => s.seed = num(&flag, it.next())?,
             "--gpu-layers" => a.gpu_layers = Some(num(&flag, it.next())?),
+            "--expert-cache-gb" => a.expert_cache_gb = Some(num(&flag, it.next())?),
             "--repack" => a.repack = true,
             "--coarse-acts" => a.coarse_acts = true,
             "--fp4-acts" => a.fp4_acts = true,
@@ -144,8 +149,9 @@ fn print_info(e: &Engine) {
 
 fn run(a: Args) -> Result<(), String> {
     let mut engine = Engine::load(&a.model).map_err(|e| format!("{}: {e}", a.model))?;
-    if let Some(w) = rli_models::backend::attach_default(&mut engine.model, a.gpu_layers)
-        .map_err(|e| e.to_string())?
+    if let Some(w) =
+        rli_models::backend::attach_default(&mut engine.model, a.gpu_layers, a.expert_cache_gb)
+            .map_err(|e| e.to_string())?
     {
         eprintln!("warning: {w}");
     }
@@ -164,7 +170,7 @@ fn run(a: Args) -> Result<(), String> {
     }
     if let Some(path) = &a.draft {
         let mut d = Engine::load(path).map_err(|e| format!("{path}: {e}"))?;
-        if let Some(w) = rli_models::backend::attach_default(&mut d.model, a.gpu_layers)
+        if let Some(w) = rli_models::backend::attach_default(&mut d.model, a.gpu_layers, None)
             .map_err(|e| e.to_string())?
         {
             eprintln!("warning: draft: {w}");

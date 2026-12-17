@@ -3,6 +3,48 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-17: streaming experts to the GPU (M4, 24 GB)
+
+Qwen4-35B-A3B Q4_K_M (33 GB of files, 18.1 GB of it experts) with every layer on Metal and part of its
+10240 experts in memory. Docker closed, 3.2-3.4 GB in swap. `rli-server --ctx 32768 --prompt-cache <dir>`,
+three requests of 2094 to 2850 prompt tokens and 256 of reply, temperature 0, then the opencode task of the
+sections below; every run fixed the bug. Magnitude 0.3.35 ran the same file and requests with 32K of
+context and no drafter, alternated with the 6820-expert runs; neither engine was open while the other ran.
+
+| | prompt tok/s | reply tok/s | opencode, nothing stored | opencode, repeated |
+|---|---:|---:|---:|---:|
+| CPU only (the default before, 2026-12-16) | 41-65 | 10.5-13.7 | 181-193 s | 56-61 s |
+| 6820 experts (4 GB margin) | 143-176 | 16.7-20.3 | 71, 72 | 30, 32, 33 |
+| **6213 experts (5 GB margin, the default)** | 140-163 | 13.9-18.7 | 72, 77, 84 | 32, 32, 34, 36 |
+| Magnitude | 276-373 | 21.3-23.9 | 42, 44 | 26 |
+
+- The larger cache put 1.7 GB more of other programs' memory into swap; the default added none in two of
+  its three servers and 0.4 GB in one.
+- One repeated session of the default took 75 s and is left out: a prompt repeated exactly was evaluated in
+  full, as `generate` counted a checkpoint at its end that it then dropped. Fixed the same day.
+- Not a comparison of kernels: why Magnitude's prompts are twice as fast hasn't been found. Reading isn't
+  all of it: without the waits for the disk ours would be about 270.
+
+By cache size (`bench --expert-slots N`, `--pp 2048 --tg 0 --reps 2` in passes of 1024 and
+`--pp 0 --tg 256 --reps 3`):
+
+| experts | prompt | missed | decode | peak footprint |
+|---:|---:|---:|---:|---:|
+| 4000 | 157.9 | 65% | 17.1 | 8.7 GB |
+| 5000 | 172.8 | 56% | 20.3 | 10.5 |
+| 6000 | 186.0 | 46% | 22.7 | 12.3 |
+| 7000 | 200.2 | 37% | 22.5 | 14.1 |
+| 7600 | 204.6 | 32% | 22.2 | 15.1 |
+
+- Prompt passes of 512, 1024 and 2048 tokens at 6000 experts: 142.6, 162.0 and 178.7 tok/s (before BF16
+  matrices took half-precision tiles). 1024 is used: 2048 doubles the scratch and the wait to cancel.
+- A decoded token whose layers each stop for the CPU to route: 8.5-11.3 tok/s; the GPU waiting inside a
+  kernel, only when an expert is missing: 22.3.
+- Logits are the same to the bit with 400 and 6000 experts a token at a time, and with 300 and 6000 batched;
+  within 1.6e-4 of the CPU under `--precise`.
+- A model that fits is unchanged: Qwen3-30B-A3B with 47 layers, before and after alternated, pp512 360.3
+  and 374.5 against 369.1 and 371.6, decode 42.4 and 43.1 against 43.0 and 43.0.
+
 ## 2026-12-16: asking for a pass's experts at once (M4, 24 GB, CPU only)
 
 `madvise(WILLNEED)` on every expert a pass will use, right after routing (`Gguf::will_need`).

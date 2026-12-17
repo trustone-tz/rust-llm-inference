@@ -19,14 +19,35 @@ pub const HAS_GPU: bool = cfg!(any(
     feature = "cuda"
 ));
 
+/// How many experts [`attach_default`] holds at a time; `None` where they can't be streamed.
+#[allow(unused_variables)]
+fn expert_slots(model: &Model, gb: Option<usize>) -> Option<usize> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    return crate::metal::expert_slots(model, gb);
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    None
+}
+
+/// Offloads every layer of an MoE model to Metal with `slots` experts in memory at a time, the
+/// rest read from the file as tokens choose them: for a model larger than the GPU's memory.
+#[allow(unused_variables)]
+pub fn attach_experts(model: &mut Model, slots: usize) -> Result<(), BackendError> {
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    return crate::metal::attach_streaming(model, slots);
+    #[cfg(not(all(feature = "metal", target_os = "macos")))]
+    Err(BackendError("experts are streamed on Metal only".into()))
+}
+
 /// Applies a `--gpu-layers` choice. `Some(n)` offloads exactly `n` layers and fails loudly.
 /// `None` offloads as many layers as the GPU backend can take (every layer, unless the model
-/// exceeds Metal's recommended working set, and none of an MoE model that does); if the GPU
+/// exceeds Metal's recommended working set; of an MoE model that does, every layer, its experts
+/// streamed into `expert_gb` GB, or what the working set leaves); if the GPU
 /// can't take any, the model stays on the CPU.
 /// Either shortfall is returned as a warning to show the user.
 pub fn attach_default(
     model: &mut Model,
     requested: Option<usize>,
+    expert_gb: Option<usize>,
 ) -> Result<Option<String>, BackendError> {
     if let Some(n) = requested {
         return attach(model, n).map(|()| None);
@@ -36,6 +57,18 @@ pub fn attach_default(
     }
     let total = model.cfg.n_layer;
     let n = default_layers(model);
+    if n == 0
+        && let Some(slots) = expert_slots(model, expert_gb)
+    {
+        let all = total * model.cfg.n_expert;
+        return Ok(Some(match attach_experts(model, slots) {
+            Err(e) => format!("GPU offload unavailable, running on the CPU: {e}"),
+            Ok(()) => format!(
+                "the model is larger than the GPU's memory: {slots} of its {all} experts are \
+                 held there at a time, the others read from disk as they are needed"
+            ),
+        }));
+    }
     if n == 0 {
         return Ok(Some(
             "running on the CPU: the model is too large for the GPU's memory \

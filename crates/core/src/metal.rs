@@ -9,17 +9,20 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLDispatchType, MTLLibrary, MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLLibrary, MTLResourceOptions,
+    MTLSize,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::ptr::NonNull;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Mutex, OnceLock};
 
 const SOURCE: &str = include_str!("metal.metal");
+const STREAM_SOURCE: &str = include_str!("stream.metal");
 const MATVEC_ROWS_PER_TG: usize = 4;
 const REDUCE_THREADS: usize = 1024;
 const ELT_THREADS: usize = 256;
@@ -212,6 +215,26 @@ impl GpuBuf {
 }
 
 impl GpuBuf {
+    /// The buffer as words that a kernel waiting for the CPU may read and write meanwhile.
+    pub fn words(&self) -> &[AtomicU32] {
+        // SAFETY: a live shared buffer of `len` aligned 4-byte words, which atomics may alias.
+        unsafe { std::slice::from_raw_parts(self.buf.contents().as_ptr().cast(), self.len) }
+    }
+
+    /// Its bytes `at..at + len`.
+    ///
+    /// # Safety
+    /// No GPU work in flight reads or writes them, and no other slice of them is alive.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn bytes_mut(&self, at: usize, len: usize) -> &mut [u8] {
+        assert!(at + len <= self.len * 4);
+        // SAFETY: in bounds, and ours alone per the caller contract.
+        unsafe {
+            let start = self.buf.contents().cast::<u8>().as_ptr().add(at);
+            std::slice::from_raw_parts_mut(start, len)
+        }
+    }
+
     /// Stores u32 values (e.g. row indices for [`Batch::gather_rows`]) at element `off`.
     ///
     /// # Safety
@@ -391,12 +414,14 @@ pub struct Gpu {
     matvec: Vec<(GgmlType, Pipeline)>,
     /// A kernel per tile size of [`MATMUL_TILE_TOKENS`].
     matmul: Vec<(GgmlType, Vec<Pipeline>)>,
-    /// `matmul_h_*`: the same with half-precision tiles, for the quantized types.
+    /// `matmul_h_*`: the same with half-precision tiles, for the types of fewer bits than f16.
     matmul_half: Vec<(GgmlType, Vec<Pipeline>)>,
     /// `matmul_few_*`, for up to 8, 16 and 24 tokens.
     matmul_few: Vec<(GgmlType, [Pipeline; 3])>,
     matvec_id: Vec<(GgmlType, Pipeline)>,
     other: Vec<(&'static str, Pipeline)>,
+    /// `moe_topk_held` and `moe_land` ([`Gpu::enable_waiting`]).
+    stream: Option<[Pipeline; 2]>,
     /// Each pipeline's address and kernel name, for the profile.
     kernels: Vec<(usize, String)>,
     name: String,
@@ -511,6 +536,26 @@ struct IdParams {
     x_stride: u32,
     y_stride: u32,
 }
+/// `moe_land` copies this many 16-byte units a thread, threads a threadgroup.
+const LAND_UNITS: usize = 16;
+const LAND_THREADS: usize = 256;
+
+/// What [`Batch::moe_topk_held`] and the CPU tell each other, u32s but for `staging`. The CPU
+/// writes `map`, `staging` and the answer while a kernel waits, or between batches.
+pub struct Mail {
+    /// The slot of each expert, layer by layer, or `u32::MAX`.
+    pub map: GpuBuf,
+    /// The request's number and the answer's, whether a wait was given up, the layer, then k
+    /// words of experts asked for, k of their slots and k of where in `staging` each lies, in
+    /// slots, or `u32::MAX` for those that weren't missing.
+    pub mail: GpuBuf,
+    pub staging: GpuBuf,
+    /// The GPU's own copy of the answer's last part.
+    pub staged: GpuBuf,
+    /// The k experts each layer chose.
+    pub log: GpuBuf,
+}
+
 #[repr(C)]
 struct TopkParams {
     n_expert: u32,
@@ -853,7 +898,7 @@ impl Gpu {
             .collect::<Result<_, String>>()?;
         let matmul_half = MATMUL_KERNELS
             .iter()
-            .filter(|(t, _)| !matches!(t, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16))
+            .filter(|(t, _)| !matches!(t, GgmlType::F32 | GgmlType::F16))
             .map(|&(t, n)| Ok((t, tiles(&n.replace("matmul_", "matmul_h_"))?)))
             .collect::<Result<_, String>>()?;
         let matmul_few = MATMUL_KERNELS
@@ -890,6 +935,7 @@ impl Gpu {
             matmul_few,
             matvec_id,
             other,
+            stream: None,
             kernels: kernels.into_inner(),
             name,
             scales: HashMap::new(),
@@ -917,6 +963,59 @@ impl Gpu {
         self.weights.push(WeightBuf { base, end, buf });
     }
 
+    /// Compiles the kernels that wait for the CPU ([`Batch::moe_topk_held`]). An error where
+    /// this system's Metal lacks memory coherent with the CPU's while a kernel runs.
+    pub fn enable_waiting(&mut self) -> Result<(), String> {
+        let library = self
+            .device
+            .newLibraryWithSource_options_error(&NSString::from_str(STREAM_SOURCE), None)
+            .map_err(|e| format!("Metal shader compile failed: {e}"))?;
+        let pipeline = |name: &str| -> Result<Pipeline, String> {
+            let f = library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| format!("missing kernel {name}"))?;
+            self.device
+                .newComputePipelineStateWithFunction_error(&f)
+                .map_err(|e| format!("pipeline {name}: {e}"))
+        };
+        let both = [pipeline("moe_topk_held")?, pipeline("moe_land")?];
+        for (p, name) in both.iter().zip(["moe_topk_held", "moe_land"]) {
+            let at = Retained::as_ptr(p) as usize;
+            self.kernels.push((at, name.to_string()));
+        }
+        self.stream = Some(both);
+        Ok(())
+    }
+
+    /// Adds an empty buffer of `len` bytes that weight offsets `base..base + len` read, for the
+    /// caller to fill through [`Gpu::slab_bytes`]: room for weights that come and go.
+    pub fn add_slab(&mut self, base: usize, len: usize) -> Result<(), String> {
+        assert!(len > 0 && self.weights.iter().all(|w| w.end <= base));
+        let buf = self
+            .device
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| format!("could not allocate {} MiB for Metal", len >> 20))?;
+        let end = base + len;
+        self.weights.push(WeightBuf { base, end, buf });
+        Ok(())
+    }
+
+    /// The bytes weight offsets `offset..offset + len` read, inside a slab ([`Gpu::add_slab`]).
+    ///
+    /// # Safety
+    /// The range lies in a slab (the other weights are a read-only mapping), no GPU work in
+    /// flight reads it, and no other slice of it is live.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slab_bytes(&self, offset: usize, len: usize) -> &mut [u8] {
+        let (buf, at) = self.weight_buf(offset, len);
+        // SAFETY: in bounds of a live shared buffer (checked by `weight_buf`), and ours alone
+        // per the caller contract.
+        unsafe {
+            let start = buf.contents().cast::<u8>().as_ptr().add(at);
+            std::slice::from_raw_parts_mut(start, len)
+        }
+    }
+
     /// The buffer holding file bytes `offset..offset + bytes`, and `offset` rebased onto it.
     fn weight_buf(&self, offset: usize, bytes: usize) -> (&ProtocolObject<dyn MTLBuffer>, usize) {
         let w = self
@@ -929,6 +1028,11 @@ impl Gpu {
 
     pub fn supports(&self, ty: GgmlType) -> bool {
         self.matvec.iter().any(|(t, _)| *t == ty)
+    }
+
+    /// [`Gpu::has_matvec_id`] before there is a device.
+    pub fn id_kernels(ty: GgmlType) -> bool {
+        MATVEC_ID_KERNELS.iter().any(|(t, _)| *t == ty)
     }
 
     /// Whether [`Batch::matvec_id`] has a kernel for `ty`, which a stack of experts routed on
@@ -1376,7 +1480,7 @@ impl Batch<'_> {
         let (wbuf, offset) = self.gpu.weight_buf(offset, rows * row_bytes);
         // F32 and F16 weights keep f32 tiles: on them the activations' rounding would be the
         // only error there is.
-        let half = self.half && !matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+        let half = self.half && !matches!(ty, GgmlType::F32 | GgmlType::F16);
         let kernels = if half {
             &self.gpu.matmul_half
         } else {
@@ -1671,6 +1775,80 @@ impl Batch<'_> {
             (rows.div_ceil(MATVEC_ROWS_PER_TG), slots),
             MATVEC_ROWS_PER_TG * 32,
         );
+    }
+
+    /// [`Batch::moe_topk`] for experts that come and go, as slots of a slab: writes the chosen
+    /// experts' slots by `m.map`, waiting in the kernel for the CPU to answer `m.mail`
+    /// ([`Batch::finish_serving`]) where one has none, then copies what the CPU put into
+    /// `m.staging` for them to their slots, of `stride` bytes from weight offset `slab` on.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_topk_held(
+        &mut self,
+        logits: At<'_>,
+        shared_gate: At<'_>,
+        slots: At<'_>,
+        w: At<'_>,
+        [n_expert, k]: [usize; 2],
+        norm: bool,
+        shared: bool,
+        m: &Mail,
+        (layer, seq): (usize, u32),
+        (slab, stride, n_slots): (usize, usize, usize),
+    ) {
+        assert!(logits.1 + n_expert <= logits.0.len && slots.1 + k <= slots.0.len);
+        assert!(
+            k <= n_expert && n_expert <= 32 * 64,
+            "the kernel tracks 64 experts per lane"
+        );
+        assert!(w.1 + k + usize::from(shared) <= w.0.len && shared_gate.1 < shared_gate.0.len);
+        assert!((layer + 1) * n_expert <= m.map.len && (layer + 1) * k <= m.log.len);
+        assert!(m.mail.len >= 4 + 3 * k && m.staged.len >= k && m.staging.len * 4 >= k * stride);
+        assert!(stride.is_multiple_of(16));
+        #[repr(C)]
+        struct Params {
+            topk: TopkParams,
+            layer: u32,
+            seq: u32,
+        }
+        #[repr(C)]
+        struct Land {
+            base: u64,
+            stride: u64,
+        }
+        let [topk, land] = self.gpu.stream.as_ref().expect("enable_waiting");
+        self.bind(0, logits);
+        self.bind(1, shared_gate);
+        self.bind(2, slots);
+        self.bind(3, w);
+        self.params(
+            4,
+            &Params {
+                topk: TopkParams {
+                    n_expert: n_expert as u32,
+                    k: k as u32,
+                    norm: norm.into(),
+                    shared: shared.into(),
+                },
+                layer: layer as u32,
+                seq,
+            },
+        );
+        self.bind(5, At(&m.map, 0));
+        self.bind(6, At(&m.mail, 0));
+        self.bind(7, At(&m.staged, 0));
+        self.bind(8, At(&m.log, 0));
+        self.dispatch(topk, 1, 32);
+        let (wbuf, base) = self.gpu.weight_buf(slab, n_slots * stride);
+        assert!(base.is_multiple_of(16));
+        self.bind(0, At(&m.staging, 0));
+        // SAFETY: the slab, bound whole; the kernel writes the slots the CPU answered with.
+        unsafe { self.enc.borrow().setBuffer_offset_atIndex(Some(wbuf), 0, 1) };
+        self.bind(2, slots);
+        self.bind(3, At(&m.staged, 0));
+        let (base, stride) = (base as u64, stride as u64);
+        self.params(4, &Land { base, stride });
+        let parts = (stride as usize).div_ceil(LAND_THREADS * LAND_UNITS * 16);
+        self.dispatch2(land, (parts, k), LAND_THREADS);
     }
 
     /// `x += Σ_{r<m} w[r] · src[r]`, rows of `n`: the chosen experts' outputs, combined.
@@ -2671,12 +2849,26 @@ impl Batch<'_> {
     }
 
     /// Submits the recorded work and waits for it.
-    pub fn finish(mut self) {
+    pub fn finish(self) {
+        self.finish_with(|cmd| cmd.waitUntilCompleted());
+    }
+
+    /// [`Batch::finish`] for work that waits for the CPU ([`Batch::moe_topk_held`]): calls
+    /// `serve` again and again until the work is done.
+    pub fn finish_serving(self, mut serve: impl FnMut()) {
+        self.finish_with(|cmd| {
+            while cmd.status().0 < MTLCommandBufferStatus::Completed.0 {
+                serve();
+            }
+        });
+    }
+
+    fn finish_with(mut self, wait: impl FnOnce(&ProtocolObject<dyn MTLCommandBuffer>)) {
         self.enc.get_mut().endEncoding();
         self.ended = true;
         let last = self.cmd.get_mut();
         last.commit();
-        last.waitUntilCompleted();
+        wait(last);
         // The queue runs command buffers in order, so the earlier ones are done too.
         for cmd in self.started.iter().chain([&*last]) {
             if let Some(e) = cmd.error() {

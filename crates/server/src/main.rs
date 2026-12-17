@@ -19,8 +19,11 @@ const USAGE: &str = "\
 usage: rli-server -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--gpu-layers N]
                   [--threads N] [--repack] [--coarse-acts] [--fp4-acts] [--draft <small.gguf>]
                   [--draft-tokens 4] [--prompt-cache <dir>] [--prompt-cache-gb 4]
+                  [--expert-cache-gb N]
 
 --gpu-layers defaults to all layers when built with a GPU backend; 0 = CPU only.
+--expert-cache-gb is the memory for the experts of an MoE model larger than the GPU's memory
+(Metal), the rest being read from disk as they are needed; by default what a 5 GB margin leaves.
 --repack copies Q4_K weights into a layout x86 decodes faster from, for about their size in
 extra memory.
 --coarse-acts quantizes CPU prompt activations with one scale per 256 values, not per 32: faster
@@ -62,6 +65,7 @@ struct Args {
     port: u16,
     ctx: usize,
     gpu_layers: Option<usize>,
+    expert_cache_gb: Option<usize>,
     repack: bool,
     coarse_acts: bool,
     fp4_acts: bool,
@@ -79,6 +83,7 @@ fn parse_args() -> Result<Args, String> {
         port: 8080,
         ctx: 4096,
         gpu_layers: None,
+        expert_cache_gb: None,
         repack: false,
         coarse_acts: false,
         fp4_acts: false,
@@ -97,6 +102,13 @@ fn parse_args() -> Result<Args, String> {
             "-c" | "--ctx" => a.ctx = val()?.parse().map_err(|_| "--ctx: invalid value")?,
             "--gpu-layers" => {
                 a.gpu_layers = Some(val()?.parse().map_err(|_| "--gpu-layers: invalid value")?)
+            }
+            "--expert-cache-gb" => {
+                a.expert_cache_gb = Some(
+                    val()?
+                        .parse()
+                        .map_err(|_| "--expert-cache-gb: invalid value")?,
+                )
             }
             "--repack" => a.repack = true,
             "--coarse-acts" => a.coarse_acts = true,
@@ -199,8 +211,9 @@ fn google_check(_: String) -> Result<(String, IdTokenCheck), String> {
 
 fn run(a: Args) -> Result<(), String> {
     let mut engine = Engine::load(&a.model).map_err(|e| format!("{}: {e}", a.model))?;
-    if let Some(w) = rli_models::backend::attach_default(&mut engine.model, a.gpu_layers)
-        .map_err(|e| e.to_string())?
+    if let Some(w) =
+        rli_models::backend::attach_default(&mut engine.model, a.gpu_layers, a.expert_cache_gb)
+            .map_err(|e| e.to_string())?
     {
         eprintln!("warning: {w}");
     }
@@ -218,7 +231,7 @@ fn run(a: Args) -> Result<(), String> {
     let mut draft_name = String::new();
     if let Some(path) = &a.draft {
         let mut d = Engine::load(path).map_err(|e| format!("{path}: {e}"))?;
-        if let Some(w) = rli_models::backend::attach_default(&mut d.model, a.gpu_layers)
+        if let Some(w) = rli_models::backend::attach_default(&mut d.model, a.gpu_layers, None)
             .map_err(|e| e.to_string())?
         {
             eprintln!("warning: draft: {w}");

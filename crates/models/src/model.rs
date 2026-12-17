@@ -202,6 +202,7 @@ pub(crate) fn rows_in(start: usize, end: usize, n: usize, rows: usize) -> usize 
     end.saturating_sub(start.max(n - rows))
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Expert {
     pub(crate) gate: Weight,
     pub(crate) up: Weight,
