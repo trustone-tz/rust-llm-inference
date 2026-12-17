@@ -1115,9 +1115,9 @@ impl Model {
         self.forward_rows(sess, tokens, usize::from(want_logits))
     }
 
-    /// Whether an accelerator runs every layer.
+    /// Whether an accelerator runs every layer (Qwen4's aren't in `self.layers`, hence `n_layer`).
     pub(crate) fn all_accelerated(&self) -> bool {
-        (self.accel.as_ref()).is_some_and(|a| a.layers() == self.layers.len())
+        (self.accel.as_ref()).is_some_and(|a| a.layers() == self.cfg.n_layer)
     }
 
     /// Most rows [`Model::forward_rows`] gives logits for in one pass.
@@ -1138,13 +1138,8 @@ impl Model {
     ) -> Option<Vec<f32>> {
         assert!(rows <= tokens.len() && rows <= self.logit_rows());
         // A pass that runs wholly on the accelerator has nothing for the pool to do, and
-        // handing it over costs a thread wake-up per token (Qwen4's layers aren't in
-        // `self.layers`, hence `n_layer`).
-        if self
-            .accel
-            .as_ref()
-            .is_some_and(|a| a.layers() == self.cfg.n_layer)
-        {
+        // handing it over costs a thread wake-up per token.
+        if self.all_accelerated() {
             return self.forward_batch_in_pool(sess, tokens, rows);
         }
         crate::pool().install(|| self.forward_batch_in_pool(sess, tokens, rows))

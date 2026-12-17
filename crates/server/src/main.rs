@@ -250,9 +250,13 @@ fn run(a: Args) -> Result<(), String> {
             .set_draft(d, a.draft_tokens)
             .map_err(|e| format!("--draft: {e}"))?;
     }
+    let lookup = a.lookup.unwrap_or_else(|| engine.default_lookup());
     engine
-        .set_lookup(a.lookup.unwrap_or_else(|| engine.default_lookup()))
+        .set_lookup(lookup)
         .map_err(|e| format!("--lookup: {e}"))?;
+    if lookup > 0 && a.draft.is_none() {
+        draft_name = format!(", guessing {lookup} tokens a pass from the text");
+    }
     if let Some(dir) = &a.prompt_cache {
         let max = a.prompt_cache_gb.saturating_mul(1 << 30);
         let c = rli_models::PromptCache::open(dir, max, &engine.model, &a.model)

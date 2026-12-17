@@ -211,6 +211,10 @@ fn qwen4_guessing_from_the_text_gives_the_same_tokens() {
         let mut e = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture");
         e.model.precise = true;
         rli_models::backend::attach(&mut e.model, layers).expect("attach");
+        // On by default with every layer on Metal.
+        let metal = cfg!(all(feature = "metal", target_os = "macos"));
+        let default = if metal && layers == 4 { 12 } else { 0 };
+        assert_eq!(e.default_lookup(), default, "{layers} GPU layers");
         let (mut guessed, mut kept) = (0, 0);
         for seed in 0..6u32 {
             let vocab = e.tokenizer.vocab_size() as u32;
