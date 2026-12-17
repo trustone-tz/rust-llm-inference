@@ -9,7 +9,7 @@
 //! streams, three DeltaNet layers, an n-gram embedding and an attention layer whose indexer keeps
 //! two key blocks of four, fewer than the prompt has.
 
-use rli_models::Engine;
+use rli_models::{Engine, GenParams, SamplerConfig};
 
 const PROMPT: &str = "hello moe world, routing!";
 
@@ -141,6 +141,110 @@ fn qwen4_session_rewinds_its_recurrent_state() {
                 assert_matches_reference("tiny_qwen4", &logits.expect("logits"));
             }
         }
+    }
+}
+
+/// Passes of guesses one after another, each partly wrong, so that each starts from the checkpoint
+/// the one before went back to.
+#[test]
+fn qwen4_takes_back_wrong_guesses_in_a_row() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let offloads: &[usize] = if cfg!(any(
+        all(feature = "metal", target_os = "macos"),
+        feature = "cuda"
+    )) {
+        &[0, 3, 4]
+    } else {
+        &[0]
+    };
+    for &layers in offloads {
+        let mut engine = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture");
+        engine.model.precise = true;
+        rli_models::backend::attach(&mut engine.model, layers).expect("attach");
+        let m = &engine.model;
+        let tokens = engine
+            .tokenizer
+            .encode(PROMPT, engine.tokenizer.add_bos, true);
+        let mut sess = engine.new_session(256);
+        m.forward_batch(&mut sess, &tokens[..6], false);
+        // Past the prompt's own checkpoint.
+        m.forward(&mut sess, tokens[6], false);
+        let mut at = 7;
+        for right in [2, 1, 3, 1, 2] {
+            let pass = [&tokens[at..at + right], &[9, 9, 9]].concat();
+            m.forward_rows(&mut sess, &pass, 4).expect("logits");
+            at += right;
+            sess.truncate(at, m.cfg.kv_dim());
+        }
+        let rest = &tokens[at..];
+        let rows = m.forward_rows(&mut sess, rest, 2).expect("logits");
+        assert_matches_reference("tiny_qwen4", &rows[rows.len() / 2..]);
+    }
+}
+
+/// Guessing from the text before changes nothing but speed, though a wrong guess takes Qwen4 back
+/// to the checkpoint before it and has it run the tokens that stood again: the same tokens, and
+/// the same again for a follow-up that goes back into the reply. Offloaded as above.
+#[test]
+fn qwen4_guessing_from_the_text_gives_the_same_tokens() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let offloads: &[usize] = if cfg!(any(
+        all(feature = "metal", target_os = "macos"),
+        feature = "cuda"
+    )) {
+        &[0, 3, 4]
+    } else {
+        &[0]
+    };
+    let params = GenParams {
+        max_tokens: 90,
+        sampler: SamplerConfig {
+            temperature: 0.0,
+            // Below 1 it favours repetition, without which a random model's text has no matches.
+            repeat_penalty: 0.1,
+            repeat_last_n: 16,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    for &layers in offloads {
+        let mut e = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture");
+        e.model.precise = true;
+        rli_models::backend::attach(&mut e.model, layers).expect("attach");
+        let (mut guessed, mut kept) = (0, 0);
+        for seed in 0..6u32 {
+            let vocab = e.tokenizer.vocab_size() as u32;
+            let part: Vec<u32> = (0..20)
+                .map(|i| 5 + (i * i + seed * 7) % (vocab - 5))
+                .collect();
+            let prompt = [&part[..], &part, &part[..10]].concat();
+            let mut want = Vec::new();
+            for n in [0, 1, 4, 12] {
+                e.set_lookup(n).expect("several rows");
+                let mut sess = e.new_session(512);
+                let a = e.generate(&mut sess, &prompt, &params, || false, |_| true);
+                let first = sess.tokens.clone();
+                let next = [&first[..prompt.len() + 30], &part[..]].concat();
+                let b = e.generate(&mut sess, &next, &params, || false, |_| true);
+                let got = (first, sess.tokens.clone(), a.text, b.text);
+                if n == 0 {
+                    assert_eq!(a.guessed, 0);
+                    want.push(got);
+                } else {
+                    assert_eq!(
+                        got, want[0],
+                        "{layers} GPU layers, seed {seed}, {n} guesses"
+                    );
+                }
+                guessed += a.guessed + b.guessed;
+                kept += a.guesses_kept + b.guesses_kept;
+            }
+        }
+        println!("{layers} GPU layers: {kept} of {guessed} guesses stood");
+        assert!(
+            0 < kept && kept < guessed,
+            "{kept} of {guessed} guesses stood"
+        );
     }
 }
 

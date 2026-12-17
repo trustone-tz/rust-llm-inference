@@ -34,6 +34,9 @@ usage: rli -m <model.gguf> [options]
                             stay the model's own (the same text at temperature 0, the same
                             distribution above it), only faster or slower
       --draft-tokens <n>    tokens the draft guesses a pass (default 4)
+      --lookup <n>          without a draft, guess up to n tokens a pass from the text before:
+                            faster where a reply repeats it (default 12 for Qwen4 with every
+                            layer on Metal, else 0: none)
   -t, --threads <n>         CPU threads (default: one per logical core)
       --info               print model metadata and exit
       --embed <texts.txt>   print each line's embedding (mean of the final hidden states, CPU),
@@ -55,6 +58,7 @@ struct Args {
     fp4_acts: bool,
     draft: Option<String>,
     draft_tokens: usize,
+    lookup: Option<usize>,
     params: GenParams,
 }
 
@@ -76,6 +80,7 @@ fn parse_args() -> Result<Args, String> {
         fp4_acts: false,
         draft: None,
         draft_tokens: 4,
+        lookup: None,
         params: GenParams {
             max_tokens: 256,
             sampler: SamplerConfig::default(),
@@ -117,6 +122,7 @@ fn parse_args() -> Result<Args, String> {
             "--fp4-acts" => a.fp4_acts = true,
             "--draft" => a.draft = Some(it.next().ok_or("--draft needs a value")?),
             "--draft-tokens" => a.draft_tokens = num(&flag, it.next())?,
+            "--lookup" => a.lookup = Some(num(&flag, it.next())?),
             "-t" | "--threads" => rli_models::set_threads(num(&flag, it.next())?)?,
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
@@ -181,6 +187,9 @@ fn run(a: Args) -> Result<(), String> {
             .set_draft(d, a.draft_tokens)
             .map_err(|e| format!("--draft: {e}"))?;
     }
+    engine
+        .set_lookup(a.lookup.unwrap_or_else(|| engine.default_lookup()))
+        .map_err(|e| format!("--lookup: {e}"))?;
     if a.info {
         print_info(&engine);
         return Ok(());

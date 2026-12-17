@@ -16,7 +16,7 @@ use super::{
 };
 use crate::backend::BackendError;
 use crate::config::Qwen4 as Config4;
-use crate::model::qwen4::{CHECKPOINTS, HcMix, Mixer, Weights};
+use crate::model::qwen4::{HcMix, Mixer, Weights, replaced};
 use crate::model::{Ffn, Model, Weight, expert_strides};
 use rli_core::GgmlType;
 use rli_core::cuda::{
@@ -174,7 +174,8 @@ pub(super) struct State4 {
     /// Copies of the recurrent buffers at earlier positions, oldest first, each one buffer in
     /// VRAM holding them in `recurrent`'s order. Copied to the host, a checkpoint (61 reads of
     /// 63 MB on Qwen4-35B-A3B) left the GPU idle for 35 ms, a third of a 512-token prompt.
-    checkpoints: Vec<(usize, GpuBuf)>,
+    /// The flag says that it was taken before guesses.
+    checkpoints: Vec<(usize, bool, GpuBuf)>,
 }
 
 impl State4 {
@@ -185,25 +186,28 @@ impl State4 {
         delta.chain(&mut self.ple_tail)
     }
 
-    /// Copies the recurrent state at `done`, keeping the latest [`CHECKPOINTS`], as
-    /// `qwen4::State::checkpoint` does. The copies are queued on the device, after the pass.
-    pub(super) fn checkpoint(&mut self, gpu: &Gpu) {
-        if self.checkpoints.last().is_some_and(|c| c.0 == self.done) {
+    /// Copies the recurrent state at `done`, keeping those `qwen4::State::checkpoint` does. The
+    /// copies are queued on the device, after the pass.
+    pub(super) fn checkpoint(&mut self, gpu: &Gpu, pos: usize, guess: bool) {
+        if let Some(c) = self.checkpoints.iter_mut().find(|c| c.0 == pos) {
+            c.1 &= guess;
             return;
         }
-        // The oldest checkpoint's buffer takes the new one.
-        let mut slab = if self.checkpoints.len() == CHECKPOINTS {
-            self.checkpoints.remove(0).1
-        } else {
-            let len = self.recurrent().map(|b| b.len()).sum();
-            gpu.alloc(len)
+        assert_eq!(pos, self.done, "a checkpoint of another position's state");
+        // The buffer of the one replaced takes the new one.
+        let mut slab = match replaced(&mut self.checkpoints, |c| c.1, guess) {
+            Some((.., slab)) => slab,
+            None => {
+                let len = self.recurrent().map(|b| b.len()).sum();
+                gpu.alloc(len)
+            }
         };
         let mut at = 0;
         for b in self.recurrent() {
             gpu.copy(b, 0, &mut slab, at, b.len());
             at += b.len();
         }
-        self.checkpoints.push((self.done, slab));
+        self.checkpoints.push((self.done, guess, slab));
     }
 
     /// Goes back to the checkpoint at `pos` (or to the start), the one the CPU's state went
@@ -216,7 +220,7 @@ impl State4 {
         );
         self.checkpoints.retain(|c| c.0 <= pos);
         let saved = match self.checkpoints.pop() {
-            Some((at, saved)) if at == pos => Some((at, saved)),
+            Some(saved) if saved.0 == pos => Some(saved),
             None if pos == 0 => None,
             _ => panic!("no checkpoint of Qwen4's state on CUDA at {pos}"),
         };
@@ -224,7 +228,7 @@ impl State4 {
         for b in self.recurrent() {
             let n = b.len();
             match &saved {
-                Some((_, slab)) => gpu.copy(slab, at, b, 0, n),
+                Some((.., slab)) => gpu.copy(slab, at, b, 0, n),
                 None => gpu.write(b, &vec![0.0; n]),
             }
             at += n;

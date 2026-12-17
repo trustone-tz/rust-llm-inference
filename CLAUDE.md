@@ -65,7 +65,10 @@ Workspace crates (dependencies flow downward only):
   optional draft model: the draft guesses, `Model::forward_rows` gives the logits of every guess in
   one pass; at temperature 0 the guesses the model would have picked stand, above it each stands
   with probability min(1, p/q) and a rejection is redrawn from max(0, p - q) (`Sampler::verify`),
-  which keeps the model's distribution; the draft samples from its own seed stream). `metal.rs` / `cuda.rs` implement `Accelerator`, and
+  which keeps the model's distribution; the draft samples from its own seed stream; without a draft, `lookup.rs`
+  guesses what followed the text's last 8 tokens where they stood before, `--lookup`, default 12 for Qwen4 wholly on Metal: a
+  wrong guess goes back to a checkpoint taken before the pass, which the next one replaces, `replaced`; the GPU's
+  state goes back only at its next pass, so `Accelerator::checkpoint` is told the position). `metal.rs` / `cuda.rs` implement `Accelerator`, and
   `backend::attach` picks the one compiled in. `model/qwen4.rs` is Qwen4's
   CPU forward; its recurrent state can't be truncated, so `Session::truncate` goes back to a
   checkpoint of it (taken after each pass of several tokens and every 512 tokens; the last 4 kept)

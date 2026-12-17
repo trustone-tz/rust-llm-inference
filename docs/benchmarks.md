@@ -3,6 +3,35 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-17: Qwen4 replies on the Mac: guessing from the conversation (M4, 24 GB)
+
+`--lookup 12`: where the reply's last 8 tokens stood before, the 12 that followed them there are checked in one pass.
+Qwen4-35B-A3B Q4_K_M, `rli-server --ctx 65536`, one conversation of five turns, temperature 0, a fresh server each run and 2
+minutes of rest before it, in the order 12, off, 12, off; then, with guesses cut to 4 after a wrong one and doubled after
+right ones, 4-12, off, 4-12. Mean reply tok/s:
+
+| turn (tokens) | off, 2 runs | 12, 2 runs | guesses kept | 4-12, 2 runs |
+|---|---:|---:|---:|---:|
+| rewrite a file with more comments (300) | 19.1 | 19.3 | 18 of 24 | 18.9 |
+| write tests for it (250) | 19.3 | 18.3 | 25 of 96 | 18.4 |
+| question about a readme (200) | 19.0 | 17.6 | 4 of 36 | 18.2 |
+| short script (150) | 18.8 | 18.0 | 0 of 12 | 18.3 |
+| repeat the file with one rename (600) | 17.4 | **27.6** | 523 of 624 | 26.2 |
+| all | 18.3 | **21.2** | 570 of 792 | 21.0 |
+| conversation | 108.5 s | **95.5 s** | | 96.5 s |
+
+- The texts differ from the second turn on (each setting repeats its own): passes of several tokens and of one round differently.
+  Against the CPU with f32 activations, over 256 positions after 2950 tokens, KL mean (max) for code was 0.00120 (0.024) one
+  token at a time, 0.00120 (0.030) in passes of 5, 0.00124 (0.027) of 13; for prose 0.00186 (0.091), 0.00169 (0.044),
+  0.00146 (0.024). Passes of 1, 5 and 13 had the same top choice at all 512 positions, and another than the CPU's
+  at 7 and 3 of 256.
+- opencode fixed the bug in a small file in 3 of 3 runs: 70 s with an empty prompt cache, then 33 and 26 (58, 32 and 28 s before
+  guessing, in earlier runs).
+- CUDA has the same checkpoints, compiled but not run; guessing is off there unless asked for.
+- A pass takes 51 ms for one token, 95 for 2, 116 for 5, 180 for 12, 195 for 16 (depth 3000).
+- Simulated on an opencode session's replies (15177 tokens) with those times: x1.38 over all, edits x1.77, summaries x1.54, new files x1.25,
+  shell commands x1.24, prose x1.00.
+
 ## 2026-12-17: Qwen4 replies on the Mac: which experts stay in memory (M4, 24 GB)
 
 Qwen4-35B-A3B Q4_K_M, 6213 of 10240 experts in memory, `rli-server --ctx 65536`. One conversation of four turns

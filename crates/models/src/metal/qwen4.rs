@@ -12,7 +12,7 @@
 
 use super::{KV_INITIAL, Kv, Metal, Scratch, ffn, gpu_expert_strides, gpu_routes, mm};
 use crate::config::Qwen4 as Config4;
-use crate::model::qwen4::{CHECKPOINTS, HcMix, Mixer, Weights};
+use crate::model::qwen4::{HcMix, Mixer, Weights, replaced};
 use crate::model::{Ffn, Model, Weight};
 use crate::prompt_cache::{Reader, put_f32s};
 use rli_core::metal::{
@@ -152,8 +152,9 @@ pub(super) struct State4 {
     ple_tail: Option<GpuBuf>,
     /// Positions taken in.
     done: usize,
-    /// Copies of the recurrent buffers (`recurrent`'s order) at earlier positions, oldest first.
-    checkpoints: Vec<(usize, Vec<Vec<f32>>)>,
+    /// Copies of the recurrent buffers (`recurrent`'s order) at earlier positions, oldest first,
+    /// and whether each was taken before guesses.
+    checkpoints: Vec<(usize, bool, Vec<Vec<f32>>)>,
 }
 
 impl State4 {
@@ -164,18 +165,24 @@ impl State4 {
         delta.chain(&self.ple_tail)
     }
 
-    /// Copies the recurrent state at `done`, keeping the latest [`CHECKPOINTS`], as
-    /// `qwen4::State::checkpoint` does.
-    pub(super) fn checkpoint(&mut self) {
-        if self.checkpoints.last().is_some_and(|c| c.0 == self.done) {
+    /// Copies the recurrent state at `done`, keeping those `qwen4::State::checkpoint` does.
+    pub(super) fn checkpoint(&mut self, pos: usize, guess: bool) {
+        if let Some(c) = self.checkpoints.iter_mut().find(|c| c.0 == pos) {
+            c.1 &= guess;
             return;
         }
-        if self.checkpoints.len() == CHECKPOINTS {
-            self.checkpoints.remove(0);
+        assert_eq!(pos, self.done, "a checkpoint of another position's state");
+        // The one replaced lends its memory: 63 MB of fresh pages cost more than the copy.
+        let old = replaced(&mut self.checkpoints, |c| c.1, guess);
+        let mut copy = match old {
+            Some((.., copy)) => copy,
+            None => self.recurrent().map(|b| vec![0.0; b.len()]).collect(),
+        };
+        for (to, b) in copy.iter_mut().zip(self.recurrent()) {
+            // SAFETY: every pass waits for the GPU, so none is in flight between calls.
+            to.copy_from_slice(unsafe { b.as_slice() });
         }
-        // SAFETY: every pass waits for the GPU, so none is in flight between calls.
-        let copy = self.recurrent().map(|b| unsafe { b.as_slice() }.to_vec());
-        self.checkpoints.push((self.done, copy.collect()));
+        self.checkpoints.push((self.done, guess, copy));
     }
 
     /// Each indexed layer's keys for positions `at`, and for the blocks they complete.
@@ -226,7 +233,7 @@ impl State4 {
         self.recurrent()
             .try_for_each(|b| r.f32s(unsafe { b.as_mut_slice() }))?;
         self.done = pos;
-        self.checkpoint();
+        self.checkpoint(pos, false);
         Some(())
     }
 
@@ -240,7 +247,7 @@ impl State4 {
         );
         self.checkpoints.retain(|c| c.0 <= pos);
         let saved = match self.checkpoints.last() {
-            Some((at, saved)) if *at == pos => Some(saved.clone()),
+            Some((at, _, saved)) if *at == pos => Some(saved),
             None if pos == 0 => None,
             _ => panic!("no checkpoint of Qwen4's state on Metal at {pos}"),
         };

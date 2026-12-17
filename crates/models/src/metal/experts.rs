@@ -20,6 +20,8 @@ use std::time::Duration;
 
 /// Tokens after which a token's choice of an expert counts half.
 const HALF_LIFE: f64 = 2048.0;
+/// Passes of up to this many tokens are a reply's: one token, with any guessed after it.
+const REPLY_PASS: usize = 32;
 /// How many of a prompt's tokens a reply's counts as. A reply uses other experts than the prompt
 /// before it, whose thousands of tokens otherwise keep theirs in memory for most of the reply.
 const REPLY_WEIGHT: f64 = 16.0;
@@ -80,7 +82,7 @@ impl State {
     /// Counts `used`, as [`ExpertCache::hold`] takes it for a pass of `n` tokens, for expert
     /// `first + e` each. Every layer counts the same tokens, so a layer's share of them passes.
     fn count(&mut self, first: usize, used: impl Iterator<Item = (usize, usize)>, n: usize) {
-        let times = if n == 1 { REPLY_WEIGHT } else { 1.0 };
+        let times = if n <= REPLY_PASS { REPLY_WEIGHT } else { 1.0 };
         let tokens = times * n as f64 / self.asked.len() as f64;
         self.tokens += tokens;
         if self.tokens > 512.0 * HALF_LIFE {
@@ -521,8 +523,9 @@ mod tests {
         let mut st = cache.state();
         st.holds.truncate(4); // fewer slots than a layer's experts, so that some must go
         drop(st);
-        cache.hold(0, &[(0, 9), (1, 9), (2, 10), (3, 10)], 20);
-        cache.hold(0, &[(4, 1), (5, 1)], 1);
+        cache.hold(0, &[(0, 9), (1, 9), (2, 10), (3, 10)], 40);
+        // One token with 12 guesses, then one alone.
+        cache.hold(0, &[(4, 1), (5, 1)], 13);
         cache.hold(0, &[(0, 1), (1, 1)], 1);
         let held = cache.hold(0, &[(4, 1), (5, 1)], 1);
         assert_eq!(held.missing, [false, false]);

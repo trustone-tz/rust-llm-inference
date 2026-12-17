@@ -356,6 +356,8 @@ fn timings(out: &GenOutput) -> Value {
         "predicted_n": out.completion_tokens,
         "predicted_ms": out.decode_secs * 1000.0,
         "predicted_per_second": per_second(out.completion_tokens, out.decode_secs),
+        "draft_n": out.guessed,
+        "draft_n_accepted": out.guesses_kept,
     })
 }
 
@@ -766,6 +768,8 @@ mod tests {
             prompt_tokens: 1,
             prompt_evaluated: 1,
             completion_tokens: 1,
+            guessed: 0,
+            guesses_kept: 0,
             finish,
             prefill_secs: 0.0,
             decode_secs: 0.0,

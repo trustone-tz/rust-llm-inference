@@ -115,7 +115,10 @@ pub trait Accelerator: Send + Sync {
     /// Qwen4: keeps a copy of the recurrent state it has taken in, as the CPU's state does
     /// (`qwen4::State`). A later [`Accelerator::forward_streams`] that starts before what the
     /// state has taken in starts at such a checkpoint: the one the CPU's state went back to.
-    fn checkpoint(&self, _state: &mut (dyn Any + Send)) {}
+    /// `pos` is what the CPU's has taken in: less than this one's if it has just gone back, to a
+    /// checkpoint that is here too. With `guess` it is for a pass that may be taken back: the next
+    /// checkpoint replaces it.
+    fn checkpoint(&self, _state: &mut (dyn Any + Send), _pos: usize, _guess: bool) {}
     /// Whether the four methods below work, which the prompt cache needs.
     fn saves_state(&self) -> bool {
         false
@@ -1110,6 +1113,11 @@ impl Model {
         want_logits: bool,
     ) -> Option<Vec<f32>> {
         self.forward_rows(sess, tokens, usize::from(want_logits))
+    }
+
+    /// Whether an accelerator runs every layer.
+    pub(crate) fn all_accelerated(&self) -> bool {
+        (self.accel.as_ref()).is_some_and(|a| a.layers() == self.layers.len())
     }
 
     /// Most rows [`Model::forward_rows`] gives logits for in one pass.

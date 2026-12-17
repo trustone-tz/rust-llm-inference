@@ -1396,11 +1396,11 @@ impl Accelerator for Cuda {
         qwen4::forward(self, model, state, xs, ple, pos, logits)
     }
 
-    fn checkpoint(&self, state: &mut (dyn Any + Send)) {
+    fn checkpoint(&self, state: &mut (dyn Any + Send), pos: usize, guess: bool) {
         let st: &mut qwen4::State4 = state
             .downcast_mut()
             .expect("state created by this accelerator");
-        st.checkpoint(&self.gpu);
+        st.checkpoint(&self.gpu, pos, guess);
     }
 
     fn forward(

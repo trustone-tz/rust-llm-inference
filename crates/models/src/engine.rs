@@ -1,6 +1,7 @@
 //! Model + tokenizer + chat template, and the token generation loop shared by the CLI and server.
 
 use crate::chat::{self, ChatDefaults, ChatTemplate, Message, RenderOpts, Rendered};
+use crate::lookup::Lookup;
 use crate::model::{Model, Session};
 use crate::prompt_cache::PromptCache;
 use crate::sampler::{Dist, Sampler, SamplerConfig};
@@ -24,6 +25,7 @@ pub struct Engine {
     /// The vocabulary as bytes, for constrained tool calls; built on first use.
     token_table: OnceLock<TokenTable>,
     draft: Option<Draft>,
+    lookup: usize,
     /// Keeps evaluated prompts on disk, for sessions that start with the same tokens.
     pub prompt_cache: Option<PromptCache>,
 }
@@ -63,6 +65,9 @@ pub struct GenOutput {
     /// Prompt tokens actually evaluated (the rest were reused from the session's KV cache).
     pub prompt_evaluated: usize,
     pub completion_tokens: usize,
+    /// Tokens guessed ahead, by a draft or from the text before, and how many of them stood.
+    pub guessed: usize,
+    pub guesses_kept: usize,
     pub finish: Finish,
     pub prefill_secs: f64,
     pub decode_secs: f64,
@@ -73,6 +78,8 @@ pub struct GenOutput {
 const MIN_DRAFT_RATE: f32 = 0.6;
 /// Most passes it goes without the draft while the draft keeps missing.
 const MAX_DRAFT_PAUSE: usize = 16;
+/// See [`Engine::default_lookup`].
+const LOOKUP_TOKENS: usize = 12;
 
 /// End-of-turn markers used by common chat formats, in addition to the declared EOS/EOT.
 const STOP_TOKENS: [&str; 6] = [
@@ -145,6 +152,7 @@ impl Engine {
             stop,
             token_table: OnceLock::new(),
             draft: None,
+            lookup: 0,
             prompt_cache: None,
         })
     }
@@ -176,6 +184,29 @@ impl Engine {
             tokens,
         });
         Ok(())
+    }
+
+    /// Guesses up to `tokens` tokens a pass from the text before them ([`Lookup`]), where no
+    /// draft model does; 0 for none. Replies are then as [`Engine::set_draft`] has them.
+    pub fn set_lookup(&mut self, tokens: usize) -> std::result::Result<(), String> {
+        if tokens > 0 && self.model.logit_rows() < 2 {
+            return Err("this backend can't check guessed tokens in one pass".into());
+        }
+        self.lookup = tokens;
+        Ok(())
+    }
+
+    /// What to give [`Engine::set_lookup`] unless told otherwise: 12 for Qwen4 with every layer on
+    /// Metal, the only place it has been measured (replies that repeat a file 1.6x as fast, new text
+    /// up to 7% slower), else 0.
+    pub fn default_lookup(&self) -> usize {
+        let m = &self.model;
+        let metal = cfg!(all(feature = "metal", target_os = "macos"));
+        if metal && m.all_accelerated() && m.cfg.qwen4.is_some() {
+            LOOKUP_TOKENS
+        } else {
+            0
+        }
     }
 
     pub fn new_session(&self, max_ctx: usize) -> Session {
@@ -323,6 +354,8 @@ impl Engine {
                 prompt_tokens: prompt.len(),
                 prompt_evaluated: 0,
                 completion_tokens: 0,
+                guessed: 0,
+                guesses_kept: 0,
                 finish: if cancelled {
                     Finish::Cancelled
                 } else {
@@ -354,6 +387,8 @@ impl Engine {
             prompt_tokens: prompt.len(),
             prompt_evaluated: prompt.len() - from,
             completion_tokens: 0,
+            guessed: 0,
+            guesses_kept: 0,
             finish: Finish::Length,
             prefill_secs: 0.0,
             decode_secs: 0.0,
@@ -394,6 +429,7 @@ impl Engine {
         let mut stops = StopMatcher::new(&params.stop);
         let mut stopped = false;
         let mut draft_sess = self.draft.as_ref().and(sess.draft.take());
+        let mut lookup = (self.lookup > 0).then(Lookup::default);
         // Above temperature 0 the draft samples its guesses, from a stream of its own, and the
         // target keeps or replaces each by speculative sampling (`Sampler::verify`), so what is
         // written is distributed as without a draft. At 0 it guesses argmax, kept if the
@@ -454,14 +490,20 @@ impl Engine {
             let room = room + 1 - batch.len();
             let drafting = pause == 0;
             pause = pause.saturating_sub(1);
-            let (drafts, dists) = match draft_sess.as_deref_mut() {
-                Some(ds) if room > 0 && drafting => {
+            let (drafts, dists) = match (draft_sess.as_deref_mut(), &mut lookup) {
+                (Some(ds), _) if room > 0 && drafting => {
                     if let (Some(dc), Some(c)) = (&mut draft_constraint, &constraint) {
                         dc.follow(c);
                     }
                     let dc = draft_constraint.as_mut();
                     let ds_sampler = sampling.then_some(&mut draft_sampler);
                     self.propose(ds, dc, ds_sampler, &sess.tokens, &batch, room)
+                }
+                (None, Some(l)) if room > 0 => {
+                    let found = l.guess(&sess.tokens, &batch, self.lookup.min(room));
+                    let found = found.iter().take_while(|&&t| !self.is_stop(t));
+                    // As drawn from a draft that is sure of each.
+                    found.map(|&t| ((t, true), vec![(t, 1.0)])).unzip()
                 }
                 _ => (Vec::new(), Vec::new()),
             };
@@ -513,7 +555,7 @@ impl Engine {
                 }
                 kept += 1;
             }
-            if !drafts.is_empty() {
+            if draft_sess.is_some() && !drafts.is_empty() {
                 // Of the guesses checked: those that stood, and the one that didn't.
                 rate = (rate + hits as f32 / (hits + usize::from(missed)) as f32) / 2.0;
                 if rate < MIN_DRAFT_RATE {
@@ -523,6 +565,8 @@ impl Engine {
                     backoff = 1;
                 }
             }
+            out.guessed += drafts.len();
+            out.guesses_kept += kept - batch.len();
             sess.truncate(base + kept, kv_dim);
             logits = if drafts.is_empty() {
                 rows

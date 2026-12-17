@@ -35,7 +35,7 @@ const CHECKPOINT_EVERY: usize = 512;
 pub(super) const CPU_CHUNK: usize = 512;
 /// Checkpoints a session keeps, the latest ones (each a copy of every DeltaNet layer's state:
 /// 63 MB for Qwen4-35B-A3B).
-pub(crate) const CHECKPOINTS: usize = 4;
+const CHECKPOINTS: usize = 4;
 
 /// A hyper-connection: the streams' norm, the low-rank map down (its last `hc` rows, where it
 /// has them, are each stream's output weight) and back up to a weight per stream and value.
@@ -127,6 +127,7 @@ struct IndexState {
 #[derive(Clone)]
 struct Checkpoint {
     pos: usize,
+    guess: bool,
     delta: Vec<DeltaState>,
     ple_tail: Vec<f32>,
 }
@@ -145,10 +146,23 @@ pub(crate) struct State {
     ratios: Vec<usize>,
 }
 
+/// Takes out of `checkpoints` the one that a new one replaces: the last pass of guesses' (there
+/// is one at most, beside the [`CHECKPOINTS`] others), or else the oldest of a full list.
+pub(crate) fn replaced<T>(
+    checkpoints: &mut Vec<T>,
+    is_guess: impl Fn(&T) -> bool,
+    guess: bool,
+) -> Option<T> {
+    let old = checkpoints.iter().position(is_guess);
+    let full = !guess && checkpoints.len() == CHECKPOINTS;
+    old.or(full.then_some(0)).map(|i| checkpoints.remove(i))
+}
+
 impl State {
     fn zero(&self) -> Checkpoint {
         Checkpoint {
             pos: 0,
+            guess: false,
             delta: self
                 .delta
                 .iter()
@@ -238,22 +252,29 @@ impl State {
         }
         r.f32s(&mut self.ple_tail)?;
         self.done = pos;
-        self.checkpoint();
+        self.checkpoint(false);
         Some(())
     }
 
-    fn checkpoint(&mut self) {
-        if self.checkpoints.last().is_some_and(|c| c.pos == self.done) {
+    /// As [`crate::model::Accelerator::checkpoint`].
+    fn checkpoint(&mut self, guess: bool) {
+        if let Some(c) = self.checkpoints.last_mut().filter(|c| c.pos == self.done) {
+            c.guess &= guess;
             return;
         }
-        if self.checkpoints.len() == CHECKPOINTS {
-            self.checkpoints.remove(0);
-        }
+        replaced(&mut self.checkpoints, |c| c.guess, guess);
         self.checkpoints.push(Checkpoint {
             pos: self.done,
+            guess,
             delta: self.delta.clone(),
             ple_tail: self.ple_tail.clone(),
         });
+    }
+
+    /// Whether `pos` is [`CHECKPOINT_EVERY`] positions past the last checkpoint that stays.
+    fn due(&self, pos: usize) -> bool {
+        let last = self.checkpoints.iter().rfind(|c| !c.guess);
+        last.map_or(0, |c| c.pos) + CHECKPOINT_EVERY <= pos
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -488,6 +509,8 @@ impl Model {
     }
 
     /// [`Model::forward_rows`] for Qwen4: the tokens the state has yet to take in, then these.
+    /// With the logits of several rows asked for, the last ones are guesses that may be
+    /// truncated, so a checkpoint is taken before them, not after.
     pub(super) fn qwen4_forward(
         &self,
         sess: &mut Session,
@@ -502,6 +525,15 @@ impl Model {
         let wide = q.hc * d;
         let st = sess.rec.as_deref_mut().expect("a Qwen4 session");
         let start = st.done;
+        let guess = rows > 1;
+        // (Going back to the start needs none.)
+        if guess && start > 0 {
+            let keep = st.due(start);
+            st.checkpoint(!keep);
+            if let (Some(a), Some(state)) = (&self.accel, sess.accel.as_mut()) {
+                a.checkpoint(state.as_mut(), start, !keep);
+            }
+        }
         let mut ids = sess.tokens[start..].to_vec();
         ids.extend_from_slice(tokens);
         // The tokens before `start` that an n-gram at `start` reads.
@@ -547,12 +579,10 @@ impl Model {
             last.extend_from_slice(&x[(m - tail) * wide..]);
         }
         st.done = start + n;
-        if tokens.len() > 1
-            || st.checkpoints.last().map_or(0, |c| c.pos) + CHECKPOINT_EVERY <= st.done
-        {
-            st.checkpoint();
+        if !guess && (tokens.len() > 1 || st.due(st.done)) {
+            st.checkpoint(false);
             if let (Some(a), Some(state)) = (&self.accel, sess.accel.as_mut()) {
-                a.checkpoint(state.as_mut());
+                a.checkpoint(state.as_mut(), st.done, false);
             }
         }
         sess.tokens.extend_from_slice(tokens);

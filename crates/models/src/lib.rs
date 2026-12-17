@@ -3,6 +3,7 @@
 pub mod chat;
 pub mod config;
 pub mod engine;
+mod lookup;
 pub mod model;
 pub mod prompt_cache;
 pub mod sampler;
