@@ -31,8 +31,14 @@ Decode, untouched: 21.3 (`--tg 256`).
   opencode 58 s with nothing stored, then 32 and 28. Magnitude wasn't run again: 276-373, 21.3-23.9, 42-44 s and
   26 s below.
 - Logits: the same to the bit with 400 and 6213 experts in memory over 3 passes. `--precise` against the code
-  before: 0.0008 at 4000 characters of prompt and 0.002 at 7500. **Open:** Metal and the CPU under `--precise` are 0.18 and
+  before: 0.0008 at 4000 characters of prompt and 0.002 at 7500. Metal and the CPU under `--precise` are 0.18 and
   0.83 apart there, before this change as after (1.6e-4 at 1500 characters); the top token is the same.
+- That drift is rounding at a tie between experts. With every router's output logged (7500 characters,
+  1956 tokens), the two agree to ~1e-5 up to position 898, where layer 6's 8th and 9th experts are 4e-6 apart and each
+  side takes another one; from there it spreads through the recurrent state. No choice that differed had a margin
+  above twice the difference in its scores. The CPU against itself, its embeddings nudged by a relative 2e-5: three of
+  four runs (1e-5, -1e-5, 2e-5) kept that choice and ended within 5e-5, the fourth (-2e-5) flipped it and ended 0.71 away.
+  Metal agrees with that fourth run until the next tie (position 1066, 2e-6 apart).
 
 ## 2026-12-17: streaming experts to the GPU (M4, 24 GB)
 

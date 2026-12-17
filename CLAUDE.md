@@ -280,6 +280,9 @@ Design points that span files:
   f32 by ~0.1–0.6 but top-1 matches. `Model.precise` (the `--precise` flag in `dump_logits`)
   keeps f32 activations and matches the NumPy reference to ≤4e-5 on the CPU and ≤1.1e-4 with Metal
   batched prompts (the matrix units accumulate in a different order); tests that compare logits use it.
+  Not for an MoE model on a long prompt: two experts tied to within rounding send the CPU and Metal
+  different ways (Qwen4-35B-A3B: 1.6e-4 at 344 tokens, 0.83 at 1956; the CPU with its input nudged by 2e-5
+  ends 0.71 from itself), so compare those on short prompts, or by the first expert choice that differs and its margin.
   The f16 KV caches (Metal and CPU) move logits by up to ~0.015 against f32 on real models
   (top-1 unchanged). Int8 activations also amplify float rounding: a tiny difference flips a value
   across a `round()` boundary and cascades through the layers, so NEON, AVX2 and portable kernels
