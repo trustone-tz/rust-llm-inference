@@ -55,6 +55,20 @@ impl App {
     fn session(&self) -> MutexGuard<'_, Session> {
         self.session.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// Fills memory with what requests may need, a little at a time between them: the first
+    /// prompt would read it all itself (4 s on a Mac that Qwen4-35B-A3B doesn't fit on).
+    pub fn warm(&self) {
+        loop {
+            let session = self.session();
+            if !self.engine.model.warm() {
+                return;
+            }
+            drop(session);
+            // Else this thread could take the lock again before a request that waits for it.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
 }
 
 const CHAT_PAGE: &str = include_str!("chat.html");

@@ -94,14 +94,16 @@ kernel void moe_topk_held(device const float* logits [[buffer(0)]],
     }
 }
 
-// Does nothing for as long as a pass lasts (number `seq`; `ended` is the last one to have ended):
-// a pass that waits for the CPU at each layer leaves the GPU idle in between, for which the
-// system slows it down to less than half its speed. One thread at work keeps it up.
+// Does nothing until `ended` reaches its number, `seq`, while the GPU would be idle: a pass that
+// waits for the CPU at each layer leaves it so many times, for which the system slows it down to
+// less than half its speed.
+constant uint AWAKE = 1u << 18;  // some 60 ms on an M4
+
 kernel void stay_awake(SYSTEM const uint* ended [[buffer(0)]], constant uint& seq [[buffer(1)]],
                        device uint* spins [[buffer(2)]]) {
     uint spin = 0;
-    for (; spin < PATIENCE && int(ended[0] - seq) < 0; spin++) system_fence();
-    spins[0] = spin;  // so that the loop isn't compiled away
+    for (; spin < AWAKE && int(ended[0] - seq) < 0; spin++) system_fence();
+    spins[0] = spin;  // so that the loop isn't compiled away, and for the test
 }
 
 struct LandParams { ulong base; ulong stride; };

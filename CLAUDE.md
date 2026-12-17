@@ -79,7 +79,14 @@ Workspace crates (dependencies flow downward only):
   `Engine::generate` asks it with what it can reuse, at most all but the last token (a checkpoint at a
   repeated prompt's very end is no use), cuts prompt slices at block ends to store them, and loads a longer stored
   beginning than the session holds. An `Accelerator` opts in with `saves_state` (Metal does,
-  CUDA doesn't); new per-session state must be added to these methods.
+  CUDA doesn't); new per-session state must be added to these methods. What a prompt leaves after its last
+  full pass (up to 512 tokens, `PROMPT_REST`) goes into that pass, which keeps the state it had at the block's
+  end on the way (`Model::forward_marked`, the `mark` of `forward_streams`; Qwen4 wholly on Metal): 46 tokens
+  alone took 0.7 s. It also keeps how much each expert was used (`Accelerator::usage`), by which the
+  server fills empty expert slots between requests after a start (`App::warm`, `ExpertCache::fill`).
+  Qwen4's n-gram table is 11.5 GB read a 72-byte row here and there, 12-16 a token: `Gguf::scattered`
+  (`MADV_RANDOM`) keeps the system from reading the pages around each (1024 tokens 440 -> 160 ms), and
+  `Model::touch` has threads read the next pass's rows during this one.
 - **rli** (`crates/cli`) and **rli-server** (`crates/server`): thin binaries. The server is
   std-only HTTP (one thread per connection, `Connection: close`) with one shared session behind a
   mutex held only during generation. A client disconnect or a 30 s write stall cancels generation;
@@ -111,7 +118,8 @@ Design points that span files:
   holds; whole 64-token tiles, then the smallest that fits the rest), 64 columns a step, each
   thread decoding 32 weights into registers before the barrier. Tiles are half precision with
   f32 sums for quantized weights (logits within ~0.01 of f32 tiles), f32 for F32/F16 weights
-  and under `precise`. A rest of up to 24 tokens (`MATMUL_FEW_TOKENS`; 16 for half Q4_K and
+  and under `precise`, in tiles of 32 tokens at most (the f32 one of 64 ran 5x slower: 2.7 ms for Qwen4's
+  router over 1024 tokens, 0.54 in tiles of 32). A matrix of up to 16 rows, or a rest of up to 24 tokens (`MATMUL_FEW_TOKENS`; 16 for half Q4_K and
   Q6_K, whose 32-token tile is ahead on Mistral-7B from 17) takes `matmul_few_*` instead,
   llama.cpp's layout for few tokens: 16 rows by 8, 16 or 24 tokens, nothing staged in threadgroup
   memory (each lane puts the 16 weights it decodes into the matrix through its own two elements),
@@ -254,7 +262,7 @@ Design points that span files:
   its own rows with no barrier between experts (a wait per expert halved the speed), one
   SwiGLU, every down, and `moe_combine_rows` adds each token's k outputs, weighted. A shared
   expert runs over all rows with a per-token sigmoid gate (`scatter_axpy`). That scratch is a
-  row per token and chosen expert (92 MB for 512 tokens of Qwen3-30B-A3B), so the batch
+  row per token and chosen expert (59 MB for 512 tokens of Qwen3-30B-A3B; the experts' inputs and outputs share `tmp`), so the batch
   scratch is sized for the longest chunk seen, not for 512: on a model that barely fits,
   Metal fails a command buffer with "Insufficient Memory" when its buffers can't all be
   wired, and a few tens of MB decide it. Check `/usr/bin/time -l` (peak memory footprint)
@@ -279,10 +287,14 @@ Design points that span files:
   is served** (`gpu_tokens(pass)`): a batch whose last layer computes one row must not take the
   waiting path, as nobody answers it. **A pass with a sync a layer leaves the GPU idle in between, and macOS then
   slows it to less than half its speed** (passes of 13 tokens back to back: 110 ms of GPU time, then 200-430), so
-  `Gpu::keep_awake` runs a thread that only spins (`stay_awake`) beside every streamed pass of several tokens. A benchmark that
-  decodes between such passes doesn't show it. Results don't depend on the cache's size, bit for bit. Prompt passes are 1024 tokens for Qwen4
+  `Gpu::keep_awake` runs a thread that only spins (`stay_awake`) from each wait until the next command buffer is
+  submitted. **Only in the gap**: one that spun for the whole pass held up that pass's own work for 7.5 s,
+  until it gave up, whenever the GPU had been idle for 2 s or more before, as before every first request of an agent.
+  A benchmark of passes back to back, or one that decodes between them, shows neither. Results don't depend on the cache's size, bit for bit. Prompt passes are 1024 tokens for Qwen4
   (`STREAM_SLICE`), since each pass reads an expert again. The slots are memory macOS can't take back,
-  so the margin is the user's other programs.
+  so the margin is the user's other programs. `core/src/metal/resident.rs` asks for the weights every 0.5 s
+  for 3 minutes after the last use: otherwise macOS takes them from the GPU and a 1000-token prompt after 20 s
+  of rest took 4.9-6.7 s instead of 4.3.
 - **Accuracy.** The fast CPU path quantizes activations to int8 (Q8 blocks): logits differ from
   f32 by ~0.1–0.6 but top-1 matches. `Model.precise` (the `--precise` flag in `dump_logits`)
   keeps f32 activations and matches the NumPy reference to ≤4e-5 on the CPU and ≤1.1e-4 with Metal

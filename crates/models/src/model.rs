@@ -65,6 +65,17 @@ pub trait Accelerator: Send + Sync {
     fn prompt_slice(&self) -> usize {
         PROMPT_SLICE
     }
+    /// Gets some of what later passes may need into memory, in well under a second; false when
+    /// there is nothing to get. Not to be called while a pass runs.
+    fn warm(&self, _model: &Model) -> bool {
+        false
+    }
+    /// How much each part of the model that [`Accelerator::warm`] may get is used, for
+    /// [`Accelerator::set_usage`] in a later process; empty if there are none.
+    fn usage(&self) -> Vec<f32> {
+        Vec::new()
+    }
+    fn set_usage(&self, _usage: &[f32]) {}
     /// Per-session state, e.g. the KV cache of the accelerated layers.
     fn new_state(&self, max_ctx: usize) -> Box<dyn Any + Send>;
     /// Most tokens of one [`Accelerator::forward_batch`] pass it fills logits for (when it
@@ -100,7 +111,9 @@ pub trait Accelerator: Send + Sync {
     /// their embeddings, `xs` (`n_embd` a token), and whose n-gram embedding layer reads
     /// `ple`, each token's table rows ([`Model::ple_emb`]). When it returns false (layers are
     /// left to the CPU), `xs` holds the streams (`hc * n_embd` a token). Only backends that
-    /// attach to Qwen4 implement it.
+    /// attach to Qwen4 implement it. The state after the first `mark` tokens is kept as by
+    /// [`Accelerator::checkpoint`], which only those that save their state can do.
+    #[allow(clippy::too_many_arguments)]
     fn forward_streams(
         &self,
         _model: &Model,
@@ -109,6 +122,7 @@ pub trait Accelerator: Send + Sync {
         _ple: Option<&[f32]>,
         _pos: usize,
         _logits: Option<&mut [f32]>,
+        _mark: Option<usize>,
     ) -> bool {
         unreachable!("{} does not run Qwen4", self.name())
     }
@@ -137,8 +151,8 @@ pub trait Accelerator: Send + Sync {
     ) -> Option<()> {
         None
     }
-    /// As `save_rows`, for what isn't kept by position.
-    fn save_recurrent(&self, _: &(dyn Any + Send), _out: &mut Vec<u8>) {}
+    /// As `save_rows`, for what isn't kept by position, as it was at `_at`: the end or a checkpoint.
+    fn save_recurrent(&self, _: &(dyn Any + Send), _at: usize, _out: &mut Vec<u8>) {}
     /// Takes back what `save_recurrent` wrote at position `pos`, and checkpoints it.
     fn load_recurrent(
         &self,
@@ -898,13 +912,13 @@ impl Model {
     }
 
     /// A recurrent state (Qwen4's) as it is now; empty for other models.
-    pub(crate) fn save_recurrent(&self, sess: &Session) -> Vec<u8> {
+    pub(crate) fn save_recurrent(&self, sess: &Session, at: usize) -> Vec<u8> {
         let mut out = Vec::new();
         if let Some(r) = &sess.rec {
             r.save_recurrent(&mut out);
         }
         if let (Some(a), Some(s)) = (&self.accel, &sess.accel) {
-            a.save_recurrent(s.as_ref(), &mut out);
+            a.save_recurrent(s.as_ref(), at, &mut out);
         }
         out
     }
@@ -1115,6 +1129,22 @@ impl Model {
         self.forward_rows(sess, tokens, usize::from(want_logits))
     }
 
+    /// [`Accelerator::usage`].
+    pub(crate) fn usage(&self) -> Vec<f32> {
+        self.accel.as_ref().map_or(Vec::new(), |a| a.usage())
+    }
+
+    pub(crate) fn set_usage(&self, usage: &[f32]) {
+        if let Some(a) = &self.accel {
+            a.set_usage(usage);
+        }
+    }
+
+    /// [`Accelerator::warm`], for a server to call between requests.
+    pub fn warm(&self) -> bool {
+        self.accel.as_ref().is_some_and(|a| a.warm(self))
+    }
+
     /// Whether an accelerator runs every layer (Qwen4's aren't in `self.layers`, hence `n_layer`).
     pub(crate) fn all_accelerated(&self) -> bool {
         (self.accel.as_ref()).is_some_and(|a| a.layers() == self.cfg.n_layer)
@@ -1136,13 +1166,36 @@ impl Model {
         tokens: &[u32],
         rows: usize,
     ) -> Option<Vec<f32>> {
+        self.forward_marked(sess, tokens, rows, None)
+    }
+
+    /// Gets what the CPU reads for the tokens `at` of a prompt into memory, while a pass runs.
+    pub(crate) fn touch(&self, prompt: &[u32], at: Range<usize>) {
+        self.ple_touch(prompt, at);
+    }
+
+    /// Whether a pass can have a mark: an accelerator runs all of a Qwen4 and saves its state.
+    pub(crate) fn marks(&self) -> bool {
+        self.qwen4.is_some() && self.all_accelerated() && self.saves_state()
+    }
+
+    /// [`Model::forward_rows`], after which the state can also go back to, or be saved as it was
+    /// after, the first `mark` tokens (only where [`Model::marks`]).
+    pub(crate) fn forward_marked(
+        &self,
+        sess: &mut Session,
+        tokens: &[u32],
+        rows: usize,
+        mark: Option<usize>,
+    ) -> Option<Vec<f32>> {
         assert!(rows <= tokens.len() && rows <= self.logit_rows());
+        assert!(mark.is_none_or(|m| self.marks() && (1..tokens.len()).contains(&m)));
         // A pass that runs wholly on the accelerator has nothing for the pool to do, and
         // handing it over costs a thread wake-up per token.
         if self.all_accelerated() {
-            return self.forward_batch_in_pool(sess, tokens, rows);
+            return self.forward_batch_in_pool(sess, tokens, rows, mark);
         }
-        crate::pool().install(|| self.forward_batch_in_pool(sess, tokens, rows))
+        crate::pool().install(|| self.forward_batch_in_pool(sess, tokens, rows, None))
     }
 
     fn forward_batch_in_pool(
@@ -1150,9 +1203,10 @@ impl Model {
         sess: &mut Session,
         tokens: &[u32],
         rows: usize,
+        mark: Option<usize>,
     ) -> Option<Vec<f32>> {
         if self.qwen4.is_some() {
-            return self.qwen4_forward(sess, tokens, rows);
+            return self.qwen4_forward(sess, tokens, rows, mark);
         }
         let want_logits = rows > 0;
         let n_embd = self.cfg.n_embd;
@@ -1708,8 +1762,10 @@ pub(crate) fn route(
         }
     }
     let mut order: Vec<usize> = (0..p.len()).collect();
-    order.sort_unstable_by(|&a, &b| rank[b].total_cmp(&rank[a]));
-    let top = &order[..c.n_expert_used];
+    let best = |&a: &usize, &b: &usize| rank[b].total_cmp(&rank[a]);
+    order.select_nth_unstable_by(c.n_expert_used - 1, best);
+    let top = &mut order[..c.n_expert_used];
+    top.sort_unstable_by(best);
     let norm = if c.norm_topk {
         top.iter().map(|&e| p[e]).sum::<f32>()
     } else {

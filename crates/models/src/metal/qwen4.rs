@@ -157,6 +157,27 @@ pub(super) struct State4 {
     checkpoints: Vec<(usize, bool, Vec<Vec<f32>>)>,
 }
 
+/// Adds a copy of `state`, as it is at `pos`, in place of the checkpoint it [`replaced`].
+fn add_checkpoint<'a>(
+    checkpoints: &mut Vec<(usize, bool, Vec<Vec<f32>>)>,
+    pos: usize,
+    guess: bool,
+    state: impl Iterator<Item = &'a GpuBuf>,
+) {
+    // The one replaced lends its memory: 63 MB of fresh pages cost more than the copy.
+    let old = replaced(checkpoints, |c| c.1, guess);
+    let mut copy = old.map_or(Vec::new(), |(.., copy)| copy);
+    for (i, b) in state.enumerate() {
+        // SAFETY: every pass waits for the GPU, so none is in flight between calls.
+        let b = unsafe { b.as_slice() };
+        match copy.get_mut(i) {
+            Some(to) => to.copy_from_slice(b),
+            None => copy.push(b.to_vec()),
+        }
+    }
+    checkpoints.push((pos, guess, copy));
+}
+
 impl State4 {
     /// The buffers a checkpoint copies: each DeltaNet layer's state and conv tail, and the
     /// n-gram conv's tail.
@@ -172,17 +193,9 @@ impl State4 {
             return;
         }
         assert_eq!(pos, self.done, "a checkpoint of another position's state");
-        // The one replaced lends its memory: 63 MB of fresh pages cost more than the copy.
-        let old = replaced(&mut self.checkpoints, |c| c.1, guess);
-        let mut copy = match old {
-            Some((.., copy)) => copy,
-            None => self.recurrent().map(|b| vec![0.0; b.len()]).collect(),
-        };
-        for (to, b) in copy.iter_mut().zip(self.recurrent()) {
-            // SAFETY: every pass waits for the GPU, so none is in flight between calls.
-            to.copy_from_slice(unsafe { b.as_slice() });
-        }
-        self.checkpoints.push((self.done, guess, copy));
+        let mut kept = std::mem::take(&mut self.checkpoints);
+        add_checkpoint(&mut kept, pos, guess, self.recurrent());
+        self.checkpoints = kept;
     }
 
     /// Each indexed layer's keys for positions `at`, and for the blocks they complete.
@@ -222,7 +235,13 @@ impl State4 {
         self.index_rows(q, at).try_for_each(|v| r.f32s(v))
     }
 
-    pub(super) fn save_recurrent(&self, out: &mut Vec<u8>) {
+    /// The state at `at`: the end, or a checkpoint.
+    pub(super) fn save_recurrent(&self, at: usize, out: &mut Vec<u8>) {
+        if at != self.done {
+            let c = self.checkpoints.iter().find(|c| c.0 == at);
+            let (.., copy) = c.expect("a checkpoint there");
+            return copy.iter().for_each(|b| put_f32s(out, b));
+        }
         // SAFETY: as in `checkpoint`.
         self.recurrent()
             .for_each(|b| put_f32s(out, unsafe { b.as_slice() }));
@@ -399,6 +418,7 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Q4Gpu {
 }
 
 /// [`crate::model::Accelerator::forward_streams`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn forward(
     m: &Metal,
     model: &Model,
@@ -407,6 +427,7 @@ pub(super) fn forward(
     ple: Option<&[f32]>,
     pos: usize,
     logits: Option<&mut [f32]>,
+    mark: Option<usize>,
 ) -> bool {
     let q4 = m.q4.as_ref().expect("Qwen4 offload");
     let st: &mut State4 = state
@@ -438,6 +459,7 @@ pub(super) fn forward(
             .as_ref()
             .map_or((0, 0), |(s, _)| (s.cap, s.logit_rows));
         let (cap, vocab) = (n.max(cap), if m.covers_all { vocab } else { 0 });
+        *guard = None; // its memory first
         let s = Scratch::new(&m.gpu, c, m.max_ff, vocab, cap, rows.max(1).max(have));
         *guard = Some((s, Bufs::new(&m.gpu, model, q, cap)));
     }
@@ -455,8 +477,20 @@ pub(super) fn forward(
             bf.emb.as_mut_slice()[..e.len()].copy_from_slice(e);
         }
     }
-    m.reading_ahead(model, n, || run(m, q4, model, st, s, bf, n, pos, rows));
+    // The recurrent state as it is after `mark` tokens, for as long as it isn't copied.
+    let mid: Option<(usize, Vec<GpuBuf>)> =
+        mark.map(|k| (k, st.recurrent().map(|b| m.gpu.alloc(b.len())).collect()));
+    m.reading_ahead(model, n, || {
+        run(m, q4, model, st, s, bf, n, pos, rows, mid.as_ref());
+    });
+    if let Some((k, mid)) = &mid {
+        add_checkpoint(&mut st.checkpoints, pos + k, false, mid.iter());
+    }
     st.done = pos + n;
+    // With every layer here nothing reads the streams of rows without logits.
+    if m.covers_all && rows == 0 {
+        return true;
+    }
     // SAFETY: `run` waited for the GPU.
     unsafe {
         if let Some(out) = logits {
@@ -504,6 +538,7 @@ fn run(
     n: usize,
     pos: usize,
     rows: usize,
+    mid: Option<&(usize, Vec<GpuBuf>)>,
 ) {
     let c = &model.cfg;
     let q = c.qwen4.as_ref().expect("Qwen4 config");
@@ -513,6 +548,21 @@ fn run(
     let (x, xb, out) = (At(&bf.x, 0), At(&s.xb, 0), At(&bf.out, 0));
     let mut b = m.gpu.batch();
     b.half = m.kv_half;
+    // A recurrent kernel's tokens, as (first, count): in two parts where the state between is kept.
+    let parts = match mid {
+        Some((k, _)) => vec![(0, *k), (*k, n - k)],
+        None => vec![(0, n)],
+    };
+    // Keeps the state `from`, the `i`th of `State4::recurrent`, after the first part.
+    let keep = |b: &mut Batch<'_>, from: &GpuBuf, i: usize, first: usize| {
+        if let Some((_, mid)) = mid.filter(|_| first == 0) {
+            let len = from.len();
+            let (row, head, off) = (len, len, 0);
+            let whole = || Heads { row, head, off };
+            b.copy_heads(At(from, 0), whole(), At(&mid[i], 0), whole(), 1, 1, len);
+        }
+    };
+    let mut recurrent = 0;
     for (l, (layer, g)) in w.layers.iter().zip(&q4.layers).enumerate() {
         if l == 1 && n == 1 {
             b.start(); // a token's first layer runs while the others are queued
@@ -529,9 +579,11 @@ fn run(
             b.ple_gate(key, xn, val, gated, n * q.hc, d, q.hc);
             b.rmsnorm_periodic(gated, normed, &gp.norm_conv, n * q.hc, d, q.hc, eps);
             let tail = st.ple_tail.as_ref().expect("n-gram conv tail");
-            b.conv_silu(
-                normed, wide, key, tail, &gp.conv, n, wide, pc.conv, pc.ngram,
-            );
+            for &(at, n) in &parts {
+                let (x, y) = (At(&bf.b, at * wide), At(&bf.a, at * wide));
+                b.conv_silu(x, wide, y, tail, &gp.conv, n, wide, pc.conv, pc.ngram);
+                keep(&mut b, tail, 2 * st.delta.iter().flatten().count(), at);
+            }
             b.add(x, gated, n * wide);
             b.add(x, key, n * wide);
         }
@@ -550,16 +602,24 @@ fn run(
                 let (dk, n_k, n_v) = (q.dk, q.n_k, q.n_v);
                 let vd = dk * n_v;
                 let ch = 2 * dk * n_k + vd;
-                let (qkvz, qkv, o, ba) = (At(&bf.a, 0), At(&bf.b, 0), At(&bf.c, 0), At(&bf.ba, 0));
+                let (qkvz, o, ba) = (At(&bf.a, 0), At(&bf.c, 0), At(&bf.ba, 0));
                 let (sm, tail) = st.delta[l].as_ref().expect("DeltaNet state");
                 mm(&mut b, &dl.qkvz, xb, qkvz, n);
                 b.free = true;
                 mm(&mut b, &dl.ba, xb, ba, n);
                 b.free = false;
-                b.conv_silu(qkvz, ch + vd, qkv, tail, conv, n, ch, q.conv, 1);
                 let shape = DeltaShape { dk, n_k, n_v, eps };
-                let z = At(&bf.a, ch);
-                b.delta_net(qkv, z, ch + vd, ba, dt_bias, a, norm, sm, o, n, shape);
+                let row = ch + vd;
+                for &(at, n) in &parts {
+                    let (x, qkv) = (At(&bf.a, at * row), At(&bf.b, at * ch));
+                    b.conv_silu(x, row, qkv, tail, conv, n, ch, q.conv, 1);
+                    keep(&mut b, tail, recurrent + 1, at);
+                    let (z, ba) = (At(&bf.a, at * row + ch), At(&bf.ba, at * 2 * n_v));
+                    let o = At(&bf.c, at * vd);
+                    b.delta_net(qkv, z, row, ba, dt_bias, a, norm, sm, o, n, shape);
+                    keep(&mut b, sm, recurrent, at);
+                }
+                recurrent += 2;
                 mm(&mut b, &dl.out, o, out, n);
             }
             (
@@ -694,9 +754,19 @@ fn run(
             }
             _ => unreachable!("GPU layers built from these"),
         }
-        let (inj, rank) = (At(&bf.lo, 0), layer.hc_attn.up.cols);
-        b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_attn.down.rows);
+        // After the last layer's mixer, whose state takes in every row, only the rows with logits go on.
+        let last = m.covers_all && l + 1 == c.n_layer;
+        let lo = if last { n - rows } else { 0 };
+        let pass = n;
+        let (n, x) = (n - lo, At(&bf.x, lo * wide));
+        if n == 0 {
+            break;
+        }
+        let (rank, stride) = (layer.hc_attn.up.cols, layer.hc_attn.down.rows);
+        let (mixed, inj) = (At(&bf.out, lo * d), At(&bf.lo, lo * stride));
+        b.hc_combine(x, mixed, inj, n, d, q.hc, rank, stride);
         hc_mix(&mut b, bf, &layer.hc_ffn, &g.hc_ffn, x, xb, n, q, d, eps);
+        let inj = At(&bf.lo, 0);
         match &layer.ffn {
             Ffn::Moe {
                 router,
@@ -705,8 +775,10 @@ fn run(
                 ungated,
                 bias,
             } => match g.expert_strides {
-                Some(strides) if n == 1 && m.gpu_tokens(n) && gpu_routes(c, bias.as_deref()) => m
-                    .moe_decode(
+                Some(strides)
+                    if pass == 1 && m.gpu_tokens(pass) && gpu_routes(c, bias.as_deref()) =>
+                {
+                    m.moe_decode(
                         model,
                         &mut b,
                         s,
@@ -717,7 +789,8 @@ fn run(
                         ungated.as_deref(),
                         strides,
                         l,
-                    ),
+                    )
+                }
                 _ => {
                     let e = (experts.as_slice(), shared.as_ref(), ungated.as_deref());
                     b = m.moe(model, b, s, out, router, e, bias.as_deref(), n, l);

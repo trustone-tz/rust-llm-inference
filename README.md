@@ -169,7 +169,9 @@ An agent's first prompt is thousands of tokens of instructions and tools. `--pro
 (CPU and Metal) stores it in blocks of 1024 tokens, so later conversations that start the same
 way go on from the last block they share, after a restart too: on a 24 GB M4 Mac opencode's first
 action with Qwen4-35B-A3B came after about 7 s instead of 31 s. The directory takes up to
-`--prompt-cache-gb` (4 by default) and holds what the prompts say.
+`--prompt-cache-gb` (4 by default) and holds what the prompts say. It also keeps which experts of a
+mixture-of-experts model larger than memory were used most, and a restarted server reads those in
+between requests.
 
 ```sh
 curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -d @- <<'JSON'

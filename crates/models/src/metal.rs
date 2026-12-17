@@ -15,6 +15,7 @@ use crate::model::{
     rows_in,
 };
 use crate::prompt_cache::{Reader, put};
+use rayon::prelude::*;
 use rli_core::GgmlType;
 use rli_core::metal::{
     ATTN_CHUNK, At, AttnParams, Batch, BatchAttnParams, Gpu, GpuBuf, Heads, KvBuf, RopeArgs,
@@ -84,13 +85,13 @@ struct Scratch {
     ao: GpuBuf,
     hx: GpuBuf,
     hy: GpuBuf,
+    /// In an MoE layer's prompt pass: the rows gathered for the experts that chose them, sorted by
+    /// expert, then in their place what the experts' down matrices made of them.
     tmp: GpuBuf,
     gate: GpuBuf,
     up: GpuBuf,
     router: GpuBuf,
     shared_gate: GpuBuf,
-    /// A chunk's rows gathered for the experts that chose them, sorted by expert.
-    gx: GpuBuf,
     /// Three equal parts (see `Metal::moe`): each gathered row's token, each token's gathered
     /// rows (both u32 bits), and the weights. GPU-routed decode keeps ids and weights in halves.
     route: GpuBuf,
@@ -218,7 +219,6 @@ impl Scratch {
             up: gpu.alloc(cap.max(pairs) * max_ff),
             router: gpu.alloc(cap * c.n_expert.max(1)),
             shared_gate: gpu.alloc(cap),
-            gx: gpu.alloc(pairs * c.n_embd),
             // Each token is in n_expert_used expert lists, plus the shared expert's list.
             route: gpu.alloc(3 * cap * (c.n_expert_used + 1)),
             logit_rows,
@@ -638,10 +638,7 @@ impl Metal {
     /// Runs a pass of `n` tokens, with streamed experts read ahead if it is a prompt's.
     fn reading_ahead(&self, model: &Model, n: usize, run: impl FnOnce()) {
         match &self.cache {
-            Some(cache) if n > 1 => {
-                let _awake = self.gpu.keep_awake();
-                cache.reading_ahead(&self.gpu, model.gguf(), run);
-            }
+            Some(cache) if n > 1 => cache.reading_ahead(&self.gpu, model.gguf(), run),
             _ => run(),
         }
     }
@@ -753,8 +750,9 @@ impl Metal {
             mm(&mut b, gi, At(&s.xb, 0), At(&s.shared_gate, 0), n);
         }
         b.finish();
+        self.gpu.keep_awake();
         // SAFETY: the batch completed; nothing is in flight.
-        let (router_out, gates) = unsafe {
+        let (mut router_out, gates) = unsafe {
             (
                 s.router.as_slice()[..n * ne].to_vec(),
                 s.shared_gate.as_slice()[..n].to_vec(),
@@ -762,9 +760,9 @@ impl Metal {
         };
         // As the CPU routes (`route`).
         let (k, ff) = (c.n_expert_used, experts[0].gate.rows);
-        let mut chosen = Vec::new();
         if let (Some(cache), 1) = (&self.cache, n) {
-            route(c, &mut router_out.clone(), bias, &mut chosen);
+            let mut chosen = Vec::new();
+            route(c, &mut router_out, bias, &mut chosen);
             let used: Vec<(usize, usize)> = chosen.iter().map(|&(e, _)| (e, 1)).collect();
             let held = cache.hold(layer, &used, 1);
             let absent: Vec<(&Expert, u32)> = (used.iter().zip(&held.slots))
@@ -789,10 +787,18 @@ impl Metal {
             self.moe_chosen(model, &mut b, s, x, &e, strides, slots, shared, ungated);
             return b;
         }
+        // Side by side: the GPU waits for it.
+        let routed: Vec<Vec<(usize, f32)>> = (router_out.par_chunks_exact_mut(ne))
+            .with_min_len(32)
+            .map(|row| {
+                let mut chosen = Vec::with_capacity(k);
+                route(c, row, bias, &mut chosen);
+                chosen
+            })
+            .collect();
         let mut lists: Vec<Vec<(u32, f32)>> = vec![Vec::new(); ne];
-        for (t, row) in router_out.chunks_exact(ne).enumerate() {
-            route(c, &mut row.to_vec(), bias, &mut chosen);
-            for &(e, w) in &chosen {
+        for (t, chosen) in routed.iter().enumerate() {
+            for &(e, w) in chosen {
                 lists[e].push((t as u32, w));
             }
         }
@@ -824,7 +830,7 @@ impl Metal {
         // A dispatch that waits costs more than a few rows' matmul, and there are three per
         // expert: so one gather, every expert's gate and up side by side, one activation,
         // every down, one combine. Each expert reads and writes its own rows.
-        b.gather_rows(At(&s.xb, 0), At(&s.gx, 0), At(&s.route, 0), pairs, n_embd);
+        b.gather_rows(At(&s.xb, 0), At(&s.tmp, 0), At(&s.route, 0), pairs, n_embd);
         let mut runs = Vec::new(); // each used expert and its rows: (expert, first, count)
         for (e, list) in experts.iter().zip(&lists).filter(|(_, l)| !l.is_empty()) {
             assert_eq!(e.gate.rows, ff);
@@ -832,7 +838,7 @@ impl Metal {
             runs.push((*e, off, list.len()));
         }
         let gate_up = |b: &mut Batch<'_>, &(e, off, m): &(Expert, usize, usize)| {
-            let x = At(&s.gx, off * n_embd);
+            let x = At(&s.tmp, off * n_embd);
             mm(b, &e.gate, x, At(&s.gate, off * ff), m);
             b.free = true;
             mm(b, &e.up, x, At(&s.up, off * ff), m);
@@ -860,12 +866,16 @@ impl Metal {
             split(false).for_each(|r| gate_up(&mut b, r));
             if !absent.is_empty() {
                 b.start();
+                self.gpu.keep_awake();
                 // SAFETY: the slots `hold` gave these experts; the work started reads others.
                 unsafe { cache.read(&self.gpu, model.gguf(), &absent) };
                 b.free = false;
                 split(true).for_each(|r| gate_up(&mut b, r));
             }
-            if let Some(Ffn::Moe { experts, .. }) = ffns(model).get(layer + 1) {
+            // (Of the last layer's rows none or few are asked for.)
+            if layer + 2 < c.n_layer
+                && let Some(Ffn::Moe { experts, .. }) = ffns(model).get(layer + 1)
+            {
                 cache.read_ahead(layer + 1, experts, n);
             }
         } else {
@@ -873,6 +883,7 @@ impl Metal {
         }
         b.free = false;
         b.swiglu(At(&s.gate, 0), At(&s.up, 0), pairs * ff);
+        // Every gate and up is done with the rows in `tmp`, which the downs write over.
         for (e, off, m) in &runs {
             let (x, y) = (At(&s.gate, off * ff), At(&s.tmp, off * n_embd));
             mm(&mut b, &e.down, x, y, *m);
@@ -1195,6 +1206,26 @@ impl Accelerator for Metal {
             .map_or(self.layers.len(), qwen4::Q4Gpu::len)
     }
 
+    fn usage(&self) -> Vec<f32> {
+        self.cache.as_ref().map_or(Vec::new(), ExpertCache::usage)
+    }
+
+    fn set_usage(&self, usage: &[f32]) {
+        if let Some(c) = &self.cache {
+            c.set_usage(usage);
+        }
+    }
+
+    fn warm(&self, model: &Model) -> bool {
+        let ffns = ffns(model);
+        (self.cache.as_ref()).is_some_and(|c| {
+            c.fill(&self.gpu, model.gguf(), |l| match ffns[l] {
+                Ffn::Moe { experts, .. } => experts,
+                _ => unreachable!("only MoE layers have experts"),
+            })
+        })
+    }
+
     fn prompt_slice(&self) -> usize {
         match self.cache {
             Some(_) => STREAM_SLICE,
@@ -1221,8 +1252,9 @@ impl Accelerator for Metal {
         ple: Option<&[f32]>,
         pos: usize,
         logits: Option<&mut [f32]>,
+        mark: Option<usize>,
     ) -> bool {
-        qwen4::forward(self, model, state, xs, ple, pos, logits)
+        qwen4::forward(self, model, state, xs, ple, pos, logits, mark)
     }
 
     fn checkpoint(&self, state: &mut (dyn Any + Send), pos: usize, guess: bool) {
@@ -1268,9 +1300,9 @@ impl Accelerator for Metal {
             .load_rows(self, at, r)
     }
 
-    fn save_recurrent(&self, state: &(dyn Any + Send), out: &mut Vec<u8>) {
+    fn save_recurrent(&self, state: &(dyn Any + Send), at: usize, out: &mut Vec<u8>) {
         if let Some(st) = state.downcast_ref::<qwen4::State4>() {
-            st.save_recurrent(out);
+            st.save_recurrent(at, out);
         }
     }
 
@@ -1324,7 +1356,7 @@ impl Accelerator for Metal {
         let rows = logits.as_ref().map_or(0, |l| l.len() / vocab);
         let mut guard = self.batch.lock().unwrap_or_else(|p| p.into_inner());
         // Sized for the longest chunk seen: an MoE layer's rows per token and chosen expert
-        // come to 92 MB for 512 tokens of Qwen3-30B-A3B. Logits likewise, for the most rows
+        // come to 59 MB for 512 tokens of Qwen3-30B-A3B. Logits likewise, for the most rows
         // asked for (152k floats a row).
         let need = n.min(BATCH_CHUNK);
         let need_rows = rows.clamp(1, BATCH_CHUNK);
@@ -1334,6 +1366,7 @@ impl Accelerator for Metal {
         {
             let (cap, have) = guard.as_ref().map_or((0, 0), |s| (s.cap, s.logit_rows));
             let vocab = if self.covers_all { vocab } else { 0 };
+            *guard = None; // its memory first
             *guard = Some(Scratch::new(
                 &self.gpu,
                 &model.cfg,
@@ -1752,6 +1785,7 @@ fn attach_with(
         .max()
         .unwrap_or(0)
         .max(c.n_ff);
+    gpu.keep_resident();
     let opt = |v: &Option<Vec<f32>>| v.as_ref().map(|v| gpu.upload(v));
     let gpu_layers = model
         .layers

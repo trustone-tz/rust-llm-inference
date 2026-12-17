@@ -21,6 +21,8 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod resident;
+
 const SOURCE: &str = include_str!("metal.metal");
 const STREAM_SOURCE: &str = include_str!("stream.metal");
 const MATVEC_ROWS_PER_TG: usize = 4;
@@ -431,6 +433,7 @@ pub struct Gpu {
     /// `moe_topk_held` and `moe_land` ([`Gpu::enable_waiting`]).
     stream: Option<[Pipeline; 2]>,
     waker: Option<Waker>,
+    resident: Option<resident::Resident>,
     /// Each pipeline's address and kernel name, for the profile.
     kernels: Vec<(usize, String)>,
     name: String,
@@ -559,15 +562,11 @@ struct Waker {
     spins: GpuBuf,
 }
 
-/// The GPU kept from slowing down until this is dropped ([`Gpu::keep_awake`]).
-pub struct Awake<'g> {
-    waker: &'g Waker,
-    seq: u32,
-}
-
-impl Drop for Awake<'_> {
-    fn drop(&mut self) {
-        self.waker.ended.words()[0].store(self.seq, Ordering::Release);
+impl Waker {
+    /// Ends what was started so far.
+    fn rest(&self) {
+        let last = self.started.load(Ordering::Relaxed);
+        self.ended.words()[0].store(last, Ordering::Release);
     }
 }
 
@@ -968,6 +967,7 @@ impl Gpu {
             other,
             stream: None,
             waker: None,
+            resident: None,
             kernels: kernels.into_inner(),
             name,
             scales: HashMap::new(),
@@ -1027,11 +1027,21 @@ impl Gpu {
         Ok(())
     }
 
-    /// Keeps the GPU from slowing down in a pass that waits for the CPU many times, with a thread
-    /// that does nothing beside it: passes of 13 tokens back to back took 110 ms of the GPU's
-    /// time at first and 200-430 from the seventh or so. None without [`Gpu::enable_waiting`].
-    pub fn keep_awake(&self) -> Option<Awake<'_>> {
-        let waker = self.waker.as_ref()?;
+    /// Keeps the weights in memory while the model is in use ([`resident`]), all those added so
+    /// far. Nothing where the system can't (before macOS 15).
+    pub fn keep_resident(&mut self) {
+        let buffers = self.weights.iter().map(|w| &*w.buf);
+        self.resident = resident::Resident::new(&self.device, buffers);
+    }
+
+    /// Keeps the GPU at work, with a thread that does nothing, until the next batch is submitted
+    /// (or some 60 ms). For a pass that waits for the CPU many times: the system slows a GPU that
+    /// idles in between, and passes of 13 tokens back to back took 110 ms of its time at first and
+    /// 200-430 from the seventh or so. Not for longer than the gap: such a thread beside the pass's
+    /// own work held that up for as long as it ran, if the GPU had been idle for seconds before.
+    /// Does nothing without [`Gpu::enable_waiting`].
+    pub fn keep_awake(&self) {
+        let Some(waker) = &self.waker else { return };
         let seq = waker
             .started
             .fetch_add(1, Ordering::Relaxed)
@@ -1053,7 +1063,6 @@ impl Gpu {
         enc.dispatchThreadgroups_threadsPerThreadgroup(one, one);
         enc.endEncoding();
         cmd.commit();
-        Some(Awake { waker, seq })
     }
 
     /// Adds an empty buffer of `len` bytes that weight offsets `base..base + len` read, for the
@@ -1166,9 +1175,19 @@ impl Gpu {
         }
     }
 
+    /// Ends [`Gpu::keep_awake`].
+    fn rest(&self) {
+        if let Some(w) = &self.waker {
+            w.rest();
+        }
+    }
+
     /// A command buffer and its encoder. Dispatches may overlap unless a barrier separates
     /// them, which [`Batch`] encodes before each one that isn't marked `free`.
     fn encoder(&self) -> (CommandBuffer, Encoder) {
+        if let Some(r) = &self.resident {
+            r.used();
+        }
         let cmd = self.queue.commandBuffer().expect("Metal command buffer");
         let enc = cmd
             .computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
@@ -1563,26 +1582,30 @@ impl Batch<'_> {
         // Whole 64-token tiles, a 32-token one if the few-token kernel can take what it leaves,
         // then the rest: the few-token kernel if it is short enough, else the smallest tile
         // that holds it.
-        let largest = MATMUL_TILE_TOKENS[MATMUL_TILE_TOKENS.len() - 1];
-        let full = n / largest * largest;
+        // The f32 tile of 64 tokens is no use: 2.7 ms for Qwen4's F32 router (256 x 2048) over
+        // 1024 tokens, where the one of 32 takes 0.54.
+        let largest = if half { 64 } else { 32 };
         let can_few = cols.is_multiple_of(64);
+        // A matrix of few rows would leave most of a tile's 64 idle.
+        let thin = rows <= FEW_ROWS && can_few;
+        let full = if thin { 0 } else { n / largest * largest };
         // 40 tokens ran 1.3x faster that way than padded into a 64-token tile; 56 (32 and 24)
         // 4% slower on Mistral-7B.
-        let split = can_few && (32..=48).contains(&(n - full));
+        let split = half && can_few && !thin && (32..=48).contains(&(n - full));
         let mid = if split { full + 32 } else { full };
         let rest = n - mid;
         // Where the 32-token tile is `MATMUL_K`, it takes over from the few-token kernel at 17
         // tokens: 2.5-3.7% faster on Mistral-7B, 2% slower on Llama-3.2-1B.
         let k_tile = half && matches!(ty, GgmlType::Q4_K | GgmlType::Q6_K);
         let few_max = if k_tile { 16 } else { MATMUL_FEW_TOKENS };
-        let few = rest <= few_max && can_few;
+        let few = thin || rest <= few_max && can_few;
         // (pipeline, rows and tokens of a threadgroup, its simdgroups)
         let rest_kernel = if few {
             let pair = &self.gpu.matmul_few;
             let pair = &pair.iter().find(|(t, _)| *t == ty).expect("as above").1;
             let groups = FEW_SIMDGROUPS.min(cols / 64);
             // No rest (a multiple of 64 tokens): this kernel is then not run.
-            let rt = rest.div_ceil(8).max(1);
+            let rt = rest.div_ceil(8).clamp(1, MATMUL_FEW_TOKENS / 8);
             (&pair[rt - 1], FEW_ROWS, 8 * rt, groups)
         } else {
             let tile = MATMUL_TILE_TOKENS
@@ -1593,7 +1616,7 @@ impl Batch<'_> {
             (&tiles[tile], MATMUL_TILE_ROWS, tokens, MATMUL_THREADS / 32)
         };
         let full_kernel = (
-            &tiles[MATMUL_TILE_TOKENS.len() - 1],
+            &tiles[if half { 3 } else { 2 }],
             MATMUL_TILE_ROWS,
             largest,
             MATMUL_THREADS / 32,
@@ -2969,6 +2992,7 @@ impl Batch<'_> {
     pub fn start(&mut self) {
         self.enc.get_mut().endEncoding();
         self.cmd.get_mut().commit();
+        self.gpu.rest();
         let (cmd, enc) = self.gpu.encoder();
         self.started.push(self.cmd.replace(cmd));
         *self.enc.get_mut() = enc;
@@ -2994,6 +3018,7 @@ impl Batch<'_> {
         self.ended = true;
         let last = self.cmd.get_mut();
         last.commit();
+        self.gpu.rest();
         wait(last);
         // The queue runs command buffers in order, so the earlier ones are done too.
         for cmd in self.started.iter().chain([&*last]) {
@@ -3009,31 +3034,34 @@ mod tests {
     use super::{Gpu, MAX_GAP, Ordering, buffer_spans, file_spans};
     use std::time::{Duration, Instant};
 
-    /// Else it would spin on for the seconds its patience lasts, after every pass.
+    /// A spinning thread ends when told to, not only when its patience does.
     #[test]
-    fn keep_awake_ends_when_dropped() {
+    fn keep_awake_ends_with_the_next_batch() {
         // SAFETY: no bytes at an aligned address, and no weights to wrap.
         let mut gpu = unsafe {
-            let none =
-                std::slice::from_raw_parts(std::ptr::without_provenance(super::page_size()), 0);
-            Gpu::new(none, &[]).expect("Metal device")
+            let at = std::ptr::without_provenance(super::page_size());
+            Gpu::new(std::slice::from_raw_parts(at, 0), &[]).expect("Metal device")
         };
         if gpu.enable_waiting().is_err() {
             return;
         }
-        for _ in 0..2 {
-            let awake = gpu.keep_awake().expect("enabled");
-            let spins = &gpu.waker.as_ref().expect("enabled").spins.words()[0];
-            spins.store(0, Ordering::Relaxed);
-            std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(spins.load(Ordering::Acquire), 0, "ended by itself");
-            drop(awake);
-            let dropped = Instant::now();
-            while spins.load(Ordering::Acquire) == 0 {
-                assert!(dropped.elapsed() < Duration::from_secs(2), "still running");
+        let spins =
+            || gpu.waker.as_ref().expect("enabled").spins.words()[0].load(Ordering::Acquire);
+        let ended = || {
+            let start = Instant::now();
+            while spins() == 0 {
+                assert!(start.elapsed() < Duration::from_secs(5), "still running");
                 std::thread::sleep(Duration::from_millis(1));
             }
-        }
+            spins()
+        };
+        gpu.keep_awake();
+        let patience = ended();
+        gpu.waker.as_ref().expect("enabled").spins.words()[0].store(0, Ordering::Release);
+        gpu.keep_awake();
+        std::thread::sleep(Duration::from_millis(5));
+        gpu.batch().finish();
+        assert!(ended() < patience, "ran out of patience instead");
     }
 
     #[test]

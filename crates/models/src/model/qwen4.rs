@@ -22,6 +22,8 @@ use rli_core::simd;
 use rli_gguf::{Error, Gguf, Result};
 use std::ops::Range;
 
+/// Reads of the n-gram table at once, ahead of a pass ([`Model::ple_touch`]).
+const TOUCH_THREADS: usize = 32;
 /// Forward passes of one token between checkpoints of the recurrent state.
 const CHECKPOINT_EVERY: usize = 512;
 /// Prompt tokens per pass (and per [`Model::prompt_slice`]) with layers on the CPU. Each of the
@@ -403,6 +405,8 @@ pub(super) fn load(g: &Gguf, cfg: &crate::config::Config) -> Result<Weights> {
                     t.rows
                 )));
             }
+            // A few rows a token, from anywhere in it: a third of the time.
+            g.scattered(t.offset, t.n_bytes());
             Some(t)
         }
         None => None,
@@ -516,6 +520,7 @@ impl Model {
         sess: &mut Session,
         tokens: &[u32],
         rows: usize,
+        mark: Option<usize>,
     ) -> Option<Vec<f32>> {
         if tokens.is_empty() {
             return None;
@@ -547,9 +552,14 @@ impl Model {
         // The CPU's chunks, or an accelerator's that runs every layer (on CUDA past 128 tokens
         // its matrices take the f16 GEMM).
         let size = match &self.accel {
-            Some(a) if a.layers() == self.cfg.n_layer => a.prompt_slice(),
+            Some(a) if a.layers() == self.cfg.n_layer => {
+                let most = a.prompt_slice() + crate::engine::PROMPT_REST;
+                let whole = self.marks() && tokens.len() <= most;
+                (a.prompt_slice()).max(if whole { tokens.len() } else { 0 })
+            }
             _ => CPU_CHUNK,
         };
+        let mark = mark.map(|m| n - tokens.len() + m);
         for (c, chunk) in ids.chunks(size).enumerate() {
             let at = c * size;
             let (pos, m) = (start + at, chunk.len());
@@ -562,7 +572,15 @@ impl Model {
                 let state = sess.accel.get_or_insert_with(|| a.new_state(sess.max_ctx));
                 let mut l = vec![0.0; tail * self.output.rows];
                 let want = (tail > 0).then_some(&mut l[..]);
-                if a.forward_streams(self, state.as_mut(), &mut x, emb.as_deref(), pos, want) {
+                let mid = mark
+                    .and_then(|k| k.checked_sub(at))
+                    .filter(|&k| k > 0 && k < m);
+                let (st, emb) = (state.as_mut(), emb.as_deref());
+                let done = a.forward_streams(self, st, &mut x, emb, pos, want, mid);
+                if mark == Some(at + m) {
+                    a.checkpoint(st, pos + m, false);
+                }
+                if done {
                     if logits.is_empty() {
                         logits = l;
                     } else {
@@ -577,6 +595,10 @@ impl Model {
             let (kc, vc) = (&mut sess.k, &mut sess.v);
             self.q4_layers(w, q, st, kc, vc, emb.as_deref(), &mut x, pos, m, first);
             last.extend_from_slice(&x[(m - tail) * wide..]);
+        }
+        if let Some(k) = mark {
+            st.done = start + k;
+            st.checkpoint(false);
         }
         st.done = start + n;
         if !guess && (tokens.len() > 1 || st.due(st.done)) {
@@ -1014,6 +1036,31 @@ impl Model {
         qi
     }
 
+    /// Has the system read the n-gram embedding's table rows for the tokens `at` of `tokens`, which start a
+    /// session: 16 of them a token, from all over 11.5 GB with Qwen4-35B-A3B.
+    pub(super) fn ple_touch(&self, tokens: &[u32], at: Range<usize>) {
+        let (Some(pc), Some(w)) = (
+            self.cfg.qwen4.as_ref().and_then(|q| q.ple.as_ref()),
+            self.qwen4.as_ref().and_then(|w| w.table.as_ref()),
+        ) else {
+            return;
+        };
+        let table = self.mat(w);
+        // Each waits for the disk, not for a core; the pool's threads have the pass to serve.
+        std::thread::scope(|s| {
+            for first in 0..TOUCH_THREADS {
+                let (table, at) = (&table, at.clone());
+                s.spawn(move || {
+                    for t in at.skip(first).step_by(TOUCH_THREADS) {
+                        for r in ngram_rows(pc, tokens, t, t) {
+                            std::hint::black_box(table.row(r as usize)[0]);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     /// The n-gram embedding's table rows for the last `n` tokens of `hist`, at positions
     /// `pos..`: `pc.heads()` rows of `pc.dim` per token.
     pub(crate) fn ple_emb(
@@ -1159,4 +1206,43 @@ fn spread(e: &[f32], d: usize, hc: usize) -> Vec<f32> {
             .for_each(|s| s.copy_from_slice(e));
     }
     x
+}
+
+#[cfg(all(test, feature = "metal", target_os = "macos"))]
+mod tests {
+    use crate::Engine;
+
+    /// A mark changes nothing in its pass, and the session can go back to it as if a pass had
+    /// ended there.
+    #[test]
+    fn a_pass_keeps_the_state_at_its_mark() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let mut e = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture");
+        e.model.precise = true;
+        crate::backend::attach(&mut e.model, usize::MAX).expect("attach");
+        let m = &e.model;
+        assert!(m.marks());
+        let tokens: Vec<u32> = (0..40).map(|i| 3 + i * 7 % 50).collect();
+        let (before, tokens) = tokens.split_at(5);
+        let close = |a: &[f32], b: &[f32], what: &str| {
+            let off = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+            assert!(off.fold(0.0, f32::max) < 1e-4, "{what}");
+        };
+        let start = || {
+            let mut s = e.new_session(256);
+            m.forward_batch(&mut s, before, false);
+            s
+        };
+        let want = m.forward_batch(&mut start(), tokens, true).expect("logits");
+        for mark in [1, 2, 8, 17, 31, 34] {
+            let mut s = start();
+            let got = m.forward_marked(&mut s, tokens, 1, Some(mark));
+            close(&got.expect("logits"), &want, &format!("mark {mark}"));
+            let at = before.len() + mark;
+            s.truncate(at, m.cfg.kv_dim());
+            assert_eq!(s.resume_at(at), at, "mark {mark}");
+            let again = m.forward_batch(&mut s, &tokens[mark..], true);
+            close(&again.expect("logits"), &want, &format!("after {mark}"));
+        }
+    }
 }

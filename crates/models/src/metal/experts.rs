@@ -31,6 +31,8 @@ const AHEAD_MIN: f64 = 0.5;
 /// Where matrices start in a slot: a multiple of this many bytes.
 const ALIGN: usize = 64;
 const NONE: u32 = u32::MAX;
+/// Experts read by one [`ExpertCache::fill`]: some 50 ms, for which a request may have to wait.
+const FILL: usize = 64;
 
 pub(super) struct ExpertCache {
     /// The weight offset of the first slot.
@@ -340,6 +342,56 @@ impl ExpertCache {
         Held { slots, missing }
     }
 
+    /// Each expert's share of the tokens so far, recent ones counting more.
+    pub(super) fn usage(&self) -> Vec<f32> {
+        let st = self.state();
+        (st.score.iter().map(|s| (s / st.total.max(1.0)) as f32)).collect()
+    }
+
+    /// Takes `usage`, as [`ExpertCache::usage`] gave it, for that of tokens just before these.
+    pub(super) fn set_usage(&self, usage: &[f32]) {
+        let mut st = self.state();
+        if usage.len() != st.score.len() || !usage.iter().all(|u| u.is_finite() && *u >= 0.0) {
+            return;
+        }
+        st.score = usage.iter().map(|&u| f64::from(u) * HALF_LIFE).collect();
+        (st.total, st.tokens) = (HALF_LIFE, 0.0);
+    }
+
+    /// Reads some of the experts that aren't in memory into empty slots, the most used first and
+    /// else as many of each layer (`experts` gives a layer's); false once no slot is empty. No GPU
+    /// work may be in flight.
+    pub(super) fn fill<'a>(
+        &self,
+        gpu: &Gpu,
+        file: &Gguf,
+        experts: impl Fn(usize) -> &'a [Expert],
+    ) -> bool {
+        let mut st = self.state();
+        let st = &mut *st;
+        let empty: Vec<u32> = (st.holds.iter().zip(0..))
+            .filter_map(|(&k, slot)| (k == NONE).then_some(slot))
+            .take(FILL)
+            .collect();
+        let of_layers = |e| (0..self.moe.len()).map(move |l| (l, e));
+        let key = |(l, e): (usize, usize)| l * self.n_expert + e;
+        let mut absent: Vec<(usize, usize)> = (0..self.n_expert)
+            .flat_map(of_layers)
+            .filter(|&at| self.moe[at.0] && st.slot[key(at)] == NONE)
+            .collect();
+        absent.sort_by(|&a, &b| st.score[key(b)].total_cmp(&st.score[key(a)]));
+        absent.truncate(empty.len());
+        let job: Vec<(&Expert, u32)> = (absent.iter().zip(empty))
+            .map(|(&(l, e), slot)| {
+                self.place(st, l * self.n_expert + e, slot);
+                (&experts(l)[e], slot)
+            })
+            .collect();
+        // SAFETY: the slots were empty, and the lock on `state` keeps `hold` from giving them.
+        unsafe { self.read(gpu, file, &job) };
+        !job.is_empty()
+    }
+
     /// Reads experts into their slots from the file, side by side.
     ///
     /// # Safety
@@ -529,5 +581,29 @@ mod tests {
         cache.hold(0, &[(0, 1), (1, 1)], 1);
         let held = cache.hold(0, &[(4, 1), (5, 1)], 1);
         assert_eq!(held.missing, [false, false]);
+    }
+
+    /// What a process was used for ranks the experts for the next one, reading ahead included.
+    #[test]
+    fn usage_is_taken_over_by_another_cache() {
+        let ffns = [layer(4), layer(4)];
+        let cache = ExpertCache::new(ffns.iter(), 0, 6, 2);
+        for _ in 0..3 {
+            cache.hold(0, &[(1, 40), (2, 20)], 40);
+            cache.hold(1, &[(3, 40)], 40);
+        }
+        let usage = cache.usage();
+        let next = ExpertCache::new(ffns.iter(), 0, 6, 2);
+        next.set_usage(&usage);
+        for (a, b) in usage.iter().zip(next.usage()) {
+            assert!((a - b).abs() < 1e-6, "{usage:?}");
+        }
+        assert!(
+            (usage[1] - 1.0).abs() < 0.1 && (usage[2] - 0.5).abs() < 0.1,
+            "{usage:?}"
+        );
+        next.set_usage(&usage[1..]); // another model's
+        next.set_usage(&[f32::NAN; 8]);
+        assert!((next.usage()[1] - usage[1]).abs() < 1e-6);
     }
 }

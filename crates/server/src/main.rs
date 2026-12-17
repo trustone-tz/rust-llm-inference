@@ -296,6 +296,8 @@ fn run(a: Args) -> Result<(), String> {
         "serving {} [{backend}{draft_name}] on http://{addr}{auth_note}",
         app.engine.model_name
     );
+    let warming = Arc::clone(&app);
+    std::thread::spawn(move || warming.warm());
     let open = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {

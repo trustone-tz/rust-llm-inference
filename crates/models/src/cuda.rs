@@ -1392,6 +1392,7 @@ impl Accelerator for Cuda {
         ple: Option<&[f32]>,
         pos: usize,
         logits: Option<&mut [f32]>,
+        _mark: Option<usize>,
     ) -> bool {
         qwen4::forward(self, model, state, xs, ple, pos, logits)
     }

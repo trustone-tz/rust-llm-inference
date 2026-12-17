@@ -437,6 +437,7 @@ impl Config {
         if self.n_expert > 0 {
             let groups = self.n_expert.is_multiple_of(self.n_group)
                 && self.n_group_used <= self.n_group
+                && self.n_expert_used > 0
                 && self.n_expert_used <= self.n_group_used * (self.n_expert / self.n_group);
             if !groups {
                 return bad(format!(

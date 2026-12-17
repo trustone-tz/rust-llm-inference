@@ -5,6 +5,9 @@
 //! A block holds its own positions' cache rows and, as a recurrent state (Qwen4's) can't be cut
 //! back to an earlier position, that state as it was at the block's end.
 //!
+//! Beside them a small file says which parts of the model the prompts and replies used, such as an
+//! MoE model's experts where they don't all fit in memory, for [`Model::warm`] in a later process.
+//!
 //! Files only ever match the model file, backend split and options they were written under. They
 //! are as sensitive as the prompts they hold, so only their owner may read them.
 
@@ -88,12 +91,18 @@ impl PromptCache {
         meta.modified().ok().hash(&mut h);
         model.accelerator().hash(&mut h);
         (model.precise, model.coarse_acts, model.fp4_acts).hash(&mut h);
-        Ok(Self {
+        let cache = Self {
             dir,
             max_bytes,
             model: h.finish(),
             block: BLOCK,
-        })
+        };
+        if let Ok(b) = fs::read(cache.usage_path()) {
+            let usage: Vec<f32> =
+                (b.as_chunks().0.iter().map(|b| f32::from_le_bytes(*b))).collect();
+            model.set_usage(&usage);
+        }
+        Ok(cache)
     }
 
     /// Stores blocks of `n` tokens instead.
@@ -108,6 +117,22 @@ impl PromptCache {
         (self.model, self.block, tokens).hash(&mut h);
         self.dir
             .join(format!("{:016x}-{:016x}.{EXT}", self.model, h.finish()))
+    }
+
+    fn usage_path(&self) -> PathBuf {
+        self.dir.join(format!("{:016x}.usage", self.model))
+    }
+
+    /// Stores what the model's parts were used for so far, if it counts that.
+    pub(crate) fn save_usage(&self, model: &Model) {
+        let usage = model.usage();
+        if usage.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = usage.iter().flat_map(|u| u.to_le_bytes()).collect();
+        if let Err(e) = write_whole(&self.usage_path(), &[&bytes]) {
+            eprintln!("warning: prompt cache: {}: {e}", self.dir.display());
+        }
     }
 
     /// Loads the longest stored beginning of `prompt` into `sess` if that is more than it could
@@ -182,31 +207,26 @@ impl PromptCache {
         self.block - at % self.block
     }
 
-    /// Stores the block that ends where `sess` does, if one does.
-    pub(crate) fn save(&self, model: &Model, sess: &Session) {
-        let to = sess.len();
+    pub(crate) fn block(&self) -> usize {
+        self.block
+    }
+
+    /// Stores the block that ends at position `to`, if one does: where `sess` ends, or where its last
+    /// pass had a mark ([`Model::forward_marked`]).
+    pub(crate) fn save(&self, model: &Model, sess: &Session, to: usize) {
         if to == 0 || !to.is_multiple_of(self.block) {
             return;
         }
-        let path = self.path(&sess.tokens);
+        let tokens = &sess.tokens[..to];
+        let path = self.path(tokens);
         if path.exists() {
             return;
         }
         let rows = model.save_rows(sess, to - self.block..to);
-        let state = model.save_recurrent(sess);
-        let write = || {
-            // Renamed when whole, so a block cut short is never read.
-            let part = path.with_extension("part");
-            let mut f = private(&part)?;
-            f.write_all(MAGIC)?;
-            f.write_all(&token_bytes(&sess.tokens))?;
-            f.write_all(&(rows.len() as u64).to_le_bytes())?;
-            f.write_all(&rows)?;
-            f.write_all(&state)?;
-            fs::rename(&part, &path)?;
-            self.evict()
-        };
-        if let Err(e) = write() {
+        let state = model.save_recurrent(sess, to);
+        let (tokens, n) = (token_bytes(tokens), (rows.len() as u64).to_le_bytes());
+        let written = write_whole(&path, &[MAGIC, &tokens, &n, &rows, &state]);
+        if let Err(e) = written.and_then(|()| self.evict()) {
             eprintln!("warning: prompt cache: {}: {e}", self.dir.display());
         }
     }
@@ -236,6 +256,14 @@ impl PromptCache {
 
 fn token_bytes(tokens: &[u32]) -> Vec<u8> {
     tokens.iter().flat_map(|t| t.to_le_bytes()).collect()
+}
+
+/// Writes the `parts` to a file that is renamed when whole, so one cut short is never read.
+fn write_whole(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
+    let part = path.with_extension("part");
+    let mut f = private(&part)?;
+    parts.iter().try_for_each(|p| f.write_all(p))?;
+    fs::rename(&part, path)
 }
 
 /// A new file only its owner may read.

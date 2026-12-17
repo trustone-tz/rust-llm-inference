@@ -73,6 +73,14 @@ pub struct GenOutput {
     pub decode_secs: f64,
 }
 
+/// What is left of a prompt after its last full pass goes into that pass if it is at most this long,
+/// where a pass can keep the state it had on the way ([`Model::marks`]): alone, 46 tokens took 0.7 s
+/// with Qwen4-35B-A3B's experts streamed, and 0.1 that way.
+pub(crate) const PROMPT_REST: usize = 512;
+
+/// Fewer tokens than this are not worth the threads of [`Model::touch`].
+const TOUCH_MIN: usize = 64;
+
 /// The share of a draft's recent guesses that must stand for [`Engine::generate`] to keep
 /// drafting: about where a batch pass of 1.6-2x a token's time pays for itself.
 const MIN_DRAFT_RATE: f32 = 0.6;
@@ -397,9 +405,20 @@ impl Engine {
         let mut evaluated = 0;
         let mut last = None;
         while evaluated < to_eval.len() {
-            let mut n = self.model.prompt_slice().min(to_eval.len() - evaluated);
-            if let Some(c) = cache {
-                n = n.min(c.to_boundary(keep + evaluated));
+            let left = to_eval.len() - evaluated;
+            // A short rest goes with the pass before it.
+            let rest = if self.model.marks() { PROMPT_REST } else { 0 };
+            let slice = self.model.prompt_slice();
+            let mut n = if left <= slice + rest { left } else { slice };
+            let mut mark = None;
+            if let Some((c, to)) = cache.map(|c| (c, c.to_boundary(keep + evaluated)))
+                && to < n
+            {
+                if left <= to + rest.min(c.block()) {
+                    mark = Some(to);
+                } else {
+                    n = to;
+                }
             }
             let slice = &to_eval[evaluated..evaluated + n];
             if evaluated > 0 && is_cancelled() {
@@ -409,11 +428,23 @@ impl Engine {
                 return out;
             }
             evaluated += slice.len();
-            last = self
-                .model
-                .forward_batch(sess, slice, evaluated == to_eval.len());
+            let (at, rows) = (sess.len(), usize::from(evaluated == to_eval.len()));
+            // The first pass's own come first: it waits for them.
+            let done = keep + evaluated;
+            let from = if evaluated == n { done - n } else { done };
+            let to = done + self.model.prompt_slice() + PROMPT_REST;
+            let soon = from..prompt.len().min(to);
+            last = std::thread::scope(|s| {
+                if soon.len() >= TOUCH_MIN {
+                    s.spawn(|| self.model.touch(prompt, soon));
+                }
+                self.model.forward_marked(sess, slice, rows, mark)
+            });
             if let Some(c) = cache {
-                c.save(&self.model, sess);
+                if let Some(m) = mark {
+                    c.save(&self.model, sess, at + m);
+                }
+                c.save(&self.model, sess, sess.len());
             }
         }
         let mut logits = last.expect("logits requested");
@@ -619,6 +650,9 @@ impl Engine {
             }
         }
         out.decode_secs = t1.elapsed().as_secs_f64();
+        if let Some(c) = cache {
+            c.save_usage(&self.model);
+        }
         out
     }
 }

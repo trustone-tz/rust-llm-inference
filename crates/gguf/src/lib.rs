@@ -483,6 +483,18 @@ impl Gguf {
         }
     }
 
+    /// Tells the system that the `len` bytes at `offset` are read in small pieces far apart: it then
+    /// reads only the page touched, not those around it too.
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    pub fn scattered(&self, offset: usize, len: usize) {
+        #[cfg(unix)]
+        {
+            let i = self.bases.partition_point(|&b| b <= offset) - 1;
+            // Only a hint, as in `will_need`.
+            let _ = self.maps[i].advise_range(memmap2::Advice::Random, offset - self.bases[i], len);
+        }
+    }
+
     /// Reads `out.len()` bytes at `offset` into `out` from the file, not through the mapping: on
     /// macOS they don't stay in the system's cache too, for a caller that keeps its own.
     #[cfg(unix)]
