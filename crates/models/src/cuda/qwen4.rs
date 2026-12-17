@@ -17,7 +17,7 @@ use super::{
 use crate::backend::BackendError;
 use crate::config::Qwen4 as Config4;
 use crate::model::qwen4::{HcMix, Mixer, Weights, replaced};
-use crate::model::{Ffn, Model, Weight, expert_strides};
+use crate::model::{Ffn, Model, TableRows, Weight, expert_strides};
 use rli_core::GgmlType;
 use rli_core::cuda::{
     At, AttnParams, Batch, Blocks, DeltaShape, Gpu, GpuBuf, GpuIds, Graph, Heads, MOE_MAX_EXPERTS,
@@ -424,7 +424,7 @@ pub(super) fn forward(
     model: &Model,
     state: &mut (dyn Any + Send),
     xs: &mut Vec<f32>,
-    ple: Option<&[f32]>,
+    ple: Option<TableRows<'_>>,
     pos: usize,
     logits: Option<&mut [f32]>,
 ) -> bool {
@@ -478,8 +478,8 @@ pub(super) fn forward(
     // (`hc_spread` makes the rest): 16 MB from pageable memory took 1.4 ms of a 512-token
     // pass, the CPU's copies and freeing them 1.7 more.
     cu.gpu.write(&mut bf.out, xs);
-    if let Some(e) = ple {
-        cu.gpu.write(&mut bf.emb, e);
+    if let Some(e) = ple.map(|rows| rows()) {
+        cu.gpu.write(&mut bf.emb, &e);
     }
     let (s, bf) = (&*s, &*bf);
     let queue = |b: &mut Batch<'_>| run(b, q4, model, st, s, bf, n, pos, rows);

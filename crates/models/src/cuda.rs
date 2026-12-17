@@ -8,8 +8,8 @@
 use crate::backend::BackendError;
 use crate::config::{Config, Gating};
 use crate::model::{
-    Accelerator, Expert, Ffn, Layer, MlaLayer, Model, Weight, expert_strides, forward_each, route,
-    rows_in,
+    Accelerator, Expert, Ffn, Layer, MlaLayer, Model, TableRows, Weight, expert_strides,
+    forward_each, route, rows_in,
 };
 use rli_core::GgmlType;
 use rli_core::cuda::{
@@ -1389,10 +1389,10 @@ impl Accelerator for Cuda {
         model: &Model,
         state: &mut (dyn Any + Send),
         xs: &mut Vec<f32>,
-        ple: Option<&[f32]>,
+        ple: Option<TableRows<'_>>,
         pos: usize,
         logits: Option<&mut [f32]>,
-        _mark: Option<usize>,
+        _marks: &[usize],
     ) -> bool {
         qwen4::forward(self, model, state, xs, ple, pos, logits)
     }

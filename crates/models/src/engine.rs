@@ -2,6 +2,7 @@
 
 use crate::chat::{self, ChatDefaults, ChatTemplate, Message, RenderOpts, Rendered};
 use crate::lookup::Lookup;
+use crate::model::qwen4::MAX_MARKS;
 use crate::model::{Model, Session};
 use crate::prompt_cache::PromptCache;
 use crate::sampler::{Dist, Sampler, SamplerConfig};
@@ -76,7 +77,7 @@ pub struct GenOutput {
 /// What is left of a prompt after its last full pass goes into that pass if it is at most this long,
 /// where a pass can keep the state it had on the way ([`Model::marks`]): alone, 46 tokens took 0.7 s
 /// with Qwen4-35B-A3B's experts streamed, and 0.1 that way.
-pub(crate) const PROMPT_REST: usize = 512;
+pub(crate) const PROMPT_REST: usize = 1024;
 
 /// Fewer tokens than this are not worth the threads of [`Model::touch`].
 const TOUCH_MIN: usize = 64;
@@ -410,14 +411,17 @@ impl Engine {
             let rest = if self.model.marks() { PROMPT_REST } else { 0 };
             let slice = self.model.prompt_slice();
             let mut n = if left <= slice + rest { left } else { slice };
-            let mut mark = None;
+            // The cache gets the state at the end of every block: that of a pass, or on its way.
+            let mut marks = Vec::new();
             if let Some((c, to)) = cache.map(|c| (c, c.to_boundary(keep + evaluated)))
                 && to < n
             {
-                if left <= to + rest.min(c.block()) {
-                    mark = Some(to);
-                } else {
-                    n = to;
+                if n < left {
+                    n -= (n - to) % c.block();
+                }
+                marks.extend((to..n).step_by(c.block()));
+                if !self.model.marks() || marks.len() > MAX_MARKS {
+                    (n, marks) = (to, Vec::new());
                 }
             }
             let slice = &to_eval[evaluated..evaluated + n];
@@ -438,10 +442,10 @@ impl Engine {
                 if soon.len() >= TOUCH_MIN {
                     s.spawn(|| self.model.touch(prompt, soon));
                 }
-                self.model.forward_marked(sess, slice, rows, mark)
+                self.model.forward_marked(sess, slice, rows, &marks)
             });
             if let Some(c) = cache {
-                if let Some(m) = mark {
+                for m in marks {
                     c.save(&self.model, sess, at + m);
                 }
                 c.save(&self.model, sess, sess.len());

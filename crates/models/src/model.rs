@@ -55,6 +55,9 @@ impl Weight {
     }
 }
 
+/// Gathers the rows of Qwen4's n-gram table that a pass's tokens hash to.
+pub type TableRows<'a> = &'a dyn Fn() -> Vec<f32>;
+
 /// A backend that runs the first [`Accelerator::layers`] decoder layers of a token's forward
 /// pass (and the output head when it covers every layer); the CPU runs the rest.
 pub trait Accelerator: Send + Sync {
@@ -109,9 +112,9 @@ pub trait Accelerator: Send + Sync {
     }
     /// Qwen4: [`Accelerator::forward_batch`] over tokens whose residual streams start as
     /// their embeddings, `xs` (`n_embd` a token), and whose n-gram embedding layer reads
-    /// `ple`, each token's table rows ([`Model::ple_emb`]). When it returns false (layers are
+    /// `ple`'s, each token's table rows ([`Model::ple_emb`]), which take a while to read. When it returns false (layers are
     /// left to the CPU), `xs` holds the streams (`hc * n_embd` a token). Only backends that
-    /// attach to Qwen4 implement it. The state after the first `mark` tokens is kept as by
+    /// attach to Qwen4 implement it. The state after each number of tokens in `marks` is kept as by
     /// [`Accelerator::checkpoint`], which only those that save their state can do.
     #[allow(clippy::too_many_arguments)]
     fn forward_streams(
@@ -119,10 +122,10 @@ pub trait Accelerator: Send + Sync {
         _model: &Model,
         _state: &mut (dyn Any + Send),
         _xs: &mut Vec<f32>,
-        _ple: Option<&[f32]>,
+        _ple: Option<TableRows<'_>>,
         _pos: usize,
         _logits: Option<&mut [f32]>,
-        _mark: Option<usize>,
+        _marks: &[usize],
     ) -> bool {
         unreachable!("{} does not run Qwen4", self.name())
     }
@@ -1166,7 +1169,7 @@ impl Model {
         tokens: &[u32],
         rows: usize,
     ) -> Option<Vec<f32>> {
-        self.forward_marked(sess, tokens, rows, None)
+        self.forward_marked(sess, tokens, rows, &[])
     }
 
     /// Gets what the CPU reads for the tokens `at` of a prompt into memory, while a pass runs.
@@ -1174,28 +1177,30 @@ impl Model {
         self.ple_touch(prompt, at);
     }
 
-    /// Whether a pass can have a mark: an accelerator runs all of a Qwen4 and saves its state.
+    /// Whether a pass can have marks: an accelerator runs all of a Qwen4 and saves its state.
     pub(crate) fn marks(&self) -> bool {
         self.qwen4.is_some() && self.all_accelerated() && self.saves_state()
     }
 
     /// [`Model::forward_rows`], after which the state can also go back to, or be saved as it was
-    /// after, the first `mark` tokens (only where [`Model::marks`]).
+    /// after, its first tokens, as many as each of `marks` says, at most [`qwen4::MAX_MARKS`] in rising order
+    /// (only where [`Model::marks`]).
     pub(crate) fn forward_marked(
         &self,
         sess: &mut Session,
         tokens: &[u32],
         rows: usize,
-        mark: Option<usize>,
+        marks: &[usize],
     ) -> Option<Vec<f32>> {
         assert!(rows <= tokens.len() && rows <= self.logit_rows());
-        assert!(mark.is_none_or(|m| self.marks() && (1..tokens.len()).contains(&m)));
+        assert!(marks.is_empty() || self.marks() && marks.len() <= qwen4::MAX_MARKS);
+        assert!(marks.iter().all(|m| (1..tokens.len()).contains(m)) && marks.is_sorted());
         // A pass that runs wholly on the accelerator has nothing for the pool to do, and
         // handing it over costs a thread wake-up per token.
         if self.all_accelerated() {
-            return self.forward_batch_in_pool(sess, tokens, rows, mark);
+            return self.forward_batch_in_pool(sess, tokens, rows, marks);
         }
-        crate::pool().install(|| self.forward_batch_in_pool(sess, tokens, rows, None))
+        crate::pool().install(|| self.forward_batch_in_pool(sess, tokens, rows, &[]))
     }
 
     fn forward_batch_in_pool(
@@ -1203,10 +1208,10 @@ impl Model {
         sess: &mut Session,
         tokens: &[u32],
         rows: usize,
-        mark: Option<usize>,
+        marks: &[usize],
     ) -> Option<Vec<f32>> {
         if self.qwen4.is_some() {
-            return self.qwen4_forward(sess, tokens, rows, mark);
+            return self.qwen4_forward(sess, tokens, rows, marks);
         }
         let want_logits = rows > 0;
         let n_embd = self.cfg.n_embd;

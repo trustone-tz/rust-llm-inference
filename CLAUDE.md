@@ -80,13 +80,14 @@ Workspace crates (dependencies flow downward only):
   repeated prompt's very end is no use), cuts prompt slices at block ends to store them, and loads a longer stored
   beginning than the session holds. An `Accelerator` opts in with `saves_state` (Metal does,
   CUDA doesn't); new per-session state must be added to these methods. What a prompt leaves after its last
-  full pass (up to 512 tokens, `PROMPT_REST`) goes into that pass, which keeps the state it had at the block's
-  end on the way (`Model::forward_marked`, the `mark` of `forward_streams`; Qwen4 wholly on Metal): 46 tokens
+  full pass (up to 1024 tokens, `PROMPT_REST`) goes into that pass, and a pass keeps the state it had at each block's
+  end on the way (`Model::forward_marked`, the `marks` of `forward_streams`, at most `MAX_MARKS`; Qwen4 wholly on Metal): 46 tokens
   alone took 0.7 s. It also keeps how much each expert was used (`Accelerator::usage`), by which the
   server fills empty expert slots between requests after a start (`App::warm`, `ExpertCache::fill`).
-  Qwen4's n-gram table is 11.5 GB read a 72-byte row here and there, 12-16 a token: `Gguf::scattered`
+  Qwen4's n-gram table is 11.5 GB read a 72-byte row here and there, 16 a token: `Gguf::scattered`
   (`MADV_RANDOM`) keeps the system from reading the pages around each (1024 tokens 440 -> 160 ms), and
-  `Model::touch` has threads read the next pass's rows during this one.
+  `Model::touch` has threads read a first pass's rows and the next pass's during this one; Metal gathers them
+  only when the layer that reads them comes (layer 1), with layer 0 running meanwhile.
 - **rli** (`crates/cli`) and **rli-server** (`crates/server`): thin binaries. The server is
   std-only HTTP (one thread per connection, `Connection: close`) with one shared session behind a
   mutex held only during generation. A client disconnect or a 30 s write stall cancels generation;
@@ -290,8 +291,10 @@ Design points that span files:
   `Gpu::keep_awake` runs a thread that only spins (`stay_awake`) from each wait until the next command buffer is
   submitted. **Only in the gap**: one that spun for the whole pass held up that pass's own work for 7.5 s,
   until it gave up, whenever the GPU had been idle for 2 s or more before, as before every first request of an agent.
-  A benchmark of passes back to back, or one that decodes between them, shows neither. Results don't depend on the cache's size, bit for bit. Prompt passes are 1024 tokens for Qwen4
-  (`STREAM_SLICE`), since each pass reads an expert again. The slots are memory macOS can't take back,
+  A benchmark of passes back to back, or one that decodes between them, shows neither. Results don't depend on the cache's size, bit for bit. Prompt passes are 2048 tokens for Qwen4
+  (`STREAM_SLICE`), since each pass reads an expert again and an expert's few rows fill a matmul's tiles badly
+  (4-12% over 1024; a cancelled prompt ends with its pass, up to 3071 tokens, 9 s). `Scratch`'s gate and up are as
+  wide as the widest FFN (`max_ff`): taking any matrix of n_embd columns for one cost 800 MB per 1024 tokens. The slots are memory macOS can't take back,
   so the margin is the user's other programs. `core/src/metal/resident.rs` asks for the weights every 0.5 s
   for 3 minutes after the last use: otherwise macOS takes them from the GPU and a 1000-token prompt after 20 s
   of rest took 4.9-6.7 s instead of 4.3.

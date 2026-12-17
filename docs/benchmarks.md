@@ -3,6 +3,51 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-18: Qwen4 on the Mac against Magnitude after the prompt work (M4, 24 GB)
+
+Against Magnitude 0.3.35, as in the section below (order rli, Magnitude, rli, Magnitude; 2 minutes of rest; one engine loaded; 4.1-4.2 GB
+of swap in use; temperature 0; means of 2 runs). rli began each run with the expert usage remembered from three other prompts, as a
+restarted server has it, and 10 s to fill its slots. The first prompt of a first start ever is slower: 235 tok/s before the last two steps below.
+
+| | rli | Magnitude | rli / Magnitude |
+|---|---:|---:|---:|
+| prompt of 2132 tokens, tok/s | **342** | 280 | 1.22 |
+| prompt of 2850 | 350 | 350 | 1.00 |
+| prompt of 2094 (2087) | 328 | 313 | 1.05 |
+| mean of the three | **340** | 314 | 1.08 |
+| their replies of 256 | 20.9 | 20.1 | 1.04 |
+| rewrite a file with more comments (2907): first token, s | 8.7 | 8.65 | 0.99 |
+| reply, tok/s | 21.4 | 19.4 | 1.11 |
+| write tests for it | 19.0 | 16.4 | 1.16 |
+| question about a readme: first token, s | **6.8** | 7.85 | 1.15 |
+| reply, tok/s | 18.9 | 18.3 | 1.04 |
+| short script | 19.4 | 16.8 | 1.15 |
+| repeat the file with one rename | **40.1** | 15.7 | 2.56 |
+| conversation of those five turns, s | **78** | 110 | 1.40 |
+| opencode, nothing stored, s | **47, 47** | 57, 54 | 1.18 |
+| opencode, repeated, s | **20, 20** | 28, 54 | |
+
+(An hour before, Magnitude ran the 2850 tokens at 358 and the rewrite's first token at 8.5 s: rli is 2% behind those.) Both fixed
+opencode's bug every time and copied 46 of 47 lines. rli's peak memory footprint is 14.3-14.4 GB, as before. What it took, from 252 tok/s:
+
+- `Gpu::keep_awake`, of the section on the GPU slowing down, spun beside the pass's own work, and where the GPU had been idle for 2 s or
+  more that work waited for the thread's whole patience, 7.5 s: 1024 tokens after a 4 s pause 11.5 s, now 3.6. It was most of opencode's deficit.
+- The f32 tile of 64 tokens ran 5x slower than the one of 32: the router over 1024 tokens 2.7 ms -> 0.54.
+- Routing on all cores: 720 -> 127 ms over 6900 tokens.
+- 1024 tokens read 16384 rows of 72 bytes of the n-gram table, each with the pages around it: 440 ms. With `MADV_RANDOM` 160, and none
+  for the later passes, whose rows are read ahead. Alone, 12288 rows not in memory: 420 -> 147 ms with 8 threads, 368 -> 126 with 32.
+- Empty expert slots filled between requests by remembered usage.
+- Weights kept within the GPU's reach (`resident.rs`; order on, off, off, on): 1000 tokens after 20 s of rest 4.3-4.4 s against 4.9-6.7.
+- The gate and up scratch of an MoE layer was as wide as DeltaNet's projection (12288) and not an expert's 512: 800 MB per 1024 tokens of a pass.
+- With that memory, passes of 2048 tokens, or up to 3071 at a prompt's end, for 1024: the 2850 tokens 327 -> 347, the rewrite 9.3 -> 8.95 s.
+  A cancelled prompt ends with its pass, so now up to 9 s later.
+- The table's rows gathered while layer 0 runs, not before: the rewrite 8.95 -> 8.65 s.
+
+Logits against commit `f28c75b`: identical on 2060 tokens of Qwen3-30B-A3B and Llama-3.2-1B. Qwen4's move, as a pass of another length
+rounds differently: on one position each after about 2100 tokens of prose and of code by up to 0.40 and 0.65. Against the CPU with f32
+activations the KL divergence was 0.0051 and 0.000015 before, now 0.0056 and 0.000002, with the same top token; 285 tokens with `precise` are
+within 0.00008 before and after. (The message of `0d7f698` says Qwen4's are the same bit for bit: wrong, a build was compared with itself.)
+
 ## 2026-12-17: Qwen4 on the Mac against Magnitude, side by side (M4, 24 GB)
 
 Magnitude 0.3.35 (no drafter, its setting so far) and rli after the two sections below, `--lookup` at its default. The same Q4_K_M file and

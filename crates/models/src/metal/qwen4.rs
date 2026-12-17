@@ -13,7 +13,7 @@
 use super::{KV_INITIAL, Kv, Metal, Scratch, ffn, gpu_expert_strides, gpu_routes, mm};
 use crate::config::Qwen4 as Config4;
 use crate::model::qwen4::{HcMix, Mixer, Weights, replaced};
-use crate::model::{Ffn, Model, Weight};
+use crate::model::{Ffn, Model, TableRows, Weight};
 use crate::prompt_cache::{Reader, put_f32s};
 use rli_core::metal::{
     At, AttnParams, Batch, BatchAttnParams, Blocks, DeltaShape, Gpu, GpuBuf, Heads, RopeArgs,
@@ -424,10 +424,10 @@ pub(super) fn forward(
     model: &Model,
     state: &mut (dyn Any + Send),
     xs: &mut Vec<f32>,
-    ple: Option<&[f32]>,
+    ple: Option<TableRows<'_>>,
     pos: usize,
     logits: Option<&mut [f32]>,
-    mark: Option<usize>,
+    marks: &[usize],
 ) -> bool {
     let q4 = m.q4.as_ref().expect("Qwen4 offload");
     let st: &mut State4 = state
@@ -473,17 +473,15 @@ pub(super) fn forward(
                 .chunks_exact_mut(d)
                 .for_each(|s| s.copy_from_slice(e));
         }
-        if let Some(e) = ple {
-            bf.emb.as_mut_slice()[..e.len()].copy_from_slice(e);
-        }
     }
-    // The recurrent state as it is after `mark` tokens, for as long as it isn't copied.
-    let mid: Option<(usize, Vec<GpuBuf>)> =
-        mark.map(|k| (k, st.recurrent().map(|b| m.gpu.alloc(b.len())).collect()));
+    // The recurrent state as it is at each mark, for as long as it isn't copied.
+    let mid: Vec<(usize, Vec<GpuBuf>)> = (marks.iter())
+        .map(|&k| (k, st.recurrent().map(|b| m.gpu.alloc(b.len())).collect()))
+        .collect();
     m.reading_ahead(model, n, || {
-        run(m, q4, model, st, s, bf, n, pos, rows, mid.as_ref());
+        run(m, q4, model, st, s, bf, n, pos, rows, ple, &mid);
     });
-    if let Some((k, mid)) = &mid {
+    for (k, mid) in &mid {
         add_checkpoint(&mut st.checkpoints, pos + k, false, mid.iter());
     }
     st.done = pos + n;
@@ -538,7 +536,8 @@ fn run(
     n: usize,
     pos: usize,
     rows: usize,
-    mid: Option<&(usize, Vec<GpuBuf>)>,
+    mut ple: Option<TableRows<'_>>,
+    mid: &[(usize, Vec<GpuBuf>)],
 ) {
     let c = &model.cfg;
     let q = c.qwen4.as_ref().expect("Qwen4 config");
@@ -548,14 +547,13 @@ fn run(
     let (x, xb, out) = (At(&bf.x, 0), At(&s.xb, 0), At(&bf.out, 0));
     let mut b = m.gpu.batch();
     b.half = m.kv_half;
-    // A recurrent kernel's tokens, as (first, count): in two parts where the state between is kept.
-    let parts = match mid {
-        Some((k, _)) => vec![(0, *k), (*k, n - k)],
-        None => vec![(0, n)],
-    };
-    // Keeps the state `from`, the `i`th of `State4::recurrent`, after the first part.
+    // A recurrent kernel's tokens, as (first, count): in parts where the state between is kept.
+    let ends = || mid.iter().map(|m| m.0).chain([n]);
+    let starts = [0].into_iter().chain(ends());
+    let parts: Vec<(usize, usize)> = starts.zip(ends()).map(|(a, z)| (a, z - a)).collect();
+    // Keeps the state `from`, the `i`th of `State4::recurrent`, after the part that starts at `first`.
     let keep = |b: &mut Batch<'_>, from: &GpuBuf, i: usize, first: usize| {
-        if let Some((_, mid)) = mid.filter(|_| first == 0) {
+        if let Some((_, mid)) = mid.iter().find(|m| m.0 > first) {
             let len = from.len();
             let (row, head, off) = (len, len, 0);
             let whole = || Heads { row, head, off };
@@ -564,8 +562,15 @@ fn run(
     };
     let mut recurrent = 0;
     for (l, (layer, g)) in w.layers.iter().zip(&q4.layers).enumerate() {
-        if l == 1 && n == 1 {
+        let table = ple.take_if(|_| layer.ple.is_some());
+        if l == 1 && n == 1 || l > 0 && table.is_some() {
             b.start(); // a token's first layer runs while the others are queued
+        }
+        if let Some(rows) = table {
+            // The layers before run while these are read.
+            let rows = rows();
+            // SAFETY: the scratch lock is held, and no work so far reads `emb`.
+            unsafe { bf.emb.as_mut_slice()[..rows.len()].copy_from_slice(&rows) };
         }
         if let (Some(p), Some(gp), Some(pc)) = (&layer.ple, &g.ple, &q.ple) {
             let (emb, key, val) = (At(&bf.emb, 0), At(&bf.a, 0), At(&bf.val, 0));

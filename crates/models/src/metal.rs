@@ -11,8 +11,8 @@
 use crate::backend::BackendError;
 use crate::config::{Config, Gating};
 use crate::model::{
-    Accelerator, Expert, Ffn, Layer, MlaLayer, Model, Weight, expert_strides, forward_each, route,
-    rows_in,
+    Accelerator, Expert, Ffn, Layer, MlaLayer, Model, TableRows, Weight, expert_strides,
+    forward_each, route, rows_in,
 };
 use crate::prompt_cache::{Reader, put};
 use rayon::prelude::*;
@@ -60,9 +60,10 @@ struct GpuLayer {
 const BATCH_CHUNK: usize = 512;
 const _: () = assert!(BATCH_CHUNK.is_multiple_of(crate::model::PROMPT_SLICE));
 /// The same for Qwen4 when its experts are streamed: a longer pass reads an expert from disk once
-/// for more tokens (over 2048 tokens 1024 a pass ran 14% faster than 512). A multiple of
-/// [`BATCH_CHUNK`], which is still the pass of the other models.
-const STREAM_SLICE: usize = 1024;
+/// for more tokens, and an expert's few rows fill a matmul's tiles better (over 2048 tokens 1024 a
+/// pass ran 14% faster than 512; 2048 4-8% faster than 1024). A multiple of [`BATCH_CHUNK`], which
+/// is still the pass of the other models.
+const STREAM_SLICE: usize = 2048;
 const _: () = assert!(STREAM_SLICE.is_multiple_of(BATCH_CHUNK));
 /// Positions a session's GPU KV cache holds at first; it doubles as needed, up to `max_ctx`.
 const KV_INITIAL: usize = 256;
@@ -1249,12 +1250,12 @@ impl Accelerator for Metal {
         model: &Model,
         state: &mut (dyn Any + Send),
         xs: &mut Vec<f32>,
-        ple: Option<&[f32]>,
+        ple: Option<TableRows<'_>>,
         pos: usize,
         logits: Option<&mut [f32]>,
-        mark: Option<usize>,
+        marks: &[usize],
     ) -> bool {
-        qwen4::forward(self, model, state, xs, ple, pos, logits, mark)
+        qwen4::forward(self, model, state, xs, ple, pos, logits, marks)
     }
 
     fn checkpoint(&self, state: &mut (dyn Any + Send), pos: usize, guess: bool) {
@@ -1773,15 +1774,15 @@ fn attach_with(
             q.dk, q.idx_dim, c.head_dim
         )));
     }
-    // The widest FFN among the layers. Not the output head, which has n_embd columns too:
-    // counting its rows made the gate and up scratch a chunk of vocabulary-sized rows each
-    // (622 MB on Qwen3-30B-A3B).
-    let max_ff = all_layer_weights(model, true)
-        .into_iter()
-        .take(n)
-        .flatten()
-        .filter(|w| w.cols == c.n_embd)
-        .map(|w| w.rows)
+    // The widest FFN among the layers, and nothing else that has n_embd columns: an MoE layer's
+    // gate and up scratch has a row that wide per token and chosen expert. Counting the output
+    // head made it 622 MB on Qwen3-30B-A3B, and DeltaNet's projection, 24 times an expert's
+    // width, 800 MB per 1024 tokens on Qwen4-35B-A3B.
+    let max_ff = (ffns(model).into_iter().take(n))
+        .flat_map(|f| match f {
+            Ffn::Gelu { up, .. } => vec![up.rows],
+            _ => experts_of(f, true).iter().map(|e| e.gate.rows).collect(),
+        })
         .max()
         .unwrap_or(0)
         .max(c.n_ff);

@@ -13,7 +13,9 @@
 //! the last checkpoint at or before the new length and runs the tokens after it again on the
 //! next forward pass ([`Session::truncate`]).
 
-use super::{Ffn, KvCache, Model, Session, Weight, check_shape, moe_ffn, vector, weight};
+use super::{
+    Ffn, KvCache, Model, Session, TableRows, Weight, check_shape, moe_ffn, vector, weight,
+};
 use crate::config::{Ple as PleConfig, Qwen4 as Config4};
 use crate::prompt_cache::{Reader, put_f32s};
 use rayon::prelude::*;
@@ -38,6 +40,8 @@ pub(super) const CPU_CHUNK: usize = 512;
 /// Checkpoints a session keeps, the latest ones (each a copy of every DeltaNet layer's state:
 /// 63 MB for Qwen4-35B-A3B).
 const CHECKPOINTS: usize = 4;
+/// Marks of one pass: their checkpoints and the one at its end must all be kept.
+pub(crate) const MAX_MARKS: usize = CHECKPOINTS - 1;
 
 /// A hyper-connection: the streams' norm, the low-rank map down (its last `hc` rows, where it
 /// has them, are each stream's output weight) and back up to a weight per stream and value.
@@ -520,7 +524,7 @@ impl Model {
         sess: &mut Session,
         tokens: &[u32],
         rows: usize,
-        mark: Option<usize>,
+        marks: &[usize],
     ) -> Option<Vec<f32>> {
         if tokens.is_empty() {
             return None;
@@ -559,25 +563,28 @@ impl Model {
             }
             _ => CPU_CHUNK,
         };
-        let mark = mark.map(|m| n - tokens.len() + m);
+        let marks: Vec<usize> = marks.iter().map(|m| n - tokens.len() + m).collect();
         for (c, chunk) in ids.chunks(size).enumerate() {
             let at = c * size;
             let (pos, m) = (start + at, chunk.len());
             let hist = &hist[..back + at + m];
             let mut x = self.q4_embed(chunk);
-            let emb = q.ple.as_ref().map(|pc| self.ple_emb(pc, w, hist, pos, m));
+            let gather = q
+                .ple
+                .as_ref()
+                .map(|pc| move || self.ple_emb(pc, w, hist, pos, m));
             let tail = super::rows_in(at, at + m, n, rows);
             let mut first = 0;
             if let Some(a) = &self.accel {
                 let state = sess.accel.get_or_insert_with(|| a.new_state(sess.max_ctx));
                 let mut l = vec![0.0; tail * self.output.rows];
                 let want = (tail > 0).then_some(&mut l[..]);
-                let mid = mark
-                    .and_then(|k| k.checked_sub(at))
-                    .filter(|&k| k > 0 && k < m);
-                let (st, emb) = (state.as_mut(), emb.as_deref());
-                let done = a.forward_streams(self, st, &mut x, emb, pos, want, mid);
-                if mark == Some(at + m) {
+                let inside = marks.iter().filter(|&&k| k > at && k < at + m);
+                let mid: Vec<usize> = inside.map(|k| k - at).collect();
+                let st = state.as_mut();
+                let ple = gather.as_ref().map(|g| g as TableRows<'_>);
+                let done = a.forward_streams(self, st, &mut x, ple, pos, want, &mid);
+                if marks.contains(&(at + m)) {
                     a.checkpoint(st, pos + m, false);
                 }
                 if done {
@@ -593,10 +600,12 @@ impl Model {
                 x = spread(&x, d, q.hc);
             }
             let (kc, vc) = (&mut sess.k, &mut sess.v);
+            let here = w.layers[first..].iter().any(|l| l.ple.is_some());
+            let emb = gather.filter(|_| here).map(|g| g());
             self.q4_layers(w, q, st, kc, vc, emb.as_deref(), &mut x, pos, m, first);
             last.extend_from_slice(&x[(m - tail) * wide..]);
         }
-        if let Some(k) = mark {
+        for k in marks {
             st.done = start + k;
             st.checkpoint(false);
         }
@@ -1236,13 +1245,28 @@ mod tests {
         let want = m.forward_batch(&mut start(), tokens, true).expect("logits");
         for mark in [1, 2, 8, 17, 31, 34] {
             let mut s = start();
-            let got = m.forward_marked(&mut s, tokens, 1, Some(mark));
+            let got = m.forward_marked(&mut s, tokens, 1, &[mark]);
             close(&got.expect("logits"), &want, &format!("mark {mark}"));
             let at = before.len() + mark;
             s.truncate(at, m.cfg.kv_dim());
             assert_eq!(s.resume_at(at), at, "mark {mark}");
             let again = m.forward_batch(&mut s, &tokens[mark..], true);
             close(&again.expect("logits"), &want, &format!("after {mark}"));
+        }
+        let marks = [3, 4, 20];
+        let mut s = start();
+        let got = m.forward_marked(&mut s, tokens, 1, &marks);
+        close(&got.expect("logits"), &want, "three marks");
+        for mark in marks.into_iter().rev() {
+            let at = before.len() + mark;
+            s.truncate(at, m.cfg.kv_dim());
+            assert_eq!(s.resume_at(at), at, "mark {mark} of three");
+            let again = m.forward_batch(&mut s, &tokens[mark..], true);
+            close(
+                &again.expect("logits"),
+                &want,
+                &format!("after {mark} of three"),
+            );
         }
     }
 }
