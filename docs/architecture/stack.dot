@@ -1,0 +1,66 @@
+digraph stack {
+  graph [rankdir=TB, splines=spline, nodesep=0.35, ranksep=0.55, fontname="Helvetica", bgcolor=white, pad=0.3];
+  node  [shape=box, style="rounded,filled", fillcolor=white, color="#6B7A85", fontname="Helvetica", fontsize=13];
+  edge  [color="#14213D", fontname="Helvetica", fontsize=11];
+
+  subgraph cluster_clients {
+    label="Clients"; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=14;
+    agent [label="Coding agents\n(opencode, any OpenAI client)"];
+    page  [label="Chat page\nchat.html, served at /"];
+    term  [label="Terminal\nrli -p / interactive chat"];
+  }
+
+  subgraph cluster_bins {
+    label="Binaries (thin)"; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=14;
+    server [label="rli-server\nhttp.rs · api.rs · tool_stream.rs\nauth: RLI_API_KEY, Google ID tokens"];
+    cli    [label="rli\nmain.rs · rli-convert · rli-quantize"];
+  }
+
+  subgraph cluster_models {
+    label="rli-models"; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=14;
+    engine [label="Engine::generate\nengine.rs", fillcolor="#14213D", fontcolor=white, color="#14213D"];
+    text   [label="Text\ntokenizer.rs · chat.rs\ntools.rs · stop.rs"];
+    choose [label="Choosing tokens\nsampler.rs · lookup.rs · draft model\ntool-call grammar"];
+    pcache [label="Prompt cache\nprompt_cache.rs"];
+    model  [label="Model + Session\nmodel.rs · model/qwen4.rs · config.rs\nCPU layers, KV caches"];
+    accel  [label="Accelerator trait\nbackend::attach"];
+    metal  [label="Metal backend\nmetal.rs · metal/qwen4.rs\nmetal/experts.rs"];
+    cuda   [label="CUDA backend\ncuda.rs · cuda/qwen4.rs"];
+  }
+
+  subgraph cluster_core {
+    label="rli-core"; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=14;
+    cpuk  [label="CPU kernels\nquant.rs · qdot.rs · matrix.rs\nsimd.rs · ops.rs"];
+    metk  [label="Metal kernels\nmetal.rs · metal.metal\nstream.metal · resident.rs"];
+    cudk  [label="CUDA kernels\ncuda.rs · cuda.cu (NVRTC)"];
+  }
+
+  gguf [label="rli-gguf\nmmap parser · writer · quantize"];
+
+  subgraph cluster_hw {
+    label="Machine"; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=14;
+    disk [label="GGUF files\n(models/, memory-mapped)"];
+    cdir [label="Prompt cache dir\n(--prompt-cache)"];
+    hw   [label="CPU · Apple GPU (unified memory)\n· NVIDIA GPU (VRAM)"];
+  }
+
+  agent -> server [label=" HTTP + SSE"];
+  page  -> server;
+  term  -> cli;
+  server -> engine;
+  cli    -> engine;
+  engine -> text;
+  engine -> choose;
+  engine -> pcache [label=" reuse / save"];
+  engine -> model  [label=" forward passes"];
+  pcache -> cdir;
+  model -> accel;
+  accel -> metal;
+  accel -> cuda;
+  model -> cpuk  [label=" CPU layers"];
+  metal -> metk;
+  cuda  -> cudk;
+  model -> gguf  [label=" weights"];
+  gguf  -> disk;
+  cpuk -> hw; metk -> hw; cudk -> hw;
+}

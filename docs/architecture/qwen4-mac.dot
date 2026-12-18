@@ -1,0 +1,38 @@
+digraph qwen4mac {
+  graph [rankdir=TB, compound=true, splines=spline, nodesep=0.35, ranksep=0.5, fontname="Helvetica", bgcolor=white, pad=0.3];
+  node  [shape=box, style="rounded,filled", fillcolor=white, color="#6B7A85", fontname="Helvetica", fontsize=13];
+  edge  [color="#14213D", fontname="Helvetica", fontsize=11];
+
+  req   [label="Request from opencode\n(whole conversation, up to 64K tokens)"];
+  reuse [label="Session prefix + prompt cache\nskip what was already evaluated"];
+  pass  [label="Prompt passes of up to 2048 tokens\n(+ a rest of up to 1024)", fillcolor="#14213D", fontcolor=white, color="#14213D"];
+  route [label="CPU routes each layer\n(one sync a layer)"];
+  gpu   [label="GPU runs the layer\nattention · DeltaNet · experts at hand"];
+  marks [label="State kept at each 1024-token\nblock end -> saved to disk"];
+  dec   [label="Decode: one token a pass\nGPU routes, no sync\nlookup guesses up to 12 tokens"];
+  out   [label="Text / tool calls streamed back"];
+
+  subgraph cluster_mem {
+    label="GPU memory (24 GB, unified)"; labelloc=b; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=14;
+    slots [label="ExpertCache\n6213 of 10240 experts in slots\nevicted by use count"];
+    wts   [label="Other weights\nno-copy buffers over the mapping\nkept resident (resident.rs)"];
+  }
+  subgraph cluster_ssd {
+    label="SSD"; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=14;
+    files [label="GGUF files (3 parts)\nexperts read with F_NOCACHE"];
+    table [label="n-gram table, 11.5 GB\nMADV_RANDOM, rows read ahead"];
+    pc    [label="~/.cache/rli\nblocks + recurrent state\n+ expert usage"];
+  }
+
+  req -> reuse -> pass;
+  reuse -> pc [label=" load", style=dashed];
+  pass -> route -> gpu;
+  gpu -> marks;
+  marks -> pc [label=" save", style=dashed];
+  gpu -> dec -> out;
+  gpu -> slots [style=dashed, lhead=cluster_mem];
+  route -> files [label=" read next layer's\n missing experts", style=dashed];
+  files -> slots [style=dashed];
+  pass -> table [label=" touch threads", style=dashed];
+  dec -> slots [label=" miss: GPU asks,\n CPU reads", style=dashed];
+}
