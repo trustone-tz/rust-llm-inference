@@ -3,6 +3,25 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-19: minigpt-hybrid (minimal-llm's Qwen4-mini) against v13, CPU (Core Ultra 9 285, 24 threads, Windows)
+
+P4 (`p4_sft_hybrid`, 1,376M parameters, 48 experts with 2 used a token) and the dense v13 base it replaces
+(`cgpu\\v13_base_q8.gguf`), both Q8_0, every layer on the CPU. `bench <model> --pp 512 --tg 128 --reps 3 --gpu-layers 0` (rli
+1b5e9b0); peak memory is the process's peak working set, read every 200 ms, so it counts the mapped weights the
+run touched.
+
+| | P4 Q8_0 | v13 Q8_0 |
+|---|---:|---:|
+| file, MiB | 1,397 | 362 |
+| pp512, tok/s | 1184 ± 5 | 1202 ± 5 |
+| tg128, tok/s | **177** ± 1 | 138 ± 2 |
+| peak working set, MiB | 1,277 | 410 |
+| of it private (not the mapping), MiB | 105 | 48 |
+
+Accuracy on the same PC (`score probe` on minimal-llm's `knowledge_probe.jsonl`, passes of 338, greedy): P3 286
+at F16 and 287 at Q8_0 (hybrid_cpu.rs: 286; in f32 all 338 replies were hybrid_cpu.rs's word for word), P4 281 and
+283 (reference 280). P4 stopped at `<|end_of_turn|>` on 10 of 10 of minimal-llm's chat prompts at both.
+
 ## 2026-12-18: Qwen4 on the Mac against Magnitude after the prompt work (M4, 24 GB)
 
 Against Magnitude 0.3.35, as in the section below (order rli, Magnitude, rli, Magnitude; 2 minutes of rest; one engine loaded; 4.1-4.2 GB
