@@ -4,7 +4,10 @@
 //! `reports/RLI_HYBRID_GGUF_LAYOUT.md`): value heads reordered so that rli's `h % n_k` finds
 //! the key head the model's `h / 2` does, q/k/v/z and b/a fused, −exp(a_log), each attention
 //! head's query rows then its gate's. So this checks that layout as well as the forward pass;
-//! the exporter's own fixture checks that both sides read it alike.
+//! the exporter's own fixture checks that both sides read it alike:
+//! `exporter_fixture_matches_hybrid_cpu`, which needs minimal-llm's `data/hybrid_fixture` and so
+//! runs only when asked, `RLI_HYBRID_FIXTURE=<dir> cargo test --release -p rli-models --test
+//! hybrid -- --ignored`.
 
 use rli_gguf::writer::Writer;
 use rli_gguf::{Gguf, Value};
@@ -768,4 +771,74 @@ fn a_truncated_session_continues_like_a_fresh_one() {
     let got = m.forward_rows(&mut s, &ids[20..], 20).expect("logits");
     let err = rel_err(&got, &want[20 * V..]);
     assert!(err < 1e-4, "relative error {err:e}");
+}
+
+/// minimal-llm's fixture (`minigpt-pure hybrid-fixture`): `tiny.gguf` from its exporter, with the
+/// real tokenizer, and `tiny_ref.jsonl`, per prompt the ids, the top-5 logits after every token and
+/// 32 greedy tokens from hybrid_cpu.rs. A prompt starting `<chat>` is a user turn of its chat format.
+#[test]
+#[ignore = "needs minimal-llm's fixture in RLI_HYBRID_FIXTURE"]
+fn exporter_fixture_matches_hybrid_cpu() {
+    let dir = std::env::var("RLI_HYBRID_FIXTURE").expect("RLI_HYBRID_FIXTURE");
+    let engine = rli_models::Engine::load(format!("{dir}/tiny.gguf")).expect("load fixture");
+    assert_eq!(engine.template, rli_models::ChatTemplate::Hybrid);
+    let mut model = Model::load(Gguf::open(format!("{dir}/tiny.gguf")).unwrap()).unwrap();
+    model.precise = true;
+    let v = model.vocab_size();
+    let refs = std::fs::read_to_string(format!("{dir}/tiny_ref.jsonl")).expect("tiny_ref.jsonl");
+    let mut n = 0;
+    for line in refs.lines() {
+        let r: serde_json::Value = serde_json::from_str(line).unwrap();
+        let prompt = r["prompt"].as_str().unwrap();
+        let u32s = |k: &str| -> Vec<u32> {
+            (r[k].as_array().unwrap().iter())
+                .map(|x| x.as_u64().unwrap() as u32)
+                .collect()
+        };
+        let (ids, greedy) = (u32s("ids"), u32s("greedy"));
+        let encoded = match prompt.strip_prefix("<chat>") {
+            Some(q) => engine.chat_tokens(&[rli_models::Message::new("user", q)]),
+            None => engine.tokenizer.encode(prompt, true, false),
+        };
+        assert_eq!(encoded, ids, "ids of {prompt:?}");
+
+        let mut s = model.new_session(512);
+        let logits = model.forward_rows(&mut s, &ids, ids.len()).unwrap();
+        for (pos, (row, top5)) in logits
+            .chunks_exact(v)
+            .zip(r["top5"].as_array().unwrap())
+            .enumerate()
+        {
+            let top5: Vec<(usize, f32)> = (top5.as_array().unwrap().iter())
+                .map(|p| {
+                    (
+                        p[0].as_u64().unwrap() as usize,
+                        p[1].as_f64().unwrap() as f32,
+                    )
+                })
+                .collect();
+            let scale = top5.iter().fold(0f32, |a, t| a.max(t.1.abs()));
+            for &(id, want) in &top5 {
+                let err = (row[id] - want).abs() / scale;
+                assert!(
+                    err < 1e-4,
+                    "{prompt:?} position {pos}, token {id}: {} vs {want}",
+                    row[id]
+                );
+            }
+            assert_eq!(argmax(row), top5[0].0 as u32, "{prompt:?} position {pos}");
+        }
+        let mut got = vec![argmax(&logits[(ids.len() - 1) * v..])];
+        while got.len() < greedy.len() {
+            let l = model.forward(&mut s, *got.last().unwrap(), true).unwrap();
+            got.push(argmax(&l));
+        }
+        assert_eq!(got, greedy, "greedy tokens after {prompt:?}");
+        n += 1;
+    }
+    assert!(n > 0, "no prompts in tiny_ref.jsonl");
+}
+
+fn argmax(l: &[f32]) -> u32 {
+    (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32
 }
