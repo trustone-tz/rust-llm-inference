@@ -1,6 +1,6 @@
 //! Scores a model the same way whatever its tokenizer, for comparing models across
 //! architectures (greedy, no sampling). On the CPU, or every layer on the GPU with
-//! `RLI_GPU=1` in the environment.
+//! `RLI_GPU=1` in the environment; `RLI_PRECISE=1` keeps activations in f32 (`Model::precise`).
 //!
 //! usage: score bpb <model.gguf> <docs.jsonl>...
 //!        score mc <model.gguf> <evals-dir> <task,...> [limit]
@@ -59,6 +59,8 @@ impl Ctx {
         let g = rli_gguf::Gguf::open(path)?;
         let tok = Tokenizer::from_gguf(&g)?;
         let mut m = Model::load(g)?;
+        // Before a GPU is attached, which sizes its caches by it.
+        m.precise = std::env::var_os("RLI_PRECISE").is_some_and(|v| v == "1");
         if std::env::var_os("RLI_GPU").is_some_and(|v| v == "1") {
             rli_models::backend::attach(&mut m, usize::MAX).map_err(|e| e.0)?;
         }
