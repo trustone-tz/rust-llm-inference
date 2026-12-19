@@ -28,10 +28,24 @@ fn expert_slots(model: &Model, gb: Option<usize>) -> Option<usize> {
     None
 }
 
+/// Archs the GPU backends can't run: Spark's sliding windows, per-layer rotations, head gates
+/// and GeGLU, and minigpt-hybrid's pre-norm residual and value residual, have no GPU kernels.
+fn no_kernels(model: &Model) -> Result<(), BackendError> {
+    use crate::config::Arch;
+    match model.cfg.arch {
+        Arch::Spark2_5 | Arch::MiniGptHybrid => Err(BackendError(format!(
+            "{} has no GPU kernels yet",
+            model.cfg.arch_name
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// Offloads every layer of an MoE model to Metal with `slots` experts in memory at a time, the
 /// rest read from the file as tokens choose them: for a model larger than the GPU's memory.
 #[allow(unused_variables)]
 pub fn attach_experts(model: &mut Model, slots: usize) -> Result<(), BackendError> {
+    no_kernels(model)?;
     #[cfg(all(feature = "metal", target_os = "macos"))]
     return crate::metal::attach_streaming(model, slots);
     #[cfg(not(all(feature = "metal", target_os = "macos")))]
@@ -115,14 +129,7 @@ pub fn attach(model: &mut Model, layers: usize) -> Result<(), BackendError> {
     if layers == 0 {
         return Ok(());
     }
-    use crate::config::Arch;
-    // Spark's sliding windows, per-layer rotations, head gates and GeGLU have no GPU kernels.
-    if model.cfg.arch == Arch::Spark2_5 {
-        return Err(BackendError(format!(
-            "{} has no GPU kernels yet",
-            model.cfg.arch_name
-        )));
-    }
+    no_kernels(model)?;
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
         return crate::metal::attach(model, layers);

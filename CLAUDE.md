@@ -16,7 +16,7 @@ tensors, kernels, the GGUF loader, and model graphs are all implemented here.
 | Backends | CPU SIMD (baseline, always built) → Apple Metal → CUDA |
 | Weight format | GGUF only, memory-mapped |
 | Quantization | F16/BF16 (reference path), Q4_0/Q8_0, then K-quants (Q4_K, Q5_K, Q6_K); Q4_1/Q5_0/Q5_1 also load (Q4_K_M files contain Q5_0); NVFP4 (ModelOpt checkpoints: a UE4M3 scale per 16 E2M1 weights and a per-tensor `.scale` that multiplies `W x`, applied by the CPU after the matvec and by the GPU kernels through `Gpu::set_scale`; NVFP4 experts are routed on the CPU; their BF16 `lm_head` has GPU matvec and f32 matmul kernels; on CUDA, int8 activations unless `--fp4-acts`) |
-| Models | Llama family (Llama 2/3, Mistral, Qwen dense), then MoE (Mixtral, Qwen-MoE, DeepSeek V2/V3: CPU, Metal and CUDA); Spark X2.5/X2.6 (`spark2_5`: CPU only, the GPU backends refuse it); Qwen4 (`qwen4exp`, split GGUF files: CPU; Metal, `metal/qwen4.rs`, and CUDA, `cuda/qwen4.rs`: the indexer's keys and sparse attention run there too (`index_pool`, `index_scores`, `index_topk`, `attention_sparse`), and its recurrent state is copied whenever the CPU's takes a checkpoint (`Accelerator::checkpoint`; on CUDA into a buffer in VRAM, since copies to the host left the GPU idle; the CPU's state covers only the layers the CPU runs, since cloning all of it was 35 ms a pass with every layer on the GPU), and its prompt chunks are replayed as graphs keyed by length and rows, a pass that starts earlier starting from that copy) |
+| Models | Llama family (Llama 2/3, Mistral, Qwen dense), then MoE (Mixtral, Qwen-MoE, DeepSeek V2/V3: CPU, Metal and CUDA); Spark X2.5/X2.6 (`spark2_5`: CPU only, the GPU backends refuse it); minimal-llm's Qwen4-mini (`minigpt-hybrid`: CPU only for now, run by Qwen4's code, see `config.rs`); Qwen4 (`qwen4exp`, split GGUF files: CPU; Metal, `metal/qwen4.rs`, and CUDA, `cuda/qwen4.rs`: the indexer's keys and sparse attention run there too (`index_pool`, `index_scores`, `index_topk`, `attention_sparse`), and its recurrent state is copied whenever the CPU's takes a checkpoint (`Accelerator::checkpoint`; on CUDA into a buffer in VRAM, since copies to the host left the GPU idle; the CPU's state covers only the layers the CPU runs, since cloning all of it was 35 ms a pass with every layer on the GPU), and its prompt chunks are replayed as graphs keyed by length and rows, a pass that starts earlier starting from that copy) |
 | Interfaces | CLI and an OpenAI-compatible HTTP server (`/v1/chat/completions`, SSE streaming) |
 | Layout | Cargo workspace; GPU backends behind cargo features |
 | Toolchain | Latest stable Rust, pinned in `rust-toolchain.toml`; SIMD via `std::arch` intrinsics |
@@ -52,7 +52,13 @@ Workspace crates (dependencies flow downward only):
   on the attention output, GeGLU; Qwen4 with `Qwen4`: four residual streams mixed per block,
   gated DeltaNet layers, attention over the key blocks an indexer picks, an n-gram embedding;
   MiniGpt: Llama with QK-norm and value residual, layer l > 0 attending with λ0·v + λ1·v0 from
-  `attn_v_mix`, CPU only),
+  `attn_v_mix`, CPU only; MiniGptHybrid (`minigpt-hybrid`, minimal-llm's Qwen4-mini): Qwen4 of
+  one stream, a `Residual::Norm` pre-norm in place of hyper-connections, no indexer, value
+  residual per layer kind (the first DeltaNet and first attention layer are the sources), and
+  experts ranked by router logit plus `exp_probs_b` (`Config::select_on_logits`). Its GGUF
+  layout is minimal-llm's `reports/RLI_HYBRID_GGUF_LAYOUT.md` (value heads reordered so
+  `h % n_k` finds the model's `h / 2` key head); `tests/hybrid.rs` checks it against a port of
+  `hybrid_cpu.rs`),
   `model.rs` (decoder forward, KV `Session`, MoE routing, the `Accelerator` trait), `tokenizer.rs`
   (SPM, with SentencePiece's `split_digits` when the GGUF sets `<arch>.split_digits` (MiniGPT v13:
   no merge makes a piece holding a digit), and GPT-2 byte-level BPE with per-model pre-tokenizers; DeepSeek's are HF `Split`

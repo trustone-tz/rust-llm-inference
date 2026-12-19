@@ -669,7 +669,7 @@ impl Model {
         let mut owned = Vec::new();
         // Qwen4's layers are its own (`qwen4::Weights`).
         let qwen4 = match cfg.arch {
-            Arch::Qwen4 => Some(Box::new(qwen4::load(g, &cfg)?)),
+            Arch::Qwen4 | Arch::MiniGptHybrid => Some(Box::new(qwen4::load(g, &cfg)?)),
             _ => None,
         };
         let n_layer = if qwen4.is_some() { 0 } else { cfg.n_layer };
@@ -791,7 +791,8 @@ impl Model {
         };
         check_shape("token_embd", &embd, embd.rows, n_embd)?;
         check_shape("output", &output, embd.rows, n_embd)?;
-        // Qwen4 has none: its output head mixes the streams instead.
+        // Qwen4 has none: its output head mixes the streams instead (`qwen4::Weights::out_hc`,
+        // which holds minigpt-hybrid's).
         let output_norm = match qwen4 {
             Some(_) => Vec::new(),
             None => vector(g, "output_norm.weight", n_embd)?,
@@ -1735,12 +1736,19 @@ pub(crate) fn route(
     bias: Option<&[f32]>,
     chosen: &mut Vec<(usize, f32)>,
 ) {
+    let on_logits = (c.select_on_logits && bias.is_some()).then(|| p.to_vec());
     match c.gating {
         Gating::Softmax => ops::softmax(p),
         Gating::Sigmoid => p.iter_mut().for_each(|v| *v = 1.0 / (1.0 + (-*v).exp())),
     }
     let mut rank: Vec<f32> = match bias {
-        Some(b) => p.iter().zip(b).map(|(v, b)| v + b).collect(),
+        Some(b) => on_logits
+            .as_deref()
+            .unwrap_or(p)
+            .iter()
+            .zip(b)
+            .map(|(v, b)| v + b)
+            .collect(),
         None => p.to_vec(),
     };
     if c.n_group > 1 {

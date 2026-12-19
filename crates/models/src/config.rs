@@ -24,6 +24,11 @@ pub enum Arch {
     /// residual, where each layer after the first attends with λ0·v + λ1·v0, v0 being the
     /// first layer's values of the same token and (λ0, λ1) the layer's `attn_v_mix`.
     MiniGpt,
+    /// minimal-llm's Qwen4-mini (GGUF `minigpt-hybrid`): run as a [`Arch::Qwen4`] of one residual
+    /// stream with pre-norms in place of hyper-connections, no indexer, value residual (each
+    /// layer after the first of its kind, DeltaNet or attention, mixes in that one's values) and
+    /// experts chosen by router logit plus bias (`Config::select_on_logits`).
+    MiniGptHybrid,
     /// GPT-NeoX (GGUF `gptneox`; Pythia): LayerNorm with biases, biases on every projection, a
     /// GELU MLP, partial rotary dims, and a parallel residual: each block adds attention and
     /// MLP outputs, both computed from the block's input. Written by `rli-convert` with
@@ -43,6 +48,7 @@ impl Arch {
             "spark2_5" => Arch::Spark2_5,
             "qwen4exp" => Arch::Qwen4,
             "minigpt" => Arch::MiniGpt,
+            "minigpt-hybrid" => Arch::MiniGptHybrid,
             "gptneox" => Arch::GptNeox,
             other => return Err(Error::Format(format!("unsupported architecture {other:?}"))),
         })
@@ -199,6 +205,9 @@ pub struct Config {
     /// Experts are chosen within the best `n_group_used` of `n_group` equal groups.
     pub n_group: usize,
     pub n_group_used: usize,
+    /// Experts are ranked by router logit plus bias, before the softmax, and weighted by the
+    /// softmax alone (minigpt-hybrid); otherwise the bias is added to the softmax's output.
+    pub select_on_logits: bool,
     pub mla: Option<Mla>,
     pub yarn: Option<Yarn>,
     pub swa: Option<Swa>,
@@ -209,6 +218,11 @@ impl Config {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
         let arch_name = g.str("general.architecture")?.to_owned();
         let arch = Arch::parse(&arch_name)?;
+        if arch == Arch::MiniGptHybrid {
+            let cfg = hybrid_config(g, &arch_name)?;
+            cfg.validate(g.tensors.len())?;
+            return Ok(cfg);
+        }
         let key = |k: &str| format!("{arch_name}.{k}");
         let opt = |k: &str| g.usize(&key(k)).ok();
 
@@ -314,6 +328,7 @@ impl Config {
             expert_scale: g.f32(&key("expert_weights_scale")).unwrap_or(1.0),
             n_group: opt("expert_group_count").unwrap_or(1).max(1),
             n_group_used: opt("expert_group_used_count").unwrap_or(1).max(1),
+            select_on_logits: false,
             mla,
             yarn,
             swa,
@@ -454,16 +469,16 @@ impl Config {
 
     fn validate_qwen4(&self, q: &Qwen4) -> Result<()> {
         let bad = |why: String| Err(Error::Format(format!("{}: {why}", self.arch_name)));
-        let sizes = [
-            q.hc,
-            q.hc_rank,
-            q.dk,
-            q.n_k,
-            q.n_v,
-            q.conv,
-            q.idx_heads,
-            q.idx_dim,
-        ];
+        // minigpt-hybrid: one stream, no hyper-connections, no indexer.
+        let hybrid = self.arch == Arch::MiniGptHybrid;
+        let mut sizes = vec![q.hc, q.dk, q.n_k, q.n_v, q.conv];
+        if hybrid {
+            if q.hc != 1 || q.ple.is_none() {
+                return bad("one residual stream and an n-gram embedding".into());
+            }
+        } else {
+            sizes.extend([q.hc_rank, q.idx_heads, q.idx_dim]);
+        }
         if sizes.iter().any(|&v| v == 0 || v > 1 << 16) {
             return bad(format!("bad Qwen4 sizes {sizes:?}"));
         }
@@ -477,16 +492,17 @@ impl Config {
         if !q.n_v.is_multiple_of(q.n_k)
             || q.recurrent.len() != self.n_layer
             || q.ratio.len() != self.n_layer
-            || !q.idx_dim.is_multiple_of(2)
-            || self.rope_dim > q.idx_dim
+            || !hybrid && (!q.idx_dim.is_multiple_of(2) || self.rope_dim > q.idx_dim)
             || self.n_embd.checked_mul(q.hc).is_none()
         {
             return bad("Qwen4 heads, layer lists or indexer don't fit".into());
         }
-        if let Some(r) =
-            q.ratio.iter().zip(&q.recurrent).find_map(|(&r, &rec)| {
-                (!rec && (r == 0 || r > q.top_k || r > 1 << 16)).then_some(r)
-            })
+        if let Some(r) = q
+            .ratio
+            .iter()
+            .zip(&q.recurrent)
+            .filter(|_| !hybrid)
+            .find_map(|(&r, &rec)| (!rec && (r == 0 || r > q.top_k || r > 1 << 16)).then_some(r))
         {
             return bad(format!("key blocks of {r} for {} kept keys", q.top_k));
         }
@@ -533,6 +549,86 @@ impl Config {
         let m = self.yarn.map_or(1.0, |y| 1.0 + y.log_mul * y.factor.ln());
         m * m / (self.head_dim as f32).sqrt()
     }
+}
+
+/// minigpt-hybrid's config (the exporter's contract: `minigpt-pure export-hybrid-gguf`). Every
+/// key is required but `context_length`.
+fn hybrid_config(g: &Gguf, arch: &str) -> Result<Config> {
+    let key = |k: &str| format!("{arch}.{k}");
+    let u = |k: &str| g.usize(&key(k));
+    let bad = |why: String| Error::Format(format!("{arch}: {why}"));
+    let list = |k: &str| -> Result<Vec<u64>> {
+        g.get(&key(k))
+            .and_then(Value::as_array)
+            .and_then(|a| a.iter().map(Value::as_u64).collect())
+            .ok_or_else(|| bad(format!("bad or missing {k}")))
+    };
+    let n_layer = u("block_count")?;
+    let every = u("attention_every")?;
+    let (ngram, heads) = (u("ngram.n")?, u("ngram.heads")?);
+    if every == 0 || ngram < 2 || !heads.is_multiple_of(ngram - 1) {
+        return Err(bad(format!(
+            "attention every {every} layers, {heads} n-gram heads for {ngram}-grams"
+        )));
+    }
+    let dk = u("gdn.key_length")?;
+    if u("gdn.value_length")? != dk {
+        return Err(bad("DeltaNet value and key heads of different sizes".into()));
+    }
+    u("vocab_size")?;
+    let n_ff = u("expert_feed_forward_length")?;
+    Ok(Config {
+        arch: Arch::MiniGptHybrid,
+        arch_name: arch.to_owned(),
+        n_embd: u("embedding_length")?,
+        n_layer,
+        n_head: u("attention.head_count")?,
+        n_head_kv: u("attention.head_count_kv")?,
+        head_dim: u("attention.key_length")?,
+        n_ff,
+        n_ctx_train: u("context_length").unwrap_or(2048),
+        rms_eps: g.f32(&key("norm_epsilon"))?,
+        rope_theta: g.f32(&key("rope.freq_base"))?,
+        rope_dim: u("rope.dimension_count")?,
+        n_expert: u("expert_count")?,
+        n_expert_used: u("expert_used_count")?,
+        norm_topk: true,
+        n_dense_lead: 0,
+        n_ff_dense: n_ff,
+        gating: Gating::Softmax,
+        expert_scale: 1.0,
+        n_group: 1,
+        n_group_used: 1,
+        select_on_logits: true,
+        mla: None,
+        yarn: None,
+        swa: None,
+        qwen4: Some(Qwen4 {
+            hc: 1,
+            hc_rank: 0,
+            dk,
+            n_k: u("gdn.qk_heads")?,
+            n_v: u("gdn.v_heads")?,
+            conv: u("gdn.conv_kernel")?,
+            recurrent: (0..n_layer).map(|l| (l + 1) % every != 0).collect(),
+            ratio: vec![1; n_layer],
+            idx_heads: 0,
+            idx_dim: 0,
+            top_k: 0,
+            ple: Some(Ple {
+                layers: vec![u("ngram.layer")?],
+                ngram,
+                per: heads / (ngram - 1),
+                conv: u("ngram.taps")?,
+                dim: u("ngram.dim")?,
+                eos: u32::try_from(u("eos_token_id")?)
+                    .map_err(|_| bad("bad eos_token_id".into()))?,
+                mult: list("ngram.mult")?,
+                offsets: list("ngram.offsets")?,
+                sizes: list("ngram.sizes")?,
+            }),
+        }),
+    })
 }
 
 fn qwen4_config(g: &Gguf, arch: &str) -> Result<Qwen4> {

@@ -12,11 +12,17 @@
 //! checkpoints of it, and a session truncated below what its state has taken in goes back to
 //! the last checkpoint at or before the new length and runs the tokens after it again on the
 //! next forward pass ([`Session::truncate`]).
+//!
+//! minimal-llm's Qwen4-mini (`minigpt-hybrid`, after its `hybrid_cpu.rs`) runs here too, as
+//! one stream ([`Residual::Norm`]), every attention layer over all positions, and value
+//! residual: a layer with `v_mix` (λ0, λ1) takes λ0·v + λ1·v0, v0 being the values of the same
+//! rows at the first layer of its kind (DeltaNet or attention).
 
 use super::{
-    Ffn, KvCache, Model, Session, TableRows, Weight, check_shape, moe_ffn, vector, weight,
+    Ffn, KvCache, Model, Session, TableRows, Weight, check_shape, moe_ffn, opt_vector, vector,
+    weight,
 };
-use crate::config::{Ple as PleConfig, Qwen4 as Config4};
+use crate::config::{Arch, Ple as PleConfig, Qwen4 as Config4};
 use crate::prompt_cache::{Reader, put_f32s};
 use rayon::prelude::*;
 use rli_core::ops::{self, Rope};
@@ -52,6 +58,24 @@ pub(crate) struct HcMix {
     pub(crate) inject: bool,
 }
 
+/// How a layer's input is made from the residual and its output added back: a hyper-connection
+/// over the streams (Qwen4), or one stream's RMSNorm and a plain add (minigpt-hybrid).
+pub(crate) enum Residual {
+    Hc(HcMix),
+    Norm(Vec<f32>),
+}
+
+impl Residual {
+    /// The hyper-connection. The GPU backends run Qwen4 alone, which has them.
+    #[cfg_attr(not(any(feature = "metal", feature = "cuda")), allow(dead_code))]
+    pub(crate) fn hc(&self) -> &HcMix {
+        match self {
+            Residual::Hc(m) => m,
+            Residual::Norm(_) => unreachable!("minigpt-hybrid has no GPU kernels"),
+        }
+    }
+}
+
 pub(crate) struct Delta {
     /// Rows: queries, keys and values (the conv's channels), then the output gate `z`.
     pub(crate) qkvz: Weight,
@@ -64,6 +88,8 @@ pub(crate) struct Delta {
     pub(crate) a: Vec<f32>,
     pub(crate) norm: Vec<f32>,
     pub(crate) out: Weight,
+    /// Value residual's (λ0, λ1).
+    pub(crate) v_mix: Option<[f32; 2]>,
 }
 
 pub(crate) struct Indexer {
@@ -82,6 +108,8 @@ pub(crate) struct Attn {
     pub(crate) q_norm: Vec<f32>,
     pub(crate) k_norm: Vec<f32>,
     pub(crate) indexer: Option<Indexer>,
+    /// Value residual's (λ0, λ1).
+    pub(crate) v_mix: Option<[f32; 2]>,
 }
 
 pub(crate) enum Mixer {
@@ -100,8 +128,8 @@ pub(crate) struct Ple {
 }
 
 pub(crate) struct Layer {
-    pub(crate) hc_attn: HcMix,
-    pub(crate) hc_ffn: HcMix,
+    pub(crate) hc_attn: Residual,
+    pub(crate) hc_ffn: Residual,
     pub(crate) mixer: Mixer,
     pub(crate) ffn: Ffn,
     pub(crate) ple: Option<Ple>,
@@ -109,7 +137,8 @@ pub(crate) struct Layer {
 
 pub(crate) struct Weights {
     pub(crate) layers: Vec<Layer>,
-    pub(crate) out_hc: HcMix,
+    /// Into the output head (minigpt-hybrid: `output_norm`).
+    pub(crate) out_hc: Residual,
     /// The n-gram embedding table.
     pub(crate) table: Option<Weight>,
 }
@@ -330,6 +359,17 @@ pub(super) fn load(g: &Gguf, cfg: &crate::config::Config) -> Result<Weights> {
     let q = cfg.qwen4.as_ref().expect("Qwen4 config");
     let d = cfg.n_embd;
     let wide = q.hc * d;
+    let hybrid = cfg.arch == Arch::MiniGptHybrid;
+    if hybrid {
+        let key = format!("{}.vocab_size", cfg.arch_name);
+        let (vocab, embd) = (g.usize(&key)?, weight(g, "token_embd.weight")?);
+        if embd.rows != vocab {
+            return Err(Error::Format(format!(
+                "{key} is {vocab}, token_embd has {} rows",
+                embd.rows
+            )));
+        }
+    }
     let mut layers = Vec::with_capacity(cfg.n_layer);
     for i in 0..cfg.n_layer {
         let p = |s: &str| format!("blk.{i}.{s}");
@@ -339,6 +379,16 @@ pub(super) fn load(g: &Gguf, cfg: &crate::config::Config) -> Result<Weights> {
             Ok::<_, Error>(w)
         };
         let v = |s: &str, len: usize| vector(g, &p(s), len);
+        // A layer after the first of its kind may mix in that one's values.
+        let v_mix = match opt_vector(g, &p("attn_v_mix"), 2)? {
+            Some(_) if !hybrid || (0..i).all(|j| q.recurrent[j] != q.recurrent[i]) => {
+                return Err(Error::Format(format!(
+                    "{}: no earlier layer of its kind to mix values from",
+                    p("attn_v_mix")
+                )));
+            }
+            m => m.map(|m| [m[0], m[1]]),
+        };
         let mixer = if q.recurrent[i] {
             let (kd, vd) = (q.dk * q.n_k, q.dk * q.n_v);
             let ch = 2 * kd + vd;
@@ -350,6 +400,7 @@ pub(super) fn load(g: &Gguf, cfg: &crate::config::Config) -> Result<Weights> {
                 a: v("ssm_a", q.n_v)?,
                 norm: v("ssm_norm.weight", q.dk)?,
                 out: w("ssm_out.weight", d, vd)?,
+                v_mix,
             })
         } else {
             let (hd, nh, nkv) = (cfg.head_dim, cfg.n_head, cfg.n_head_kv);
@@ -370,6 +421,7 @@ pub(super) fn load(g: &Gguf, cfg: &crate::config::Config) -> Result<Weights> {
                 q_norm: v("attn_q_norm.weight", hd)?,
                 k_norm: v("attn_k_norm.weight", hd)?,
                 indexer,
+                v_mix,
             })
         };
         let ple = match &q.ple {
@@ -386,9 +438,20 @@ pub(super) fn load(g: &Gguf, cfg: &crate::config::Config) -> Result<Weights> {
             }
             _ => None,
         };
+        let (hc_attn, hc_ffn) = if hybrid {
+            (
+                Residual::Norm(v("attn_norm.weight", d)?),
+                Residual::Norm(v("ffn_norm.weight", d)?),
+            )
+        } else {
+            (
+                Residual::Hc(mix(g, &p("hc_attn_"), true, q, d)?),
+                Residual::Hc(mix(g, &p("hc_ffn_"), true, q, d)?),
+            )
+        };
         layers.push(Layer {
-            hc_attn: mix(g, &p("hc_attn_"), true, q, d)?,
-            hc_ffn: mix(g, &p("hc_ffn_"), true, q, d)?,
+            hc_attn,
+            hc_ffn,
             mixer,
             ffn: moe_ffn(g, &p, cfg)?,
             ple,
@@ -417,7 +480,11 @@ pub(super) fn load(g: &Gguf, cfg: &crate::config::Config) -> Result<Weights> {
     };
     Ok(Weights {
         layers,
-        out_hc: mix(g, "output_hc_", false, q, d)?,
+        out_hc: if hybrid {
+            Residual::Norm(vector(g, "output_norm.weight", d)?)
+        } else {
+            Residual::Hc(mix(g, "output_hc_", false, q, d)?)
+        },
         table,
     })
 }
@@ -623,7 +690,7 @@ impl Model {
         if !logits.is_empty() {
             return Some(logits);
         }
-        let (h, _) = self.hc_mix(&w.out_hc, &last, rows);
+        let (h, _) = self.residual_in(&w.out_hc, &last, rows);
         let mut logits = vec![0.0; rows * self.output.rows];
         self.matmul(&self.output, &h, &mut logits, rows);
         Some(logits)
@@ -670,24 +737,45 @@ impl Model {
     ) {
         let d = self.cfg.n_embd;
         let mut out = vec![0.0; n * d];
+        // Value residual: these rows' values at the first DeltaNet and attention layers.
+        let hybrid = self.cfg.arch == Arch::MiniGptHybrid;
+        let mut v0: [Vec<f32>; 2] = Default::default();
         for (l, layer) in w.layers.iter().enumerate().skip(first) {
             if let (Some(ple), Some(pc), Some(emb)) = (&layer.ple, &q.ple, emb) {
                 self.q4_ple(ple, pc, q, &mut st.ple_tail, x, emb, n);
             }
-            let (h, inj) = self.hc_mix(&layer.hc_attn, x, n);
+            let (h, inj) = self.residual_in(&layer.hc_attn, x, n);
+            let v0 = &mut v0[usize::from(q.recurrent[l])];
+            let v0 = hybrid.then_some(v0);
             match &layer.mixer {
-                Mixer::Delta(dl) => self.delta_net(dl, q, &mut st.delta[l], &h, &mut out, n),
+                Mixer::Delta(dl) => self.delta_net(dl, q, &mut st.delta[l], &h, &mut out, n, v0),
                 Mixer::Attn(a) => {
                     let ix = &mut st.index[l];
                     self.qsa(
-                        a, q, q.ratio[l], &mut kc[l], &mut vc[l], ix, &h, &mut out, pos, n,
+                        a, q, q.ratio[l], &mut kc[l], &mut vc[l], ix, &h, &mut out, pos, n, v0,
                     )
                 }
             }
-            hc_combine(x, &out, &inj, q.hc, d);
-            let (h, inj) = self.hc_mix(&layer.hc_ffn, x, n);
+            residual_out(&layer.hc_attn, x, &out, &inj, q.hc, d);
+            let (h, inj) = self.residual_in(&layer.hc_ffn, x, n);
             self.moe(&layer.ffn, &h, &mut out, n);
-            hc_combine(x, &out, &inj, q.hc, d);
+            residual_out(&layer.hc_ffn, x, &out, &inj, q.hc, d);
+        }
+    }
+
+    /// A layer's input from the residual `x` of `n` rows ([`Model::hc_mix`] or an RMSNorm),
+    /// and a hyper-connection's output weights.
+    fn residual_in(&self, r: &Residual, x: &[f32], n: usize) -> (Vec<f32>, Vec<f32>) {
+        match r {
+            Residual::Hc(m) => self.hc_mix(m, x, n),
+            Residual::Norm(w) => {
+                let mut h = vec![0.0; x.len()];
+                h.par_chunks_exact_mut(w.len())
+                    .zip(x.par_chunks_exact(w.len()))
+                    .with_min_len(per_task(w.len()))
+                    .for_each(|(h, x)| ops::rmsnorm(h, x, w, self.cfg.rms_eps));
+                (h, Vec::new())
+            }
         }
     }
 
@@ -743,6 +831,7 @@ impl Model {
         h: &[f32],
         out: &mut [f32],
         n: usize,
+        v0: Option<&mut Vec<f32>>,
     ) {
         let (dk, n_k, n_v) = (q.dk, q.n_k, q.n_v);
         let (kd, vd) = (dk * n_k, dk * n_v);
@@ -769,6 +858,7 @@ impl Model {
                     v.iter_mut().for_each(|v| *v *= norm);
                 }
             });
+        value_residual(dl.v_mix, v0, &mut qkv, ch, 2 * kd, vd);
         // Per token and value head: beta, and the state's decay.
         let (mut beta, mut decay) = (vec![0.0; n * n_v], vec![0.0; n * n_v]);
         for t in 0..n {
@@ -858,6 +948,7 @@ impl Model {
         out: &mut [f32],
         pos: usize,
         n: usize,
+        v0: Option<&mut Vec<f32>>,
     ) {
         let c = &self.cfg;
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
@@ -876,6 +967,7 @@ impl Model {
             &mut [(&a.wq, h, &mut qg), (&a.wk, h, &mut k), (&a.wv, h, &mut v)],
             n,
         );
+        value_residual(a.v_mix, v0, &mut v, kv_dim, 0, kv_dim);
         let mut qs = vec![0.0; n * q_dim];
         qs.par_chunks_exact_mut(q_dim)
             .enumerate()
@@ -1159,6 +1251,41 @@ impl Model {
             .zip(&normed)
             .with_min_len(per_task(1))
             .for_each(|((x, &g), &c)| *x += g + ops::silu(c));
+    }
+}
+
+/// Adds a layer's output back into the residual ([`hc_combine`], or a plain add).
+fn residual_out(r: &Residual, x: &mut [f32], out: &[f32], inj: &[f32], hc: usize, d: usize) {
+    match r {
+        Residual::Hc(_) => hc_combine(x, out, inj, hc, d),
+        Residual::Norm(_) => ops::add_assign(x, out),
+    }
+}
+
+/// Value residual over `v`'s rows of `stride` values, each holding a layer's values at
+/// `at..at + width`: with a mix, λ0·v + λ1·v0; without, the first layer of a kind leaves its
+/// values in `v0` (an empty `v0`) for the later ones. `v0` is None where there is no value
+/// residual (Qwen4).
+fn value_residual(
+    mix: Option<[f32; 2]>,
+    v0: Option<&mut Vec<f32>>,
+    v: &mut [f32],
+    stride: usize,
+    at: usize,
+    width: usize,
+) {
+    let Some(v0) = v0 else { return };
+    let n = v.len() / stride;
+    let rows = v.chunks_exact_mut(stride).map(|r| &mut r[at..at + width]);
+    match mix {
+        Some([a, b]) => {
+            assert_eq!(v0.len(), n * width, "values to mix in");
+            for (r, z) in rows.zip(v0.chunks_exact(width)) {
+                r.iter_mut().zip(z).for_each(|(r, &z)| *r = a * *r + b * z);
+            }
+        }
+        None if v0.is_empty() => rows.for_each(|r| v0.extend_from_slice(r)),
+        None => {}
     }
 }
 

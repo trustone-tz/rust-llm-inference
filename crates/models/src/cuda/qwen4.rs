@@ -307,7 +307,12 @@ pub(super) fn layer_weights(w: &Weights) -> Vec<Vec<&Weight>> {
     w.layers
         .iter()
         .map(|l| {
-            let mut v = vec![&l.hc_attn.down, &l.hc_attn.up, &l.hc_ffn.down, &l.hc_ffn.up];
+            let mut v = vec![
+                &l.hc_attn.hc().down,
+                &l.hc_attn.hc().up,
+                &l.hc_ffn.hc().down,
+                &l.hc_ffn.hc().up,
+            ];
             match &l.mixer {
                 Mixer::Delta(d) => v.extend([&d.qkvz, &d.ba, &d.out]),
                 Mixer::Attn(a) => {
@@ -328,7 +333,7 @@ pub(super) fn layer_weights(w: &Weights) -> Vec<Vec<&Weight>> {
 
 /// The matrices before the output head.
 pub(super) fn head_weights(w: &Weights) -> [&Weight; 2] {
-    [&w.out_hc.down, &w.out_hc.up]
+    [&w.out_hc.hc().down, &w.out_hc.hc().up]
 }
 
 /// The first `n` layers' feed-forward networks.
@@ -366,8 +371,8 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Result<Q4Gpu, Backen
             )));
         };
         layers.push(Layer4 {
-            hc_attn: gpu.upload(&l.hc_attn.norm),
-            hc_ffn: gpu.upload(&l.hc_ffn.norm),
+            hc_attn: gpu.upload(&l.hc_attn.hc().norm),
+            hc_ffn: gpu.upload(&l.hc_ffn.hc().norm),
             mixer: match &l.mixer {
                 Mixer::Delta(d) => Mixer4::Delta {
                     conv: gpu.upload(&d.conv),
@@ -396,7 +401,7 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Result<Q4Gpu, Backen
     }
     Ok(Q4Gpu {
         layers,
-        out_hc: (n == c.n_layer).then(|| gpu.upload(&w.out_hc.norm)),
+        out_hc: (n == c.n_layer).then(|| gpu.upload(&w.out_hc.hc().norm)),
         index: IndexShape {
             dim: q.idx_dim,
             ratio: q.ratio.clone(),
@@ -636,7 +641,7 @@ fn run(
             b.add(x, gated, n * wide);
             b.add(x, key, n * wide);
         }
-        hc_mix(b, s, bf, &layer.hc_attn, &g.hc_attn, x, n, shape);
+        hc_mix(b, s, bf, layer.hc_attn.hc(), &g.hc_attn, x, n, shape);
         match (&layer.mixer, &g.mixer) {
             (
                 Mixer::Delta(dl),
@@ -781,9 +786,9 @@ fn run(
             }
             _ => unreachable!("GPU layers built from these"),
         }
-        let (inj, rank) = (At(&bf.lo, 0), layer.hc_attn.up.cols);
-        b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_attn.down.rows);
-        hc_mix(b, s, bf, &layer.hc_ffn, &g.hc_ffn, x, n, shape);
+        let (inj, rank) = (At(&bf.lo, 0), layer.hc_attn.hc().up.cols);
+        b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_attn.hc().down.rows);
+        hc_mix(b, s, bf, layer.hc_ffn.hc(), &g.hc_ffn, x, n, shape);
         match &layer.ffn {
             Ffn::Moe {
                 router,
@@ -797,13 +802,13 @@ fn run(
             }
             Ffn::Dense(_) | Ffn::Gelu { .. } => unreachable!("attach takes MoE layers only"),
         }
-        let rank = layer.hc_ffn.up.cols;
-        b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_ffn.down.rows);
+        let rank = layer.hc_ffn.hc().up.cols;
+        b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_ffn.hc().down.rows);
     }
     if rows > 0 {
         let norm = q4.out_hc.as_ref().expect("all layers offloaded");
         let last = At(&bf.x, (n - rows) * wide);
-        hc_mix(b, s, bf, &w.out_hc, norm, last, rows, shape);
+        hc_mix(b, s, bf, w.out_hc.hc(), norm, last, rows, shape);
         mm_each(
             b,
             s,
