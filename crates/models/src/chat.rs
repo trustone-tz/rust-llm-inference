@@ -34,7 +34,22 @@ pub enum ChatTemplate {
     /// ChatML after a system turn of the template's own, which gives the reasoning effort and the
     /// tools; every reply opens a think block (Qwen4).
     Qwen4,
+    /// `[<|system|>…<|end_of_turn|>]<|user|>…<|end_of_turn|><|assistant|>…<|end_of_turn|>`, a tool's
+    /// results as `<|tool_result|>…<|end_of_turn|>` in a user turn's place, every text trimmed
+    /// (minimal-llm's `sft::encode_chat`, Qwen4-mini). Its files carry no Jinja template: it is
+    /// chosen by architecture. Tools go in the system turn as the Hermes function-calling data
+    /// P4 learned them from has them.
+    Hybrid,
 }
+
+/// The Hermes function-calling data's system text around the tool list, which P4 was tuned on
+/// word for word.
+const HYBRID_TOOLS_HEAD: &str = "You are a function calling AI model. You are provided with function \
+     signatures within <tools> </tools> XML tags. You may call one or more functions to assist with \
+     the user query. Don't make assumptions about what values to plug into functions.\n<tools>\n[";
+const HYBRID_TOOLS_TAIL: &str = "]\n</tools>\nFor each function call return a json object with function \
+     name and arguments within <tool_call> </tool_call> tags with the following schema:\n<tool_call>\n\
+     {\"name\": <function-name>, \"arguments\": <args-dict>}\n</tool_call>";
 
 /// What opens Qwen4's own system turn, before the effort.
 const QWEN4_SYSTEM: &str = "Reasoning effort is set to ";
@@ -181,6 +196,106 @@ fn in_call_order(messages: &[Message]) -> Vec<&Message> {
         }
     }
     out
+}
+
+/// [`ChatTemplate::Hybrid`]. A turn's text is trimmed as a whole, as `encode_chat` trims it.
+fn render_hybrid(r: &mut Rendered, messages: &[Message], opts: &RenderOpts) {
+    let (system, rest) = match messages.split_first() {
+        Some((m, rest)) if matches!(m.role.as_str(), "system" | "developer") => (Some(m), rest),
+        _ => (None, messages),
+    };
+    if system.is_some() || !opts.tools.is_empty() {
+        r.text += "<|system|>";
+        if let Some(m) = system {
+            r.push_untrusted(m.content.trim());
+            if !opts.tools.is_empty() {
+                r.text += "\n\n";
+            }
+        }
+        if !opts.tools.is_empty() {
+            r.text += HYBRID_TOOLS_HEAD;
+            for (i, t) in opts.tools.iter().enumerate() {
+                if i > 0 {
+                    r.text += ", ";
+                }
+                r.push_opaque(&t.to_json());
+            }
+            r.text += HYBRID_TOOLS_TAIL;
+        }
+        r.text += "<|end_of_turn|>";
+    }
+    let messages = in_call_order(rest);
+    let mut calls: &[PastCall] = &[];
+    // A reply is open after a user or tool turn; one that isn't (a reply after a reply) gets
+    // its opener before it.
+    let mut open = false;
+    for run in messages.chunk_by(|a, b| a.role == "tool" && b.role == "tool") {
+        match run[0].role.as_str() {
+            "user" => {
+                for m in run {
+                    r.text += "<|user|>";
+                    r.push_untrusted(m.content.trim());
+                    r.text += "<|end_of_turn|><|assistant|>";
+                }
+                open = true;
+            }
+            "tool" => {
+                // Hermes' tool turns: every result of a reply's calls in one turn.
+                let results: Vec<String> = run
+                    .iter()
+                    .map(|m| {
+                        let name = m.tool_call_id.as_ref().and_then(|id| {
+                            calls.iter().find(|c| &c.id == id).map(|c| c.name.as_str())
+                        });
+                        let content = m.content.trim();
+                        let body = match name {
+                            Some(name) => {
+                                let value = serde_json::from_str::<Value>(content)
+                                    .unwrap_or_else(|_| Value::String(content.into()));
+                                format!(
+                                    "{{\"name\": {}, \"content\": {}}}",
+                                    Value::String(name.into()),
+                                    tools::to_spaced_json(&value)
+                                )
+                            }
+                            None => content.to_owned(),
+                        };
+                        format!("<tool_response>\n{body}\n</tool_response>")
+                    })
+                    .collect();
+                r.text += "<|tool_result|>";
+                r.push_untrusted(&results.join("\n"));
+                r.text += "<|end_of_turn|><|assistant|>";
+                open = true;
+            }
+            "assistant" => {
+                for m in run {
+                    if !open {
+                        r.text += "<|assistant|>";
+                    }
+                    let mut parts: Vec<String> = Vec::new();
+                    if !m.content.trim().is_empty() {
+                        parts.push(m.content.trim().to_owned());
+                    }
+                    parts.extend(m.tool_calls.iter().map(|c| {
+                        format!(
+                            "{CALL_OPEN}\n{{\"name\": {}, \"arguments\": {}}}\n{CALL_CLOSE}",
+                            Value::String(c.name.clone()),
+                            tools::to_spaced_json(&Value::Object(c.arguments.clone()))
+                        )
+                    }));
+                    r.push_untrusted(&parts.join("\n"));
+                    r.text += "<|end_of_turn|>";
+                    calls = &m.tool_calls;
+                    open = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !open {
+        r.text += "<|assistant|>";
+    }
 }
 
 /// What a template adds when the conversation doesn't say otherwise.
@@ -483,6 +598,7 @@ impl ChatTemplate {
                 }
                 r.text += "Assistant:";
             }
+            Self::Hybrid => render_hybrid(&mut r, messages, opts),
             Self::DeepSeek2 => {
                 for m in messages {
                     match m.role.as_str() {

@@ -8,7 +8,7 @@ use crate::prompt_cache::PromptCache;
 use crate::sampler::{Dist, Sampler, SamplerConfig};
 use crate::stop::StopMatcher;
 use crate::tokenizer::Tokenizer;
-use crate::tools::{Constraint, Grammar, TokenTable};
+use crate::tools::{Constraint, Grammar, TokenTable, ToolFormat};
 use rli_gguf::{Error, Gguf, Result};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -91,8 +91,9 @@ const MAX_DRAFT_PAUSE: usize = 16;
 const LOOKUP_TOKENS: usize = 12;
 
 /// End-of-turn markers used by common chat formats, in addition to the declared EOS/EOT.
-const STOP_TOKENS: [&str; 6] = [
+const STOP_TOKENS: [&str; 7] = [
     "</s>",
+    "<|end_of_turn|>",
     "<|im_end|>",
     "<|eot_id|>",
     "<|end_of_text|>",
@@ -106,11 +107,25 @@ impl Engine {
         let gguf = Gguf::open(path)?;
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let jinja = gguf.get("tokenizer.chat_template").and_then(|v| v.as_str());
-        let detected = jinja.and_then(ChatTemplate::detect);
+        // minimal-llm's hybrid carries no Jinja: its format is its architecture's.
+        let hybrid =
+            gguf.get("general.architecture").and_then(|v| v.as_str()) == Some("minigpt-hybrid");
+        let detected = if hybrid {
+            Some(ChatTemplate::Hybrid)
+        } else {
+            jinja.and_then(ChatTemplate::detect)
+        };
         let template = detected.unwrap_or(ChatTemplate::ChatMl);
-        let chat_defaults = jinja.map_or_else(ChatDefaults::default, |j| {
-            ChatDefaults::from_jinja(template, j)
-        });
+        let chat_defaults = if hybrid {
+            ChatDefaults {
+                tools: Some(ToolFormat::Hermes),
+                ..ChatDefaults::default()
+            }
+        } else {
+            jinja.map_or_else(ChatDefaults::default, |j| {
+                ChatDefaults::from_jinja(template, j)
+            })
+        };
         let template_warning = detected.is_none().then(|| {
             let problem = if jinja.is_some() {
                 "has an unrecognized chat template"
