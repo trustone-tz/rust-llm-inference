@@ -18,12 +18,14 @@ pub struct Summary {
     pub bytes_out: usize,
 }
 
-/// Whether a tensor is re-encoded. Only float matrices whose rows fill whole blocks: norms,
-/// biases and other 1-D tensors stay as they are, as in llama.cpp.
-fn quantizable(dims: &[u64], ty: GgmlType) -> bool {
-    dims.len() == 2
+/// Whether a tensor is re-encoded. Only float matrices, and stacks of them (MoE experts), whose
+/// rows fill whole blocks: norms, biases and other 1-D tensors stay as they are, as do MoE
+/// routers, whose rounding would change which experts run. llama.cpp keeps the same ones.
+fn quantizable(name: &str, dims: &[u64], ty: GgmlType) -> bool {
+    matches!(dims.len(), 2 | 3)
         && matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
         && dims[0].is_multiple_of(GgmlType::Q8_0.block_size() as u64)
+        && !name.ends_with("ffn_gate_inp.weight")
 }
 
 /// Writes `src` to `dst` with every quantizable matrix in Q8_0. Metadata and the tokenizer are
@@ -47,7 +49,7 @@ pub fn quantize_file(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<Sum
         let ty = t.ty()?;
         let data = g.tensor_data(t)?;
         s.bytes_in += data.len();
-        let out = if quantizable(&t.dims, ty) {
+        let out = if quantizable(&t.name, &t.dims, ty) {
             let cols = t.dims[0] as usize;
             let row_bytes = ty.row_bytes(cols);
             row.resize(cols, 0.0);
@@ -94,11 +96,13 @@ mod tests {
             .tensor_f32("blk.0.ffn_up.weight", &[64, 2], &m)
             .tensor_f32("blk.0.attn_norm.weight", &[3], &norm)
             .tensor_f32("odd.weight", &[3, 2], &[0.0; 6])
+            .tensor_f32("blk.0.ffn_up_exps.weight", &[32, 2, 3], &[0.5; 192])
+            .tensor_f32("blk.0.ffn_gate_inp.weight", &[64, 2], &m)
             .write(&src)
             .unwrap();
 
         let s = quantize_file(&src, &dst).unwrap();
-        assert_eq!((s.quantized, s.kept), (1, 2));
+        assert_eq!((s.quantized, s.kept), (2, 3));
         let g = Gguf::open(&dst).unwrap();
         assert_eq!(g.str("general.architecture").unwrap(), "tiny");
         assert_eq!(g.usize("general.file_type").unwrap(), 7);
@@ -131,6 +135,12 @@ mod tests {
         assert_eq!(g.f32_vec("blk.0.attn_norm.weight").unwrap(), norm);
         // Rows of 3 don't fill a 32-value block, so it stays F32.
         assert_eq!(g.tensor("odd.weight").unwrap().ty().unwrap(), GgmlType::F32);
+        let exps = g.tensor("blk.0.ffn_up_exps.weight").unwrap();
+        assert_eq!(
+            (exps.ty().unwrap(), &exps.dims[..]),
+            (GgmlType::Q8_0, &[32, 2, 3][..])
+        );
+        assert_eq!(g.f32_vec("blk.0.ffn_gate_inp.weight").unwrap(), m);
         let _ = (std::fs::remove_file(src), std::fs::remove_file(dst));
     }
 }

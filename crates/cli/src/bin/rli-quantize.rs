@@ -5,9 +5,9 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: rli-quantize <in.gguf> <out.gguf> q8_0
 
-Writes every float weight matrix as Q8_0 (32 values a block, one f16 scale), about half of F16's
-size and close to it in quality. Norms and other 1-D tensors, metadata and the tokenizer are
-copied unchanged.
+Writes every float weight matrix and expert stack as Q8_0 (32 values a block, one f16 scale),
+about half of F16's size and close to it in quality. Norms and other 1-D tensors, MoE routers,
+metadata and the tokenizer are copied unchanged.
 ";
 
 fn main() -> ExitCode {

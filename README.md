@@ -46,9 +46,9 @@ other programs' sake, or larger.
 
 ## Quantizing
 
-`rli-quantize <in.gguf> <out.gguf> q8_0` rewrites a model's float weight matrices as Q8_0, about
-half of F16's size and close to it in quality; norms, metadata and the tokenizer are copied as
-they are. Useful for models exported only in F16 (minimal-llm's MiniGPT); llama.cpp's quantized
+`rli-quantize <in.gguf> <out.gguf> q8_0` rewrites a model's float weight matrices and expert stacks
+as Q8_0, about half of F16's size and close to it in quality; norms, MoE routers, metadata and the
+tokenizer are copied as they are. Useful for models exported only in F16 (minimal-llm's MiniGPT); llama.cpp's quantized
 files already load as they are.
 
 ## Docker
