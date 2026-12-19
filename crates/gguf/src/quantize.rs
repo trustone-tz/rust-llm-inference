@@ -20,12 +20,16 @@ pub struct Summary {
 
 /// Whether a tensor is re-encoded. Only float matrices, and stacks of them (MoE experts), whose
 /// rows fill whole blocks: norms, biases and other 1-D tensors stay as they are, as do MoE
-/// routers, whose rounding would change which experts run. llama.cpp keeps the same ones.
+/// routers, whose rounding would change which experts run (llama.cpp keeps them too), and
+/// DeltaNet's beta and decay rows (`ssm_beta_alpha`), small gates that minimal-llm's hybrid
+/// keeps out of its Q8_0 files.
 fn quantizable(name: &str, dims: &[u64], ty: GgmlType) -> bool {
     matches!(dims.len(), 2 | 3)
         && matches!(ty, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16)
         && dims[0].is_multiple_of(GgmlType::Q8_0.block_size() as u64)
-        && !name.ends_with("ffn_gate_inp.weight")
+        && !["ffn_gate_inp.weight", "ssm_beta_alpha.weight"]
+            .iter()
+            .any(|kept| name.ends_with(kept))
 }
 
 /// Writes `src` to `dst` with every quantizable matrix in Q8_0. Metadata and the tokenizer are
@@ -98,11 +102,12 @@ mod tests {
             .tensor_f32("odd.weight", &[3, 2], &[0.0; 6])
             .tensor_f32("blk.0.ffn_up_exps.weight", &[32, 2, 3], &[0.5; 192])
             .tensor_f32("blk.0.ffn_gate_inp.weight", &[64, 2], &m)
+            .tensor_f32("blk.0.ssm_beta_alpha.weight", &[64, 2], &m)
             .write(&src)
             .unwrap();
 
         let s = quantize_file(&src, &dst).unwrap();
-        assert_eq!((s.quantized, s.kept), (2, 3));
+        assert_eq!((s.quantized, s.kept), (2, 4));
         let g = Gguf::open(&dst).unwrap();
         assert_eq!(g.str("general.architecture").unwrap(), "tiny");
         assert_eq!(g.usize("general.file_type").unwrap(), 7);
@@ -141,6 +146,7 @@ mod tests {
             (GgmlType::Q8_0, &[32, 2, 3][..])
         );
         assert_eq!(g.f32_vec("blk.0.ffn_gate_inp.weight").unwrap(), m);
+        assert_eq!(g.f32_vec("blk.0.ssm_beta_alpha.weight").unwrap(), m);
         let _ = (std::fs::remove_file(src), std::fs::remove_file(dst));
     }
 }
