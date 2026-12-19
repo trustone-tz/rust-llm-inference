@@ -1756,7 +1756,8 @@ fn attach_with(
         )));
     }
     // The value residual's first-layer values live in one pass's scratch.
-    if !covers_all && model.layers.iter().any(|l| l.v_mix.is_some()) {
+    let hybrid = model.cfg.arch == crate::config::Arch::MiniGptHybrid;
+    if !covers_all && (hybrid || model.layers.iter().any(|l| l.v_mix.is_some())) {
         return Err(BackendError(
             "the value residual needs every layer on the GPU (raise --gpu-layers)".into(),
         ));

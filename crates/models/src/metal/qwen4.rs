@@ -11,8 +11,9 @@
 //! simply written again).
 
 use super::{KV_INITIAL, Kv, Metal, Scratch, ffn, gpu_expert_strides, gpu_routes, mm};
+use crate::config::Arch;
 use crate::config::Qwen4 as Config4;
-use crate::model::qwen4::{HcMix, Mixer, Weights, replaced};
+use crate::model::qwen4::{HcMix, Mixer, Residual, Weights, replaced};
 use crate::model::{Ffn, Model, TableRows, Weight};
 use crate::prompt_cache::{Reader, put_f32s};
 use rli_core::metal::{
@@ -103,6 +104,9 @@ struct Bufs {
     /// The indexer's queries, and the key blocks each keeps (u32).
     qi: GpuBuf,
     sel: GpuBuf,
+    /// minigpt-hybrid's value residual: the values of the first DeltaNet layer and of the first
+    /// attention layer, for the later layers of their kind in the same pass.
+    v0: [GpuBuf; 2],
 }
 
 impl Bufs {
@@ -128,6 +132,11 @@ impl Bufs {
             val: gpu.alloc(cap * d),
             qi: gpu.alloc(cap * q.idx_heads * q.idx_dim),
             sel: gpu.alloc(cap * keep_blocks(q).unwrap_or(0)),
+            v0: if c.arch == Arch::MiniGptHybrid {
+                [gpu.alloc(cap * vd), gpu.alloc(cap * c.kv_dim())]
+            } else {
+                [gpu.alloc(1), gpu.alloc(1)]
+            },
         }
     }
 }
@@ -350,12 +359,12 @@ pub(super) fn layer_weights(w: &Weights, experts: bool) -> Vec<Vec<&Weight>> {
     w.layers
         .iter()
         .map(|l| {
-            let mut v = vec![
-                &l.hc_attn.hc().down,
-                &l.hc_attn.hc().up,
-                &l.hc_ffn.hc().down,
-                &l.hc_ffn.hc().up,
-            ];
+            let mut v = Vec::new();
+            for r in [&l.hc_attn, &l.hc_ffn] {
+                if let Residual::Hc(m) = r {
+                    v.extend([&m.down, &m.up]);
+                }
+            }
             match &l.mixer {
                 Mixer::Delta(d) => v.extend([&d.qkvz, &d.ba, &d.out]),
                 Mixer::Attn(a) => {
@@ -375,8 +384,19 @@ pub(super) fn layer_weights(w: &Weights, experts: bool) -> Vec<Vec<&Weight>> {
 }
 
 /// The matrices before the output head.
-pub(super) fn head_weights(w: &Weights) -> [&Weight; 2] {
-    [&w.out_hc.hc().down, &w.out_hc.hc().up]
+pub(super) fn head_weights(w: &Weights) -> Vec<&Weight> {
+    match &w.out_hc {
+        Residual::Hc(m) => vec![&m.down, &m.up],
+        Residual::Norm(_) => Vec::new(),
+    }
+}
+
+/// The norm before a block or the head: the hyper-connection's, or minigpt-hybrid's pre-norm.
+fn norm_of(r: &Residual) -> &[f32] {
+    match r {
+        Residual::Hc(m) => &m.norm,
+        Residual::Norm(w) => w,
+    }
 }
 
 pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Q4Gpu {
@@ -387,8 +407,8 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Q4Gpu {
     let layers = w.layers[..n]
         .iter()
         .map(|l| Layer4 {
-            hc_attn: gpu.upload(&l.hc_attn.hc().norm),
-            hc_ffn: gpu.upload(&l.hc_ffn.hc().norm),
+            hc_attn: gpu.upload(norm_of(&l.hc_attn)),
+            hc_ffn: gpu.upload(norm_of(&l.hc_ffn)),
             mixer: match &l.mixer {
                 Mixer::Delta(d) => Mixer4::Delta {
                     conv: gpu.upload(&d.conv),
@@ -417,7 +437,7 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Q4Gpu {
         .collect();
     Q4Gpu {
         layers,
-        out_hc: (n == c.n_layer).then(|| gpu.upload(&w.out_hc.hc().norm)),
+        out_hc: (n == c.n_layer).then(|| gpu.upload(norm_of(&w.out_hc))),
         scratch: Mutex::new(None),
     }
 }
@@ -530,6 +550,49 @@ fn hc_mix(
     b.hc_merge(xn, g, h, At(&bf.out, 0), n, d, q.hc);
 }
 
+/// A block's input from the residual at `x`, into `h`, with `bf.out` zeroed for the block's
+/// output: the streams mixed, or minigpt-hybrid's plain pre-norm.
+#[allow(clippy::too_many_arguments)]
+fn residual_in(
+    b: &mut Batch<'_>,
+    bf: &Bufs,
+    r: &Residual,
+    norm: &GpuBuf,
+    x: At<'_>,
+    h: At<'_>,
+    n: usize,
+    q: &Config4,
+    d: usize,
+    eps: f32,
+) {
+    match r {
+        Residual::Hc(mix) => hc_mix(b, bf, mix, norm, x, h, n, q, d, eps),
+        Residual::Norm(_) => {
+            b.rmsnorm(x, h, norm, n, d, eps);
+            // `h` was just written, so it holds no NaN for the zero times it to keep.
+            b.mix(At(&bf.out, 0), h, 0.0, 0.0, n * d);
+        }
+    }
+}
+
+/// The block's output at `out` into the residual at `x`; `inj` holds the streams' weights.
+#[allow(clippy::too_many_arguments)]
+fn residual_out(
+    b: &mut Batch<'_>,
+    r: &Residual,
+    x: At<'_>,
+    out: At<'_>,
+    inj: At<'_>,
+    n: usize,
+    q: &Config4,
+    d: usize,
+) {
+    match r {
+        Residual::Hc(m) => b.hc_combine(x, out, inj, n, d, q.hc, m.up.cols, m.down.rows),
+        Residual::Norm(_) => b.add(x, out, n * d),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     m: &Metal,
@@ -566,6 +629,10 @@ fn run(
         }
     };
     let mut recurrent = 0;
+    // minigpt-hybrid's value residual: the first layer of each kind keeps its values for the rest.
+    let hybrid = c.arch == Arch::MiniGptHybrid;
+    let first_of = |kind: bool| q.recurrent.iter().position(|&r| r == kind);
+    let (first_delta, first_attn) = (first_of(true), first_of(false));
     for (l, (layer, g)) in w.layers.iter().zip(&q4.layers).enumerate() {
         let table = ple.take_if(|_| layer.ple.is_some());
         if l == 1 && n == 1 || l > 0 && table.is_some() {
@@ -597,18 +664,7 @@ fn run(
             b.add(x, gated, n * wide);
             b.add(x, key, n * wide);
         }
-        hc_mix(
-            &mut b,
-            bf,
-            layer.hc_attn.hc(),
-            &g.hc_attn,
-            x,
-            xb,
-            n,
-            q,
-            d,
-            eps,
-        );
+        residual_in(&mut b, bf, &layer.hc_attn, &g.hc_attn, x, xb, n, q, d, eps);
         match (&layer.mixer, &g.mixer) {
             (
                 Mixer::Delta(dl),
@@ -635,6 +691,32 @@ fn run(
                     let (x, qkv) = (At(&bf.a, at * row), At(&bf.b, at * ch));
                     b.conv_silu(x, row, qkv, tail, conv, n, ch, q.conv, 1);
                     keep(&mut b, tail, recurrent + 1, at);
+                    if hybrid {
+                        let in_row = Heads {
+                            row: ch,
+                            head: vd,
+                            off: 2 * dk * n_k,
+                        };
+                        let flat = Heads {
+                            row: vd,
+                            head: vd,
+                            off: 0,
+                        };
+                        let v0 = At(&bf.v0[0], at * vd);
+                        match dl.v_mix {
+                            None if Some(l) == first_delta => {
+                                b.copy_heads(qkv, in_row, v0, flat, n, 1, vd);
+                            }
+                            Some([a0, a1]) => {
+                                // `c` is free until the recurrence writes its output there.
+                                let v = At(&bf.c, at * vd);
+                                b.copy_heads(qkv, in_row, v, flat, n, 1, vd);
+                                b.mix(v, v0, a0, a1, n * vd);
+                                b.copy_heads(v, flat, qkv, in_row, n, 1, vd);
+                            }
+                            None => {}
+                        }
+                    }
                     let (z, ba) = (At(&bf.a, at * row + ch), At(&bf.ba, at * 2 * n_v));
                     let o = At(&bf.c, at * vd);
                     b.delta_net(qkv, z, row, ba, dt_bias, a, norm, sm, o, n, shape);
@@ -677,6 +759,14 @@ fn run(
                     }
                 }
                 b.free = false;
+                if hybrid {
+                    let v0 = At(&bf.v0[1], 0);
+                    match a.v_mix {
+                        None if Some(l) == first_attn => b.mix(v0, v, 0.0, 1.0, n * kv_dim),
+                        Some([a0, a1]) => b.mix(v, v0, a0, a1, n * kv_dim),
+                        None => {}
+                    }
+                }
                 // Each head's query out of its [query | gate] row.
                 let gated = Heads {
                     row: 2 * q_dim,
@@ -783,21 +873,13 @@ fn run(
         if n == 0 {
             break;
         }
-        let (rank, stride) = (layer.hc_attn.hc().up.cols, layer.hc_attn.hc().down.rows);
+        let stride = match &layer.hc_attn {
+            Residual::Hc(m) => m.down.rows,
+            Residual::Norm(_) => 0,
+        };
         let (mixed, inj) = (At(&bf.out, lo * d), At(&bf.lo, lo * stride));
-        b.hc_combine(x, mixed, inj, n, d, q.hc, rank, stride);
-        hc_mix(
-            &mut b,
-            bf,
-            layer.hc_ffn.hc(),
-            &g.hc_ffn,
-            x,
-            xb,
-            n,
-            q,
-            d,
-            eps,
-        );
+        residual_out(&mut b, &layer.hc_attn, x, mixed, inj, n, q, d);
+        residual_in(&mut b, bf, &layer.hc_ffn, &g.hc_ffn, x, xb, n, q, d, eps);
         let inj = At(&bf.lo, 0);
         match &layer.ffn {
             Ffn::Moe {
@@ -831,13 +913,12 @@ fn run(
             Ffn::Dense(e) => ffn(&mut b, s, e, xb, out, n),
             Ffn::Gelu { .. } => unreachable!("Qwen4 has no GELU MLP"),
         }
-        let rank = layer.hc_ffn.hc().up.cols;
-        b.hc_combine(x, out, inj, n, d, q.hc, rank, layer.hc_ffn.hc().down.rows);
+        residual_out(&mut b, &layer.hc_ffn, x, out, inj, n, q, d);
     }
     if rows > 0 {
         let norm = q4.out_hc.as_ref().expect("all layers offloaded");
         let last = At(&bf.x, (n - rows) * wide);
-        hc_mix(&mut b, bf, w.out_hc.hc(), norm, last, xb, rows, q, d, eps);
+        residual_in(&mut b, bf, &w.out_hc, norm, last, xb, rows, q, d, eps);
         mm(&mut b, &model.output, xb, At(&s.logits, 0), rows);
     }
     m.finish(model, b, n);

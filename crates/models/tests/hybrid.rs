@@ -24,7 +24,7 @@ const ROPE: usize = 8;
 const THETA: f64 = 1e7;
 const E: usize = 6;
 const TOP: usize = 2;
-const F: usize = 8;
+const F: usize = 32;
 const LAYERS: usize = 5;
 const EVERY: usize = 2;
 const V: usize = 64;
@@ -782,10 +782,21 @@ fn exporter_fixture_matches_hybrid_cpu() {
     let dir = std::env::var("RLI_HYBRID_FIXTURE").expect("RLI_HYBRID_FIXTURE");
     let engine = rli_models::Engine::load(format!("{dir}/tiny.gguf")).expect("load fixture");
     assert_eq!(engine.template, rli_models::ChatTemplate::Hybrid);
-    let mut model = Model::load(Gguf::open(format!("{dir}/tiny.gguf")).unwrap()).unwrap();
-    model.precise = true;
-    let v = model.vocab_size();
     let refs = std::fs::read_to_string(format!("{dir}/tiny_ref.jsonl")).expect("tiny_ref.jsonl");
+    // The CPU, then every layer on Metal where it is built.
+    for gpu in [false, cfg!(all(feature = "metal", target_os = "macos"))] {
+        let mut model = Model::load(Gguf::open(format!("{dir}/tiny.gguf")).unwrap()).unwrap();
+        model.precise = true;
+        if gpu {
+            let layers = model.cfg.n_layer;
+            rli_models::backend::attach(&mut model, layers).expect("attach Metal");
+        }
+        check_fixture(&engine, &model, &refs, if gpu { "Metal" } else { "CPU" });
+    }
+}
+
+fn check_fixture(engine: &rli_models::Engine, model: &Model, refs: &str, on: &str) {
+    let v = model.vocab_size();
     let mut n = 0;
     for line in refs.lines() {
         let r: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -826,14 +837,18 @@ fn exporter_fixture_matches_hybrid_cpu() {
                     row[id]
                 );
             }
-            assert_eq!(argmax(row), top5[0].0 as u32, "{prompt:?} position {pos}");
+            assert_eq!(
+                argmax(row),
+                top5[0].0 as u32,
+                "{on}: {prompt:?} position {pos}"
+            );
         }
         let mut got = vec![argmax(&logits[(ids.len() - 1) * v..])];
         while got.len() < greedy.len() {
             let l = model.forward(&mut s, *got.last().unwrap(), true).unwrap();
             got.push(argmax(&l));
         }
-        assert_eq!(got, greedy, "greedy tokens after {prompt:?}");
+        assert_eq!(got, greedy, "{on}: greedy tokens after {prompt:?}");
         n += 1;
     }
     assert!(n > 0, "no prompts in tiny_ref.jsonl");
@@ -841,4 +856,39 @@ fn exporter_fixture_matches_hybrid_cpu() {
 
 fn argmax(l: &[f32]) -> u32 {
     (0..l.len()).max_by(|&a, &b| l[a].total_cmp(&l[b])).unwrap() as u32
+}
+
+/// The same model with every layer on Metal: a prompt pass, then a token at a time.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_matches_the_reference() {
+    let r = random();
+    let mut m = load(&write(&r, "metal", ""));
+    rli_models::backend::attach(&mut m, LAYERS).expect("attach Metal");
+    let ids = prompt();
+    let want = reference(&r, &ids);
+    let mut s = m.new_session(256);
+    let got = m.forward_rows(&mut s, &ids, ids.len()).expect("logits");
+    let err = rel_err(&got, &want);
+    assert!(err < 1e-4, "prompt pass: relative error {err:e}");
+
+    let mut s = m.new_session(256);
+    let mut got = m.forward_rows(&mut s, &ids[..7], 7).expect("logits");
+    for &id in &ids[7..] {
+        got.extend(m.forward(&mut s, id, true).expect("logits"));
+    }
+    let err = rel_err(&got, &want);
+    assert!(err < 1e-4, "decoding: relative error {err:e}");
+}
+
+/// Expert streaming and partial offload have no hybrid kernels; they refuse rather than run.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_refuses_what_it_cannot_run() {
+    let r = random();
+    let mut m = load(&write(&r, "metal_partial", ""));
+    let err = rli_models::backend::attach(&mut m, LAYERS - 1).expect_err("partial offload");
+    assert!(err.to_string().contains("every layer"), "{err}");
+    let err = rli_models::backend::attach_experts(&mut m, 2).expect_err("streaming");
+    assert!(err.to_string().contains("expert streaming"), "{err}");
 }

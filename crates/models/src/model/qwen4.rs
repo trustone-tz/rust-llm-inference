@@ -66,9 +66,9 @@ pub(crate) enum Residual {
 }
 
 impl Residual {
-    /// The hyper-connection. The GPU backends run Qwen4 alone, which has them.
+    /// The hyper-connection. CUDA runs Qwen4 alone, which has them.
     #[cfg_attr(
-        not(any(all(feature = "metal", target_os = "macos"), feature = "cuda")),
+        not(all(feature = "cuda", not(all(feature = "metal", target_os = "macos")))),
         allow(dead_code)
     )]
     pub(crate) fn hc(&self) -> &HcMix {
