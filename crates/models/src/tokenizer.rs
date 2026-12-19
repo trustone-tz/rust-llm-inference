@@ -3,6 +3,9 @@
 //! * `llama` model: SentencePiece-style BPE driven by token scores, with `<0xXX>` byte fallback.
 //! * `gpt2` model: byte-level BPE driven by merge ranks, after a regex-style pre-tokenizer
 //!   (hand-written here to avoid a regex engine with look-ahead).
+//! * minimal-llm's byte-level BPE (`bbpe`), from the tokenizer file the GGUF embeds.
+
+mod bbpe;
 
 use crate::tools::{CALL_CLOSE, CALL_OPEN};
 use rli_gguf::{Error, Gguf, Result, Value};
@@ -50,6 +53,8 @@ enum Model {
         /// tiktoken's way): Qwen4.
         whole_words: bool,
     },
+    /// Raw-byte pieces, then the specials (`minigpt-hybrid`).
+    Bbpe(bbpe::Bbpe),
 }
 
 pub struct Tokenizer {
@@ -110,6 +115,17 @@ fn tags_are_text(token_id: &HashMap<String, u32>, types: &mut [i32]) {
 
 impl Tokenizer {
     pub fn from_gguf(g: &Gguf) -> Result<Self> {
+        if let Some(arch) = g.get("general.architecture").and_then(Value::as_str)
+            && let Some(file) = g.get(&format!("{arch}.tokenizer.bbpe"))
+        {
+            let file = file
+                .as_str()
+                .ok_or_else(|| Error::Format(format!("{arch}.tokenizer.bbpe: non-string")))?;
+            let eos = g
+                .get(&format!("{arch}.eos_token_id"))
+                .and_then(Value::as_u64);
+            return Self::from_bbpe(file, eos);
+        }
         let tokens = str_array(g, "tokenizer.ggml.tokens")?;
         let n = tokens.len();
         let num_array = |key: &str| -> Option<Vec<f32>> {
@@ -240,6 +256,64 @@ impl Tokenizer {
             bos: opt_id("tokenizer.ggml.bos_token_id")?,
             eos: opt_id("tokenizer.ggml.eos_token_id")?,
             add_bos: opt_bool("tokenizer.ggml.add_bos_token").unwrap_or(is_spm),
+        })
+    }
+
+    /// minimal-llm's byte-level BPE from its tokenizer file's text. Its pieces are named by
+    /// their bytes in GPT-2's printable form; specials are control tokens. A text starts after an
+    /// `<|endoftext|>`, as its training documents did; `eos` defaults to that token too.
+    pub fn from_bbpe(file: &str, eos: Option<u64>) -> Result<Self> {
+        let b = bbpe::parse(file)?;
+        let byte_char = bytes_to_unicode();
+        let mut tokens: Vec<String> = b
+            .pieces
+            .iter()
+            .map(|p| p.iter().map(|&x| byte_char[x as usize]).collect())
+            .collect();
+        tokens.extend(b.specials.iter().cloned());
+        let n = tokens.len();
+        let mut types = vec![1; n];
+        types[b.pieces.len()..].fill(TYPE_CONTROL);
+        // Specials last, so a piece spelled like one can't take its name.
+        let token_id: HashMap<String, u32> = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.clone(), i as u32))
+            .collect();
+        tags_are_text(&token_id, &mut types);
+        let mut specials: Vec<(String, u32)> = b
+            .specials
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(i, s)| (s.clone(), (b.pieces.len() + i) as u32))
+            .collect();
+        specials.sort_by_key(|(t, _)| Reverse(t.len()));
+        let bos = b
+            .specials
+            .iter()
+            .position(|s| s == "<|endoftext|>")
+            .map(|i| (b.pieces.len() + i) as u32)
+            .ok_or_else(|| Error::Format("bbpe tokenizer: no <|endoftext|>".into()))?;
+        let eos = match eos {
+            Some(id) if id < n as u64 => id as u32,
+            Some(id) => {
+                return Err(Error::Format(format!(
+                    "eos_token_id {id} is not in the vocabulary"
+                )));
+            }
+            None => bos,
+        };
+        Ok(Self {
+            model: Model::Bbpe(b),
+            tokens,
+            token_id,
+            scores: vec![0.0; n],
+            types,
+            specials,
+            bos: Some(bos),
+            eos: Some(eos),
+            add_bos: true,
         })
     }
 
@@ -414,6 +488,7 @@ impl Tokenizer {
                     out.extend(syms);
                 }
             }
+            Model::Bbpe(b) => b.encode(text, out),
         }
     }
 
@@ -421,15 +496,7 @@ impl Tokenizer {
     /// until none is a token. Symbols are byte spans of `text`; a heap holds the candidate pairs,
     /// so a long word costs n log n, not n² (one request of a long word could hold a core).
     fn spm_encode(&self, text: &str, out: &mut Vec<u32>) {
-        // Symbol i is text[start[i]..end[i]]; next[i] == n ends the list.
         let start: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
-        let n = start.len();
-        let mut end: Vec<usize> = start[1..].iter().copied().chain([text.len()]).collect();
-        let mut next: Vec<usize> = (1..=n).collect();
-        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
-        let mut alive = vec![true; n];
-        // (score, leftmost first, left, right, end of right when pushed)
-        let mut heap = BinaryHeap::new();
         let split_digits = matches!(
             self.model,
             Model::Spm {
@@ -437,38 +504,15 @@ impl Tokenizer {
                 ..
             }
         );
-        let push = |heap: &mut BinaryHeap<_>, l: usize, r: usize, end: &[usize]| {
-            let piece = &text[start[l]..end[r]];
+        let spans = merge_spans(&start, text.len(), |r| {
+            let piece = &text[r];
             if split_digits && piece.bytes().any(|b| b.is_ascii_digit()) {
-                return;
+                return None;
             }
-            if let Some(&id) = self.token_id.get(piece) {
-                let score = self.scores[id as usize];
-                heap.push((TotalF32(score), Reverse(l), r, end[r]));
-            }
-        };
-        for i in 1..n {
-            push(&mut heap, i - 1, i, &end);
-        }
-        while let Some((_, Reverse(l), r, r_end)) = heap.pop() {
-            if !alive[l] || next[l] != r || end[r] != r_end {
-                continue;
-            }
-            end[l] = end[r];
-            alive[r] = false;
-            next[l] = next[r];
-            if next[l] < n {
-                prev[next[l]] = l;
-                push(&mut heap, l, next[l], &end);
-            }
-            if prev[l] < n {
-                push(&mut heap, prev[l], l, &end);
-            }
-        }
-        let syms = (0..n)
-            .filter(|&i| alive[i])
-            .map(|i| &text[start[i]..end[i]]);
-        for s in syms {
+            let &id = self.token_id.get(piece)?;
+            Some(TotalF32(self.scores[id as usize]))
+        });
+        for s in spans.into_iter().map(|r| &text[r]) {
             match self.token_id.get(s) {
                 Some(&id) => out.push(id),
                 None => {
@@ -499,6 +543,11 @@ impl Tokenizer {
                     out.extend(tok.replace(SPM_SPACE, " ").as_bytes());
                 }
             }
+            Model::Bbpe(b) => match b.pieces.get(id as usize) {
+                Some(p) => out.extend(p),
+                None if self.types[id as usize] == TYPE_USER_DEFINED => out.extend(tok.as_bytes()),
+                None => {}
+            },
             Model::Bpe { char_byte, .. } => {
                 if matches!(self.types[id as usize], TYPE_CONTROL | TYPE_USER_DEFINED) {
                     if self.types[id as usize] == TYPE_USER_DEFINED {
@@ -581,6 +630,52 @@ impl Ord for TotalF32 {
     fn cmp(&self, o: &Self) -> Ordering {
         self.0.total_cmp(&o.0)
     }
+}
+
+/// Merges adjacent symbols, the pair with the greatest `key` first and the leftmost on a tie,
+/// until no pair has a key; returns the symbols' spans. Symbol i starts at `starts[i]` and ends
+/// where the next starts, the last at `len`. A heap holds the candidate pairs, so a long word
+/// costs n log n, not n² (one request of a long word could hold a core).
+fn merge_spans<K: Ord>(
+    starts: &[usize],
+    len: usize,
+    key: impl Fn(Range<usize>) -> Option<K>,
+) -> Vec<Range<usize>> {
+    // Symbol i is start[i]..end[i]; next[i] == n ends the list.
+    let n = starts.len();
+    let mut end: Vec<usize> = starts.iter().skip(1).copied().chain([len]).collect();
+    let mut next: Vec<usize> = (1..=n).collect();
+    let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+    let mut alive = vec![true; n];
+    // (key, leftmost first, left, right, end of right when pushed)
+    let mut heap = BinaryHeap::new();
+    let push = |heap: &mut BinaryHeap<_>, l: usize, r: usize, end: &[usize]| {
+        if let Some(k) = key(starts[l]..end[r]) {
+            heap.push((k, Reverse(l), r, end[r]));
+        }
+    };
+    for i in 1..n {
+        push(&mut heap, i - 1, i, &end);
+    }
+    while let Some((_, Reverse(l), r, r_end)) = heap.pop() {
+        if !alive[l] || next[l] != r || end[r] != r_end {
+            continue;
+        }
+        end[l] = end[r];
+        alive[r] = false;
+        next[l] = next[r];
+        if next[l] < n {
+            prev[next[l]] = l;
+            push(&mut heap, l, next[l], &end);
+        }
+        if prev[l] < n {
+            push(&mut heap, prev[l], l, &end);
+        }
+    }
+    (0..n)
+        .filter(|&i| alive[i])
+        .map(|i| starts[i]..end[i])
+        .collect()
 }
 
 /// Applies BPE merges in rank order, the leftmost pair on a tie, until none apply. A heap of
