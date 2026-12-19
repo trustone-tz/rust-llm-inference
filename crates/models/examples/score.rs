@@ -17,8 +17,9 @@
 //! rows API. `limit` keeps the first rows of each task.
 //!
 //! `probe`: closed-book short answers. Each line `{"id", "category", "question", "answers"}`
-//! is prompted as "Question: ...\nAnswer:", decoded greedily to the end of the line (at most
-//! 24 tokens), and passes when the reply contains an answer (case ignored).
+//! is prompted as "Question: ...\nAnswer:" after an end-of-text token, decoded greedily to the
+//! end of the line (at most 24 tokens), and passes when the reply contains an answer (case
+//! ignored).
 
 use rli_models::{Model, tokenizer::Tokenizer};
 use serde_json::Value;
@@ -326,7 +327,9 @@ fn probe(c: &Ctx, path: &str) -> Res<()> {
             .collect();
         let prompt = format!("Question: {q}\nAnswer:");
         let mut s = c.m.new_session(c.window);
-        let mut ids = c.encode(&prompt);
+        // After an end-of-text token, as `bpb` and `mc` start, and minimal-llm's references.
+        let mut ids = vec![c.eos];
+        ids.extend(c.encode(&prompt));
         let mut logits = c.m.forward_rows(&mut s, &ids, 1).expect("logits");
         let start = ids.len();
         let mut reply = String::new();
