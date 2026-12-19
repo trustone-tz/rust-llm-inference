@@ -6,7 +6,7 @@ from run to run, so compare numbers only within one table.
 ## 2026-12-19: minigpt-hybrid (minimal-llm's Qwen4-mini) against v13, CPU (Core Ultra 9 285, 24 threads, Windows)
 
 P4 (`p4_sft_hybrid`, 1,376M parameters, 48 experts with 2 used a token) and the dense v13 base it replaces
-(`cgpu\\v13_base_q8.gguf`), both Q8_0, every layer on the CPU. `bench <model> --pp 512 --tg 128 --reps 3 --gpu-layers 0` (rli
+(`cgpu\v13_base_q8.gguf`), both Q8_0, every layer on the CPU. `bench <model> --pp 512 --tg 128 --reps 3 --gpu-layers 0` (rli
 1b5e9b0); peak memory is the process's peak working set, read every 200 ms, so it counts the mapped weights the
 run touched.
 
