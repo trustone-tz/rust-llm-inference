@@ -159,6 +159,7 @@
   }
   .notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--error); font-size: 14px; }
   .notice.neutral { color: var(--muted); }
+  .notice.cut { justify-content: center; font-size: 12px; text-align: center; }
   .notice button { min-height: var(--target); padding: 0 12px; background: none; color: inherit;
     border: 1px solid currentColor; border-radius: 8px; font-size: 13px; }
   #offline { max-width: var(--column); margin: 0 auto 8px; }
@@ -223,6 +224,10 @@
   <symbol id="i-edit" viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16zM13 7l4 4"/></symbol>
   <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-good" viewBox="0 0 24 24"><path d="M7 11v9H4v-9zM7 11l4-7c1.5 0 2.5 1 2.2 2.6L12.6 10H19a2 2 0 0 1 2 2.3l-1.2 6A2 2 0 0 1 17.8 20H7"/></symbol>
+  <symbol id="i-bad" viewBox="0 0 24 24"><use href="#i-good" transform="rotate(180 12 12)"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-signout" viewBox="0 0 24 24"><path d="M10 5H5v14h5M14 8l4 4-4 4M18 12H9"/></symbol>
 </svg>
 
 <h1 class="visually-hidden">@@NAME@@</h1>
@@ -237,6 +242,7 @@
   <div id="history-undo" class="notice neutral" role="status" hidden></div>
   <p id="history-note" class="side-note"></p>
   <button id="side-settings" class="tool wide" type="button"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
+  <button id="side-signout" class="tool wide" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-signout"/></svg>Sign out</button>
 </aside>
 <div id="backdrop"></div>
 
@@ -246,6 +252,7 @@
     <button id="open-sidebar" class="tool" type="button" aria-label="Show chats" title="Show chats"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
     <span class="logo" aria-hidden="true">@@LOGO@@</span>
     <span id="status" role="status">connecting…</span>
+    <button id="export" class="tool" type="button" aria-label="Download this chat" title="Download this chat" hidden><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></button>
     <button id="new" class="tool" type="button" aria-label="New chat" title="New chat"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
   </div>
   <div id="session" aria-label="Session token totals" hidden>
@@ -348,6 +355,9 @@ const TOKEN_KEY = "rli-google-id-token";
 let idToken = null;
 let googleSignIn = false;
 let signInNeeded = false;
+// The server keeps each user's chats and their ratings of replies (`/app/*`), in place of this
+// browser's storage.
+let serverHistory = false;
 const input = $("input");
 
 // Model output is untrusted. It reaches the page only through text nodes and textContent; this
@@ -752,7 +762,7 @@ function renderContext() {
   meter.hidden = share < 0.8 && !showDetails();
   meter.classList.toggle("warn", share >= 0.8);
   meter.textContent = `${known.ctx.approx ? "≈" : ""}${count(known.ctx.n)} / ${count(maxCtx)} tokens`
-    + (share >= 1 ? " · full, start a new chat" : share >= 0.8 ? " · long chat, start a new one soon" : "");
+    + (share >= 0.8 ? " · long chat: the oldest messages are left out as it grows" : "");
 }
 
 // The conversation: `turns` is what the model is sent, in order.
@@ -763,7 +773,10 @@ let runId = 0;
 let writing = null; // The reply being generated, not yet in `turns`.
 
 // A new chat is laid out around its greeting; the first message replaces that with the conversation.
-function updateEmpty() { $("app").classList.toggle("empty", !turns.length); }
+function updateEmpty() {
+  $("app").classList.toggle("empty", !turns.length);
+  $("export").hidden = !turns.length;
+}
 
 function addUserTurn(text) {
   const turn = { role: "user", text, node: el("div", "turn user") };
@@ -793,9 +806,43 @@ function addAssistantFooter(turn) {
   turn.footer = el("div", "footer");
   turn.regenerate = toolButton("retry", "Regenerate", () => regenerate());
   turn.stats = el("span", "stats");
-  turn.footer.append(copyButton(() => turn.text.trim(), "Copy reply"), turn.regenerate, turn.stats);
+  turn.footer.append(copyButton(() => turn.text.trim(), "Copy reply"), turn.regenerate);
+  if (serverHistory) {
+    turn.rateButtons = [[1, "good", "Good reply"], [-1, "bad", "Bad reply"]].map(([value, name, label]) => {
+      const b = toolButton(name, label, () => rate(turn, value));
+      b.dataset.value = value;
+      return b;
+    });
+    turn.footer.append(...turn.rateButtons);
+    renderRating(turn);
+  }
+  turn.footer.append(turn.stats);
   turn.node.append(turn.footer);
   renderStats(turn);
+}
+
+function renderRating(turn) {
+  for (const b of turn.rateButtons ?? []) b.setAttribute("aria-pressed", String(turn.rating === Number(b.dataset.value)));
+}
+
+// A rating goes to the server with the conversation up to the reply, so it can be read without
+// the chat; the same button again takes it back.
+async function rate(turn, value) {
+  const index = turns.indexOf(turn);
+  if (index < 0 || !chatId) return;
+  const rating = turn.rating === value ? 0 : value;
+  const messages = turns.slice(0, index + 1).map((t) => ({ role: t.role, content: t.text }));
+  const system = $("system").value;
+  if (system.trim()) messages.unshift({ role: "system", content: system });
+  try {
+    await serverCall("PUT", "app/ratings", { chat_id: chatId, turn: index, rating, messages });
+  } catch {
+    announce("Couldn't save your rating. Try again.");
+    return;
+  }
+  turn.rating = rating || undefined;
+  renderRating(turn);
+  saveConversation();
 }
 
 // Only the newest exchange can be changed, and not while a reply is being written.
@@ -808,8 +855,9 @@ function refreshActions() {
   }
 }
 
-// Chats are saved in this browser, one entry each, so two tabs on different chats don't overwrite
-// each other. `chats` mirrors them and is all there is when storage is blocked.
+// Chats are saved on the server where it keeps them (`serverHistory`), else in this browser, one
+// entry each, so two tabs on different chats don't overwrite each other. `chats` mirrors them and
+// is all there is when storage is blocked; a server chat's `turns` are fetched when it is opened.
 const CHAT_PREFIX = "rli-chat:";
 const CURRENT_KEY = "rli-chat-current";
 const OLD_CHAT_KEY = "rli-chat-conversation"; // The single chat kept before there was a list.
@@ -828,15 +876,57 @@ function readChat(key) {
   }
 }
 
+// A server request with the visitor's credential; throws unless it succeeds.
+async function serverCall(method, path, body) {
+  const response = await fetch(path, {
+    method,
+    headers: { ...authHeaders(), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (response.status === 401) signInAgain();
+  if (!response.ok) throw new Error(`The server answered ${response.status}.`);
+  return response.json();
+}
+
+const NOTE_LOCAL = "Chats are saved only in this browser.";
+const NOTE_SERVER = "Chats are saved to your account.";
+
+// Saves to the server one after another, so an older copy of a chat never lands last.
+let saving = Promise.resolve();
+
 function writeChat(id) {
+  if (serverHistory) {
+    const chat = chats.get(id);
+    saving = saving
+      .then(() => serverCall("PUT", `app/chats/${id}`, chat))
+      .then(() => { $("history-note").textContent = NOTE_SERVER; })
+      .catch(() => {
+        $("history-note").textContent = "Couldn't save to your account. New messages last until this page closes.";
+      });
+    return;
+  }
   let saved = true;
   try {
     localStorage.setItem(CHAT_PREFIX + id, JSON.stringify(chats.get(id)));
   } catch {
     saved = false;
   }
-  $("history-note").textContent = saved ? "Chats are saved only in this browser."
+  $("history-note").textContent = saved ? NOTE_LOCAL
     : "Browser storage is full or blocked. New messages last until this page closes.";
+}
+
+// A server chat whose turns haven't been fetched yet gets them; null if that fails.
+async function fullChat(id) {
+  const chat = chats.get(id);
+  if (!chat || chat.turns) return chat;
+  try {
+    const data = await serverCall("GET", `app/chats/${id}`);
+    if (!Array.isArray(data?.turns)) return null;
+    chats.set(id, data);
+    return data;
+  } catch {
+    return null;
+  }
 }
 
 function setCurrent(id) {
@@ -854,8 +944,9 @@ function saveConversation() {
   chats.set(chatId, {
     title: turns[0].text.trim().replace(/\s+/g, " ").slice(0, 80),
     updated: Date.now(),
-    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx })),
+    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating })),
     session: { ...session },
+    skip,
   });
   writeChat(chatId);
   renderHistory();
@@ -905,27 +996,43 @@ function leaveChat() {
   $("history-undo").hidden = true;
 }
 
-function openChat(id) {
+async function openChat(id) {
   if (id === chatId && turns.length) {
     showDrawer(false);
     return;
   }
+  const chat = await fullChat(id);
+  if (!chat) {
+    $("history-note").textContent = "Couldn't open that chat. Try again.";
+    return;
+  }
   leaveChat();
   setCurrent(id);
-  restore(chats.get(id));
+  restore(chat);
   renderHistory();
   showDrawer(false);
   input.focus();
 }
 
 // Undo stands in for a confirmation, until the reader moves on to another chat.
-function deleteChat(id) {
+async function deleteChat(id) {
+  // Undo saves the whole chat again, so a server chat is fetched first.
+  const chat = await fullChat(id);
+  if (!chat) {
+    $("history-note").textContent = "Couldn't delete that chat. Try again.";
+    return;
+  }
   if (id === chatId) newChat();
-  const chat = chats.get(id);
   chats.delete(id);
-  try {
-    localStorage.removeItem(CHAT_PREFIX + id);
-  } catch { /* unavailable: it was never stored */ }
+  if (serverHistory) {
+    saving = saving.then(() => serverCall("DELETE", `app/chats/${id}`)).catch(() => {
+      $("history-note").textContent = "Couldn't delete that chat on the server.";
+    });
+  } else {
+    try {
+      localStorage.removeItem(CHAT_PREFIX + id);
+    } catch { /* unavailable: it was never stored */ }
+  }
   renderHistory();
   const undo = $("history-undo");
   undo.replaceChildren(el("span", "", "Chat deleted."), noticeButton("Undo", () => {
@@ -948,12 +1055,14 @@ function restore(data) {
       continue;
     }
     const turn = newAssistantTurn();
-    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx });
+    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating });
     renderBody(turn);
     addAssistantFooter(turn);
     turns.push(turn);
   }
   updateEmpty();
+  skip = data.skip ?? 0;
+  renderSkip();
   Object.assign(session, data.session);
   renderSession();
   // The last question has no reply: the conversation outgrew the context, or the page was
@@ -986,18 +1095,74 @@ function loadChats() {
   } catch { /* unavailable: start empty */ }
 }
 
-function loadCurrent() {
+async function loadCurrent() {
   let id = null;
   try {
     id = localStorage.getItem(CURRENT_KEY);
   } catch { /* unavailable: start a new chat */ }
-  $("history-note").textContent = "Chats are saved only in this browser.";
-  if (chats.has(id)) {
+  $("history-note").textContent = serverHistory ? NOTE_SERVER : NOTE_LOCAL;
+  // Only while the page is still empty: the visitor may have started typing meanwhile.
+  const chat = chats.has(id) ? await fullChat(id) : null;
+  if (chat && !turns.length && !controller) {
     chatId = id;
-    restore(chats.get(id));
+    restore(chat);
   }
   updateEmpty();
   renderHistory();
+}
+
+// The signed-in user's chats, listed; each one's turns come when it is opened.
+async function loadServerChats() {
+  try {
+    const list = await serverCall("GET", "app/chats");
+    chats.clear();
+    for (const c of list.data) chats.set(c.id, { title: c.title, updated: c.updated });
+  } catch {
+    $("history-note").textContent = "Couldn't load your chats. Reload to try again.";
+    return;
+  }
+  await loadCurrent();
+}
+
+// Long chats: the oldest exchanges stop being sent once the conversation nears the model's
+// context, so it can go on. `skip` counts the turns left out, always whole exchanges.
+let skip = 0;
+
+function setSkip(n) {
+  skip = n;
+  renderSkip();
+}
+
+function renderSkip() {
+  skip = Math.min(skip, turns.length - (turns.length % 2));
+  log.querySelector(".cut")?.remove();
+  if (!skip) return;
+  const cut = el("div", "notice neutral cut", "Messages above this line are no longer sent to the model, to fit its context.");
+  log.insertBefore(cut, turns[skip]?.node ?? null);
+}
+
+// Before a request: the last reply's size is exact, and each message since adds about a token
+// per four characters. Past three quarters of the context, the oldest exchange goes, leaving
+// room for the reply; one at a time, as each exchange adds about one.
+function fitContext() {
+  const known = turns.findLast((t) => t.ctx && !t.ctx.max);
+  if (!maxCtx || !known) return;
+  const pending = turns.slice(turns.indexOf(known) + 1).reduce((n, t) => n + Math.ceil(t.text.length / 4), 0);
+  if (known.ctx.n + pending > maxCtx * 0.75 && skip + 2 <= turns.length - 1) setSkip(skip + 2);
+}
+
+function exportChat() {
+  const lines = [`# ${document.title}: ${turns[0]?.text.trim().replace(/\s+/g, " ").slice(0, 80) ?? ""}`, ""];
+  for (const t of turns) lines.push(t.role === "user" ? "**You:**" : `**${document.title}:**`, "", t.text.trim(), "");
+  const blob = new Blob([lines.join("\n")], { type: "text/markdown" });
+  const link = el("a");
+  link.href = URL.createObjectURL(blob);
+  const d = new Date();
+  const two = (n) => String(n).padStart(2, "0");
+  const stamp = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(d.getMinutes())}`;
+  link.download = `chat-${stamp}.md`;
+  link.click();
+  URL.revokeObjectURL(link.href);
 }
 
 const HINT = `${document.title} can make mistakes. Check important answers.`;
@@ -1021,7 +1186,7 @@ function updateAction() {
 }
 
 function requestBody() {
-  const messages = turns.map((t) => ({ role: t.role, content: t.text }));
+  const messages = turns.slice(skip).map((t) => ({ role: t.role, content: t.text }));
   const system = $("system").value;
   if (system.trim()) messages.unshift({ role: "system", content: system });
   const body = {
@@ -1102,7 +1267,10 @@ function recordStopped(turn, ms) {
   turn.ctx = { n: (before?.ctx.n ?? 0) + asked + turn.chunks, approx: true };
 }
 
-async function generate() {
+// `fit`: leave out old exchanges first if the conversation nears the context (not on a retry
+// that has just done so, whose last measured size is from before).
+async function generate(fit = true) {
+  if (fit) fitContext();
   const run = ++runId;
   const turn = newAssistantTurn();
   turn.chunks = 0;
@@ -1172,6 +1340,15 @@ async function generate() {
   renderBody(turn);
 
   const hasText = turn.text !== "";
+  // Too long for the context: leave out the oldest exchange and ask again, while one remains.
+  if (failure?.tooLong && skip + 2 <= turns.length - 1) {
+    turn.node.remove();
+    setBusy(false);
+    setSkip(skip + 2);
+    saveConversation();
+    generate(false);
+    return;
+  }
   if (failure || (stopped && !hasText)) {
     setBusy(false);
     if (!hasText) turn.node.remove();
@@ -1249,6 +1426,7 @@ function editLast() {
   updateAction();
   refreshActions();
   renderContext();
+  renderSkip();
   updateEmpty();
   saveConversation();
   input.focus();
@@ -1259,6 +1437,7 @@ function newChat() {
   setCurrent(null);
   failed = null;
   turns = [];
+  skip = 0;
   log.replaceChildren();
   updateEmpty();
   resetSession();
@@ -1342,6 +1521,7 @@ async function connect() {
     $("status").textContent = "";
     maxCtx = model.max_model_len ?? 0;
     setReady(true);
+    if (serverHistory && !chats.size) loadServerChats();
   } catch {
     $("status").textContent = "offline";
   }
@@ -1381,14 +1561,38 @@ function setIdToken(token) {
   idToken = token;
   if (token) localStorage.setItem(TOKEN_KEY, token);
   else localStorage.removeItem(TOKEN_KEY);
+  const signout = $("side-signout");
+  signout.hidden = !token;
+  signout.title = token ? `Signed in as ${tokenEmail(token)}` : "";
+}
+
+function tokenEmail(jwt) {
+  try {
+    return JSON.parse(atob(jwt.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).email ?? "";
+  } catch {
+    return "";
+  }
+}
+
+// Forgets the token and, with chats on the server, every chat on the page, so the next person
+// at this browser sees none of them. Google then doesn't sign the same account in by itself.
+function signOut() {
+  window.google?.accounts.id.disableAutoSelect();
+  newChat();
+  if (serverHistory) {
+    chats.clear();
+    renderHistory();
+  }
+  setIdToken(null);
+  setSignInNeeded(true);
+  connect();
 }
 
 function setUpGoogle(clientId) {
   googleSignIn = true;
   const saved = localStorage.getItem(TOKEN_KEY);
   // A minute's margin, as the server allows for clock skew the other way.
-  if (saved && secondsLeft(saved) > 60) idToken = saved;
-  else setIdToken(null);
+  setIdToken(saved && secondsLeft(saved) > 60 ? saved : null);
   setSignInNeeded(!idToken);
   const script = document.createElement("script");
   script.src = "https://accounts.google.com/gsi/client";
@@ -1448,7 +1652,7 @@ $("sidebar").addEventListener("keydown", (e) => {
 wide.addEventListener("change", () => showDrawer(false));
 // Another tab saved or deleted a chat.
 addEventListener("storage", (e) => {
-  if (!e.key?.startsWith(CHAT_PREFIX)) return;
+  if (serverHistory || !e.key?.startsWith(CHAT_PREFIX)) return;
   loadChats();
   renderHistory();
 });
@@ -1456,6 +1660,8 @@ $("jump").addEventListener("click", toEnd);
 $("reconnect").addEventListener("click", connect);
 $("api-key").addEventListener("change", connect);
 $("side-settings").addEventListener("click", () => $("settings-dialog").showModal());
+$("side-signout").addEventListener("click", signOut);
+$("export").addEventListener("click", exportChat);
 $("close-settings").addEventListener("click", () => $("settings-dialog").close());
 // Clicking the backdrop lands on the dialog element itself; its padding is too small to mistake.
 $("settings-dialog").addEventListener("click", (e) => {
@@ -1487,13 +1693,20 @@ loadSettings();
 applyView();
 renderSession();
 setBusy(false);
-loadChats();
-loadCurrent();
+// Chats come from the server once connected where it keeps them, else from this browser.
+function loadLocalChats() {
+  loadChats();
+  loadCurrent();
+}
 fetch("auth/config")
   .then((r) => r.json())
-  .then((c) => { if (c.google_client_id) setUpGoogle(c.google_client_id); })
-  // Unreachable config only means no sign-in button; the API key path still works.
-  .catch(() => {})
+  .then((c) => {
+    serverHistory = c.history === true;
+    if (!serverHistory) loadLocalChats();
+    if (c.google_client_id) setUpGoogle(c.google_client_id);
+  })
+  // Unreachable config only means no sign-in button or server chats; the API key path still works.
+  .catch(loadLocalChats)
   .finally(connect);
 input.focus();
 </script>
