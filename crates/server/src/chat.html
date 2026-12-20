@@ -1740,8 +1740,25 @@ async function connect() {
   afterContent();
 }
 
+// Visits, counted by day where the server keeps a store: the page loading, and the sign-in card
+// being shown (once a load). Nothing about the visitor is sent.
+let signInCounted = false;
+function countEvent(event) {
+  if (!serverHistory) return;
+  fetch("events", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ event }),
+    keepalive: true,
+  }).catch(() => { /* a lost count is no loss */ });
+}
+
 // Until the visitor signs in, the card says so and nothing can be sent.
 function setSignInNeeded(on) {
+  if (on && !signInCounted) {
+    signInCounted = true;
+    countEvent("signin_shown");
+  }
   signInNeeded = on;
   $("signin-card").hidden = !on;
   input.disabled = on;
@@ -1814,6 +1831,8 @@ function setUpGoogle(clientId) {
         setIdToken(r.credential);
         setSignInNeeded(false);
         connect();
+        // Who signed in and how often, for the server's own records.
+        if (serverHistory) serverCall("POST", "app/signin", {}).catch(() => {});
       },
     });
     google.accounts.id.renderButton($("signin-button"), {
@@ -2056,6 +2075,7 @@ fetch("auth/config")
   .then((r) => r.json())
   .then((c) => {
     serverHistory = c.history === true;
+    countEvent("page");
     $("side-feedback").hidden = !serverHistory;
     showSurveyIfDue();
     if (!serverHistory) loadLocalChats();

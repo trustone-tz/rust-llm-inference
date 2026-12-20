@@ -1,5 +1,5 @@
 //! What the chat page keeps for each user on the server: their chats, their ratings of replies,
-//! their feedback, and a record of every completion. `pg::Pg` keeps them in Postgres (feature `history`); with no
+//! their feedback, a record of every completion, and who signs in and how often the page is opened. `pg::Pg` keeps them in Postgres (feature `history`); with no
 //! store the page keeps chats in the browser, and there are no ratings or records.
 
 use serde_json::Value;
@@ -81,5 +81,10 @@ pub trait Store: Send + Sync {
     fn delete_chat(&self, user: &str, id: &str) -> Result<(), String>;
     fn rate(&self, user: &str, rating: &Rating) -> Result<(), String>;
     fn feedback(&self, user: &str, feedback: &Feedback) -> Result<(), String>;
+    /// Adds one to today's count of `event`, from `EVENTS` in api.rs.
+    fn count(&self, event: &str) -> Result<(), String>;
+    /// A Google sign-in: when the user was first and last seen and how often they signed in,
+    /// and today's `signed_in` count.
+    fn signed_in(&self, user: &User) -> Result<(), String>;
     fn record(&self, user: &User, usage: &Usage) -> Result<(), String>;
 }

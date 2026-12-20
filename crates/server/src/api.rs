@@ -543,9 +543,29 @@ pub fn handle(
         (method, path) if path.starts_with("/app/") => {
             history(app, &user, method, path, &req.body, w)
         }
+        // Open, so a visitor counts before signing in: it can only add one to a fixed counter.
+        ("POST", "/events") => {
+            let Some(store) = &app.store else {
+                return http::respond(w, 404, json_ct, &error_body("this server counts nothing"));
+            };
+            let event = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| EVENTS.iter().find(|e| v["event"] == **e).copied());
+            let Some(event) = event else {
+                return http::respond(w, 400, json_ct, &error_body("unknown event"));
+            };
+            let store = Arc::clone(store);
+            std::thread::spawn(move || {
+                if let Err(e) = store.count(event) {
+                    eprintln!("chat store: {e}");
+                }
+            });
+            http::respond(w, 200, json_ct, b"{}")
+        }
         (
             _,
             "/"
+            | "/events"
             | "/healthz"
             | "/livez"
             | "/auth/config"
@@ -586,6 +606,8 @@ const REASONS: [&str; 7] = [
 ];
 const FEEDBACK_KINDS: [&str; 5] = ["problem", "idea", "quality", "other", "survey"];
 const AGAIN: [&str; 3] = ["yes", "maybe", "no"];
+/// What `/events` counts, a day at a time: the chat page loaded, and the sign-in card shown.
+const EVENTS: [&str; 2] = ["page", "signin_shown"];
 
 /// A JSON string of at most `max` characters, or nothing; anything else is an error.
 fn short_text(v: &Value, max: usize) -> Result<Option<&str>, ()> {
@@ -605,7 +627,8 @@ fn chat_id(id: &str) -> bool {
 }
 
 /// `/app/chats` (the user's chats), `/app/chats/<id>` (one, to read, save or delete) and
-/// `/app/ratings` (a rating of one reply) and `/app/feedback` (a note or the survey's answers).
+/// `/app/ratings` (a rating of one reply), `/app/feedback` (a note or the survey's answers) and
+/// `/app/signin` (a Google sign-in, counted).
 fn history(
     app: &App,
     user: &User,
@@ -643,6 +666,14 @@ fn history(
             }
             Err(e) => done(w, Err(e)),
         },
+        // A Google sign-in, which the page reports once per new token. API-key callers aren't
+        // visitors.
+        ("POST", "/app/signin") => {
+            if user.email.is_none() {
+                return ok(w, json!({}));
+            }
+            done(w, store.signed_in(user))
+        }
         ("PUT", "/app/ratings") => {
             let v = match object() {
                 Ok(v) => v,
@@ -1381,6 +1412,7 @@ mod tests {
         ratings: Mutex<Vec<(String, String, i32, i16)>>,
         last_rating: Mutex<Option<RatingDetails>>,
         feedback: Mutex<Vec<FeedbackRow>>,
+        events: Mutex<Vec<String>>,
         usage: Mutex<Vec<(User, i32)>>,
     }
 
@@ -1436,6 +1468,17 @@ mod tests {
                 f.score,
                 f.chat.is_some(),
             ));
+            Ok(())
+        }
+        fn count(&self, event: &str) -> Result<(), String> {
+            self.events.lock().unwrap().push(event.into());
+            Ok(())
+        }
+        fn signed_in(&self, user: &User) -> Result<(), String> {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("signed_in {}", user.id));
             Ok(())
         }
         fn record(&self, user: &User, u: &Usage) -> Result<(), String> {
@@ -1595,6 +1638,43 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn visits_and_sign_ins_are_counted() {
+        let (app, store) = app_with_store();
+        let event = |e: &str| json!({"event": e}).to_string();
+        // Before signing in.
+        assert_eq!(call(&app, "POST", "/events", None, &event("page")).0, 200);
+        assert_eq!(
+            call(&app, "POST", "/events", None, &event("signin_shown")).0,
+            200
+        );
+        assert_eq!(
+            call(&app, "POST", "/events", None, &event("signed_in")).0,
+            400
+        );
+        assert_eq!(call(&app, "POST", "/events", None, "nonsense").0, 400);
+        assert_eq!(call(&app, "GET", "/events", None, "").0, 405);
+        assert_eq!(call(&app, "POST", "/app/signin", None, "{}").0, 401);
+        assert_eq!(
+            call(&app, "POST", "/app/signin", Some("token-a"), "{}").0,
+            200
+        );
+        // The count runs on a thread of its own.
+        for _ in 0..100 {
+            if store.events.lock().unwrap().len() == 3 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut events = store.events.lock().unwrap().clone();
+        events.sort();
+        assert_eq!(events, ["page", "signed_in google:a", "signin_shown"]);
+        assert_eq!(
+            call(&app_without_auth(), "POST", "/events", None, &event("page")).0,
+            404
+        );
     }
 
     #[test]

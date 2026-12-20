@@ -66,6 +66,21 @@ CREATE TABLE feedback (
 );
 CREATE INDEX feedback_created_at ON feedback (created_at);
 ",
+    r"
+CREATE TABLE visitors (
+    user_id    text        PRIMARY KEY,
+    email      text,
+    first_seen timestamptz NOT NULL DEFAULT now(),
+    last_seen  timestamptz NOT NULL DEFAULT now(),
+    sign_ins   integer     NOT NULL DEFAULT 1
+);
+CREATE TABLE daily_counts (
+    day   date    NOT NULL,
+    event text    NOT NULL CHECK (event IN ('page', 'signin_shown', 'signed_in')),
+    count integer NOT NULL,
+    PRIMARY KEY (day, event)
+);
+",
 ];
 
 fn connect(url: &str) -> Result<Client, String> {
@@ -278,6 +293,35 @@ impl Store for Pg {
         })
     }
 
+    fn count(&self, event: &str) -> Result<(), String> {
+        self.with(|t| {
+            t.execute(
+                "INSERT INTO daily_counts (day, event, count) VALUES (current_date, $1, 1) \
+                 ON CONFLICT (day, event) DO UPDATE SET count = daily_counts.count + 1",
+                &[&event],
+            )
+            .map(drop)
+        })
+    }
+
+    fn signed_in(&self, user: &User) -> Result<(), String> {
+        self.with(|t| {
+            t.execute(
+                "INSERT INTO visitors (user_id, email) VALUES ($1, $2) \
+                 ON CONFLICT (user_id) DO UPDATE SET email = $2, last_seen = now(), \
+                 sign_ins = visitors.sign_ins + 1",
+                &[&user.id, &user.email],
+            )?;
+            t.execute(
+                "INSERT INTO daily_counts (day, event, count) \
+                 VALUES (current_date, 'signed_in', 1) \
+                 ON CONFLICT (day, event) DO UPDATE SET count = daily_counts.count + 1",
+                &[],
+            )
+            .map(drop)
+        })
+    }
+
     fn record(&self, user: &User, u: &Usage) -> Result<(), String> {
         self.with(|t| {
             t.execute(
@@ -318,7 +362,8 @@ mod tests {
         sql.batch_execute(
             "DELETE FROM chats WHERE user_id LIKE 'u_'; DELETE FROM ratings WHERE user_id = 'u1'; \
              DELETE FROM usage WHERE user_id = 'u1'; \
-             DELETE FROM feedback WHERE user_id = 'u1'",
+             DELETE FROM feedback WHERE user_id = 'u1'; DELETE FROM visitors WHERE user_id = 'u1'; \
+             DELETE FROM daily_counts",
         )
         .unwrap();
         let pg = Arc::new(Pg::new(url, 2).unwrap());
@@ -409,6 +454,42 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].get::<_, Option<Value>>(2), Some(chat_json.clone()));
         assert_eq!(rows[1].get::<_, Option<i16>>(1), Some(4));
+
+        let visitor = User {
+            id: "u1".into(),
+            email: Some("u1@example.com".into()),
+        };
+        pg.signed_in(&visitor).unwrap();
+        pg.signed_in(&visitor).unwrap();
+        for event in ["page", "page", "signin_shown"] {
+            pg.count(event).unwrap();
+        }
+        let n: i32 = sql
+            .query_one("SELECT sign_ins FROM visitors WHERE user_id = 'u1'", &[])
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 2);
+        let counts: Vec<(String, i32)> = sql
+            .query(
+                "SELECT event, count FROM daily_counts WHERE day = current_date ORDER BY event",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        assert_eq!(
+            counts,
+            [
+                ("page".into(), 2),
+                ("signed_in".into(), 2),
+                ("signin_shown".into(), 1)
+            ]
+        );
+        assert!(
+            pg.count("anything").is_err(),
+            "the table's check refuses it"
+        );
 
         let user = User {
             id: "u1".into(),

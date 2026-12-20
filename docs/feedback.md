@@ -11,6 +11,14 @@ two tables. Nothing reads them back through the server, so read them with `psql`
   holds the chat when the user attached it), and the survey's answers (`kind` survey, `score` 1-5,
   `again` yes, maybe or no, `text` what's missing).
 
+Two more record who comes:
+
+- `visitors`: one row per Google account that signed in on the page: `first_seen`, `last_seen`
+  and `sign_ins` (each new Google token counts, so an hour-long visit can count twice).
+- `daily_counts`: per day (UTC) and event, `page` (the page loaded), `signin_shown` (the sign-in
+  card was shown) and `signed_in`. The first two come from an open endpoint, `POST /events`,
+  which anyone can call: treat them as approximate.
+
 A brand folder (`RLI_CHAT_BRAND`) with a `preview.txt` turns on the preview notice and the survey,
 which asks once per browser after 10 replies. A `tasks.json` there (`[{"title", "prompt"}]`, at
 most 12) replaces the starters with tasks for testers.
@@ -58,6 +66,24 @@ SELECT count(*) AS answers, round(avg(score), 2) AS mean_score,
        count(*) FILTER (WHERE again = 'maybe') AS again_maybe,
        count(*) FILTER (WHERE again = 'no') AS again_no
 FROM feedback WHERE kind = 'survey';
+```
+
+Visits by day, and how many of those who saw the sign-in card signed in:
+
+```sql
+SELECT day,
+       sum(count) FILTER (WHERE event = 'page') AS pages,
+       sum(count) FILTER (WHERE event = 'signin_shown') AS asked_to_sign_in,
+       sum(count) FILTER (WHERE event = 'signed_in') AS sign_ins
+FROM daily_counts GROUP BY day ORDER BY day DESC;
+```
+
+Who came, and whether they used it (`usage` has a row per reply):
+
+```sql
+SELECT v.email, v.first_seen, v.last_seen, v.sign_ins,
+       (SELECT count(*) FROM usage u WHERE u.user_id = v.user_id) AS replies
+FROM visitors v ORDER BY v.last_seen DESC;
 ```
 
 Users are `google:<sub>` ids; `usage.email` maps them to addresses where needed. A deleted chat
