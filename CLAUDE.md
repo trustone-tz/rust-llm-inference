@@ -647,6 +647,9 @@ CI (`.github/workflows/ci.yml`) runs on pushes to `main` and on PRs: fmt and cli
 on Linux x86-64 (the only run of the AVX2 kernels; this Mac can't run them, even under Rosetta). Each job has a 4-minute timeout, so a change that
 makes it slower fails rather than creeping up. There is no macOS job, to avoid its billing: Metal
 and NEON are checked only locally, so run the tests and clippy above before pushing changes to them.
+`server-image.yml` pushes `ghcr.io/trustone-tz/rli-server:<commit>` for every commit on main
+(`docker/server.Dockerfile`: the x86-64 binary with `google-auth,history` and the entrypoint, nothing
+else); minigpt-serve copies from it by digest instead of compiling rli.
 
 Run: `rli -m model.gguf -p "prompt"` (without `-p` it starts an interactive chat), or
 `rli-server -m model.gguf --port 8080`, which also serves a chat page for manual testing at `/`
