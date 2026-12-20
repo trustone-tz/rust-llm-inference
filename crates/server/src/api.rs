@@ -1,7 +1,9 @@
 //! OpenAI-compatible endpoints: `/v1/models`, `/v1/chat/completions`, `/v1/completions`.
-//! `/` serves a small chat page for trying a model by hand.
+//! `/` serves a small chat page for trying a model by hand, and `/app/*` keeps its chats and
+//! reply ratings where the server has a store.
 
 use crate::http::{self, Request};
+use crate::store::{Rating, Store, Usage, User};
 use crate::tool_stream::{Delta, ToolStream};
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
 use rli_models::{
@@ -22,29 +24,37 @@ pub struct App {
     pub max_ctx: usize,
     pub auth: Auth,
     pub chat_page: String,
+    /// Chats, ratings and usage records; without one the page keeps chats in the browser.
+    pub store: Option<Arc<dyn Store>>,
 }
 
-/// What `/v1/*` accepts as `Authorization: Bearer <credential>`; with nothing set the API is open.
-/// The page, `/auth/config` and the health checks are always open.
+/// What `/v1/*` and `/app/*` accept as `Authorization: Bearer <credential>`; with nothing set the
+/// API is open. The page, `/auth/config` and the health checks are always open.
 #[derive(Default)]
 pub struct Auth {
     pub api_key: Option<String>,
-    /// An OAuth client ID, and the check for a Google ID token issued to it.
+    /// An OAuth client ID, and the check for a Google ID token issued to it, which gives the
+    /// token's user.
     pub google: Option<(String, IdTokenCheck)>,
 }
 
-pub type IdTokenCheck = Box<dyn Fn(&str) -> bool + Send + Sync>;
+pub type IdTokenCheck = Box<dyn Fn(&str) -> Option<User> + Send + Sync>;
 
 impl Auth {
-    fn allows(&self, header: Option<&str>) -> bool {
-        if self.api_key.is_none() && self.google.is_none() {
-            return true;
-        }
-        let Some(token) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
-            return false;
+    /// Who the credential is from, or `None` if it is missing or refused.
+    fn user(&self, header: Option<&str>) -> Option<User> {
+        let user = |id: &str| User {
+            id: id.into(),
+            email: None,
         };
-        self.api_key.as_deref().is_some_and(|k| same(k, token))
-            || self.google.as_ref().is_some_and(|(_, ok)| ok(token))
+        if self.api_key.is_none() && self.google.is_none() {
+            return Some(user("anonymous"));
+        }
+        let token = header.and_then(|h| h.strip_prefix("Bearer "))?;
+        if self.api_key.as_deref().is_some_and(|k| same(k, token)) {
+            return Some(user("api-key"));
+        }
+        self.google.as_ref().and_then(|(_, check)| check(token))
     }
 }
 
@@ -456,14 +466,23 @@ pub fn handle(
     gone: impl Fn() -> bool,
 ) -> std::io::Result<()> {
     let json_ct = "application/json";
-    if req.path.starts_with("/v1/") && !app.auth.allows(req.authorization.as_deref()) {
-        let msg = if app.auth.google.is_some() {
-            "sign in with Google, or send a valid API key"
-        } else {
-            "missing or invalid API key"
-        };
-        return http::respond(w, 401, json_ct, &error_body(msg));
-    }
+    let guarded = req.path.starts_with("/v1/") || req.path.starts_with("/app/");
+    let user = match app.auth.user(req.authorization.as_deref()) {
+        Some(u) => u,
+        None if guarded => {
+            let msg = if app.auth.google.is_some() {
+                "sign in with Google, or send a valid API key"
+            } else {
+                "missing or invalid API key"
+            };
+            return http::respond(w, 401, json_ct, &error_body(msg));
+        }
+        // An open route: nothing it does depends on who asks.
+        None => User {
+            id: String::new(),
+            email: None,
+        },
+    };
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => http::respond(w, 200, "text/html; charset=utf-8", app.chat_page.as_bytes()),
         // Cloud Run's front end keeps /healthz to itself, so outside callers check /livez.
@@ -471,7 +490,8 @@ pub fn handle(
         // What the page needs to offer sign-in; the client ID is public by design.
         ("GET", "/auth/config") => {
             let id = app.auth.google.as_ref().map(|(id, _)| id);
-            let body = json!({"google_client_id": id, "api_key": app.auth.api_key.is_some()});
+            let body = json!({"google_client_id": id, "api_key": app.auth.api_key.is_some(),
+                "history": app.store.is_some()});
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
         ("GET", "/v1/models") => {
@@ -483,8 +503,11 @@ pub fn handle(
             }]});
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
-        ("POST", "/v1/chat/completions") => complete(app, &req.body, true, w, gone),
-        ("POST", "/v1/completions") => complete(app, &req.body, false, w, gone),
+        ("POST", "/v1/chat/completions") => complete(app, &user, &req.body, true, w, gone),
+        ("POST", "/v1/completions") => complete(app, &user, &req.body, false, w, gone),
+        (method, path) if path.starts_with("/app/") => {
+            history(app, &user, method, path, &req.body, w)
+        }
         (
             _,
             "/"
@@ -510,8 +533,158 @@ fn same(key: &str, given: &str) -> bool {
             == 0
 }
 
+/// The longest chat the store keeps, as the page's JSON.
+const MAX_CHAT_BYTES: usize = 2 << 20;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_COMMENT_CHARS: usize = 2000;
+
+/// A chat ID as the page makes them, so one can't be confused with a path.
+fn chat_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `/app/chats` (the user's chats), `/app/chats/<id>` (one, to read, save or delete) and
+/// `/app/ratings` (a rating of one reply).
+fn history(
+    app: &App,
+    user: &User,
+    method: &str,
+    path: &str,
+    body: &[u8],
+    w: &mut impl Write,
+) -> std::io::Result<()> {
+    let json_ct = "application/json";
+    let respond =
+        |w: &mut _, status, msg: &str| http::respond(w, status, json_ct, &error_body(msg));
+    let Some(store) = &app.store else {
+        return respond(w, 404, "this server keeps no chats");
+    };
+    let ok = |w: &mut _, v: Value| http::respond(w, 200, json_ct, v.to_string().as_bytes());
+    let done = |w: &mut _, r: Result<(), String>| match r {
+        Ok(()) => ok(w, json!({})),
+        Err(e) => {
+            eprintln!("chat store: {e}");
+            respond(w, 503, "the chat store is unavailable; try again")
+        }
+    };
+    let object = || match serde_json::from_slice(body) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        _ => Err("request body must be a JSON object"),
+    };
+    match (method, path) {
+        ("GET", "/app/chats") => match store.chats(&user.id) {
+            Ok(list) => {
+                let data: Vec<Value> = list
+                    .into_iter()
+                    .map(|c| json!({"id": c.id, "title": c.title, "updated": c.updated_ms}))
+                    .collect();
+                ok(w, json!({ "data": data }))
+            }
+            Err(e) => done(w, Err(e)),
+        },
+        ("PUT", "/app/ratings") => {
+            let v = match object() {
+                Ok(v) => v,
+                Err(m) => return respond(w, 400, m),
+            };
+            let chat = v["chat_id"].as_str().filter(|id| chat_id(id));
+            let turn = v["turn"].as_i64().and_then(|t| i32::try_from(t).ok());
+            let rating = v["rating"].as_i64().filter(|r| (-1..=1).contains(r));
+            let comment = match &v["comment"] {
+                Value::Null => Ok(None),
+                Value::String(c) if c.chars().count() <= MAX_COMMENT_CHARS => Ok(Some(c.as_str())),
+                _ => Err(()),
+            };
+            let (Some(chat_id), Some(turn @ 0..), Some(rating), Some(_), Ok(comment)) =
+                (chat, turn, rating, v["messages"].as_array(), comment)
+            else {
+                return respond(
+                    w,
+                    400,
+                    "a rating needs `chat_id`, `turn` (0 or more), `rating` (-1, 0 or 1), \
+                     `messages` (an array) and at most a short `comment`",
+                );
+            };
+            let r = Rating {
+                chat_id,
+                turn,
+                rating: rating as i16,
+                messages: &v["messages"],
+                model: &app.engine.model_name,
+                comment,
+            };
+            done(w, store.rate(&user.id, &r))
+        }
+        (method, path) => {
+            let Some(id) = path.strip_prefix("/app/chats/").filter(|id| chat_id(id)) else {
+                return respond(w, 404, "not found");
+            };
+            match method {
+                "GET" => match store.chat(&user.id, id) {
+                    Ok(Some(chat)) => ok(w, chat),
+                    Ok(None) => respond(w, 404, "no such chat"),
+                    Err(e) => done(w, Err(e)),
+                },
+                "PUT" => {
+                    if body.len() > MAX_CHAT_BYTES {
+                        return respond(w, 413, "this chat is too long to save");
+                    }
+                    let chat = match object() {
+                        Ok(v) => v,
+                        Err(m) => return respond(w, 400, m),
+                    };
+                    let Some(title) = chat["title"].as_str() else {
+                        return respond(w, 400, "a chat needs a `title`");
+                    };
+                    let title: String = title.chars().take(MAX_TITLE_CHARS).collect();
+                    done(w, store.put_chat(&user.id, id, &title, &chat))
+                }
+                "DELETE" => done(w, store.delete_chat(&user.id, id)),
+                _ => respond(w, 405, "method not allowed"),
+            }
+        }
+    }
+}
+
+/// One line per completion for the platform's logs (JSON, which Cloud Run reads as fields), and
+/// a row in the store with who asked. Neither holds the prompt or the reply.
+fn record(app: &App, user: &User, out: &GenOutput) {
+    let finish = match out.finish {
+        Finish::Cancelled => "cancelled",
+        f => finish_reason(f),
+    };
+    let usage = Usage {
+        model: app.engine.model_name.clone(),
+        prompt_tokens: out.prompt_tokens as i32,
+        cached_tokens: (out.prompt_tokens - out.prompt_evaluated) as i32,
+        completion_tokens: out.completion_tokens as i32,
+        prompt_ms: out.prefill_secs * 1000.0,
+        completion_ms: out.decode_secs * 1000.0,
+        finish,
+    };
+    let line = json!({"severity": "INFO", "message": "completion", "model": usage.model,
+        "prompt_tokens": usage.prompt_tokens, "cached_tokens": usage.cached_tokens,
+        "completion_tokens": usage.completion_tokens, "prompt_ms": usage.prompt_ms.round(),
+        "completion_ms": usage.completion_ms.round(), "finish": finish});
+    // Not eprintln!, which panics where stderr is closed: a log line must never fail a request.
+    let _ = writeln!(std::io::stderr(), "{line}");
+    if let Some(store) = &app.store {
+        // Off the request's thread: the client's reply is already complete.
+        let (store, user) = (Arc::clone(store), user.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = store.record(&user, &usage) {
+                eprintln!("chat store: {e}");
+            }
+        });
+    }
+}
+
 fn complete(
     app: &App,
+    user: &User,
     body: &[u8],
     chat: bool,
     w: &mut impl Write,
@@ -613,6 +786,7 @@ fn complete(
 
     if !stream {
         let out = e.generate(&mut app.session(), &tokens, &params, gone, |_| true);
+        record(app, user, &out);
         if out.finish == Finish::Cancelled {
             return Ok(());
         }
@@ -670,6 +844,7 @@ fn complete(
             None => http::sse_event(w, &chunk(json!({"content": t}), None)).is_ok(),
         },
     );
+    record(app, user, &out);
     if out.finish == Finish::Cancelled {
         return Ok(());
     }
@@ -948,6 +1123,7 @@ mod tests {
             engine,
             auth: Auth::default(),
             chat_page: String::new(),
+            store: None,
         }
     }
 
@@ -996,7 +1172,15 @@ mod tests {
         let app = App {
             auth: Auth {
                 api_key: Some("k1".into()),
-                google: Some(("cid".into(), Box::new(|t| t == "good-token"))),
+                google: Some((
+                    "cid".into(),
+                    Box::new(|t| {
+                        (t == "good-token").then(|| User {
+                            id: "google:1".into(),
+                            email: None,
+                        })
+                    }),
+                )),
             },
             ..app()
         };
@@ -1017,7 +1201,7 @@ mod tests {
         let app = App {
             auth: Auth {
                 api_key: None,
-                google: Some(("cid".into(), Box::new(|_| false))),
+                google: Some(("cid".into(), Box::new(|_| None))),
             },
             ..app()
         };
@@ -1031,7 +1215,230 @@ mod tests {
         handle(&app, req, &mut out, || false).unwrap();
         let out = String::from_utf8(out).unwrap();
         let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        assert_eq!(body, json!({"google_client_id": "cid", "api_key": false}));
+        assert_eq!(
+            body,
+            json!({"google_client_id": "cid", "api_key": false, "history": false})
+        );
+    }
+
+    /// A `Store` in memory, which also keeps what `record` was given.
+    #[derive(Default)]
+    struct Memory {
+        chats: Mutex<Vec<(String, String, String, Value)>>,
+        ratings: Mutex<Vec<(String, String, i32, i16)>>,
+        usage: Mutex<Vec<(User, i32)>>,
+    }
+
+    impl Store for Memory {
+        fn chats(&self, user: &str) -> Result<Vec<crate::store::ChatSummary>, String> {
+            let c = self.chats.lock().unwrap();
+            Ok(c.iter()
+                .filter(|r| r.0 == user)
+                .map(|r| crate::store::ChatSummary {
+                    id: r.1.clone(),
+                    title: r.2.clone(),
+                    updated_ms: 1,
+                })
+                .collect())
+        }
+        fn chat(&self, user: &str, id: &str) -> Result<Option<Value>, String> {
+            let c = self.chats.lock().unwrap();
+            Ok(c.iter()
+                .find(|r| r.0 == user && r.1 == id)
+                .map(|r| r.3.clone()))
+        }
+        fn put_chat(&self, user: &str, id: &str, title: &str, chat: &Value) -> Result<(), String> {
+            let mut c = self.chats.lock().unwrap();
+            c.retain(|r| !(r.0 == user && r.1 == id));
+            c.push((user.into(), id.into(), title.into(), chat.clone()));
+            Ok(())
+        }
+        fn delete_chat(&self, user: &str, id: &str) -> Result<(), String> {
+            self.chats
+                .lock()
+                .unwrap()
+                .retain(|r| !(r.0 == user && r.1 == id));
+            Ok(())
+        }
+        fn rate(&self, user: &str, r: &Rating) -> Result<(), String> {
+            let mut v = self.ratings.lock().unwrap();
+            v.retain(|x| !(x.0 == user && x.1 == r.chat_id && x.2 == r.turn));
+            if r.rating != 0 {
+                v.push((user.into(), r.chat_id.into(), r.turn, r.rating));
+            }
+            Ok(())
+        }
+        fn record(&self, user: &User, u: &Usage) -> Result<(), String> {
+            self.usage
+                .lock()
+                .unwrap()
+                .push((user.clone(), u.completion_tokens));
+            Ok(())
+        }
+    }
+
+    /// Two users by Google token: `token-a` and `token-b`.
+    fn app_with_store() -> (App, Arc<Memory>) {
+        let store = Arc::new(Memory::default());
+        let app = App {
+            auth: Auth {
+                api_key: None,
+                google: Some((
+                    "cid".into(),
+                    Box::new(|t| {
+                        let who = t.strip_prefix("token-")?;
+                        Some(User {
+                            id: format!("google:{who}"),
+                            email: Some(format!("{who}@example.com")),
+                        })
+                    }),
+                )),
+            },
+            store: Some(Arc::clone(&store) as Arc<dyn Store>),
+            ..app()
+        };
+        (app, store)
+    }
+
+    fn call(app: &App, method: &str, path: &str, token: Option<&str>, body: &str) -> (u16, Value) {
+        let req = Request {
+            method: method.into(),
+            path: path.into(),
+            authorization: token.map(|t| format!("Bearer {t}")),
+            body: body.as_bytes().to_vec(),
+        };
+        let mut out = Vec::new();
+        handle(app, req, &mut out, || false).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        let (head, body) = out.split_once("\r\n\r\n").unwrap();
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    }
+
+    #[test]
+    fn chats_are_kept_per_user() {
+        let (app, _) = app_with_store();
+        let chat = r#"{"title":"Hello","turns":[{"role":"user","text":"hi"}]}"#;
+        assert_eq!(call(&app, "PUT", "/app/chats/c-1", None, chat).0, 401);
+        assert_eq!(
+            call(&app, "PUT", "/app/chats/c-1", Some("token-a"), chat).0,
+            200
+        );
+        let (s, list) = call(&app, "GET", "/app/chats", Some("token-a"), "");
+        assert_eq!((s, &list["data"][0]["title"]), (200, &json!("Hello")));
+        let (s, got) = call(&app, "GET", "/app/chats/c-1", Some("token-a"), "");
+        assert_eq!((s, got["turns"][0]["text"].as_str()), (200, Some("hi")));
+        // Another user sees none of it, and can't delete it.
+        assert_eq!(
+            call(&app, "GET", "/app/chats", Some("token-b"), "").1,
+            json!({"data": []})
+        );
+        assert_eq!(
+            call(&app, "GET", "/app/chats/c-1", Some("token-b"), "").0,
+            404
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/app/chats/c-1", Some("token-b"), "").0,
+            200
+        );
+        assert_eq!(
+            call(&app, "GET", "/app/chats/c-1", Some("token-a"), "").0,
+            200
+        );
+        assert_eq!(
+            call(&app, "DELETE", "/app/chats/c-1", Some("token-a"), "").0,
+            200
+        );
+        assert_eq!(
+            call(&app, "GET", "/app/chats/c-1", Some("token-a"), "").0,
+            404
+        );
+    }
+
+    #[test]
+    fn chat_requests_are_checked() {
+        let (app, _) = app_with_store();
+        let a = Some("token-a");
+        for bad in [
+            "/app/chats/",
+            "/app/chats/a%2Fb",
+            "/app/chats/a.b",
+            "/app/nothing",
+        ] {
+            assert_eq!(call(&app, "GET", bad, a, "").0, 404, "{bad}");
+        }
+        let long = format!("/app/chats/{}", "x".repeat(65));
+        assert_eq!(call(&app, "GET", &long, a, "").0, 404);
+        assert_eq!(call(&app, "PUT", "/app/chats/c", a, "[1]").0, 400);
+        assert_eq!(
+            call(&app, "PUT", "/app/chats/c", a, r#"{"turns":[]}"#).0,
+            400
+        );
+        assert_eq!(call(&app, "POST", "/app/chats/c", a, "{}").0, 405);
+        let huge = format!(r#"{{"title":"t","x":"{}"}}"#, "y".repeat(MAX_CHAT_BYTES));
+        assert_eq!(call(&app, "PUT", "/app/chats/c", a, &huge).0, 413);
+        // Without a store the page keeps chats itself.
+        assert_eq!(
+            call(&app_without_auth(), "GET", "/app/chats", None, "").0,
+            404
+        );
+    }
+
+    fn app_without_auth() -> App {
+        app()
+    }
+
+    #[test]
+    fn ratings_are_kept_and_taken_back() {
+        let (app, store) = app_with_store();
+        let a = Some("token-a");
+        let rate = |r: i64| {
+            json!({"chat_id": "c-1", "turn": 1, "rating": r,
+                "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"}]})
+            .to_string()
+        };
+        assert_eq!(call(&app, "PUT", "/app/ratings", a, &rate(-1)).0, 200);
+        assert_eq!(call(&app, "PUT", "/app/ratings", a, &rate(1)).0, 200);
+        assert_eq!(
+            *store.ratings.lock().unwrap(),
+            [("google:a".to_owned(), "c-1".to_owned(), 1, 1)]
+        );
+        assert_eq!(call(&app, "PUT", "/app/ratings", a, &rate(0)).0, 200);
+        assert!(store.ratings.lock().unwrap().is_empty());
+        for bad in [
+            json!({"chat_id": "c-1", "turn": 1, "rating": 2, "messages": []}),
+            json!({"chat_id": "c/1", "turn": 1, "rating": 1, "messages": []}),
+            json!({"chat_id": "c-1", "turn": -1, "rating": 1, "messages": []}),
+            json!({"chat_id": "c-1", "turn": 1, "rating": 1}),
+            json!({"chat_id": "c-1", "turn": 1, "rating": 1, "messages": [], "comment": 5}),
+        ] {
+            assert_eq!(
+                call(&app, "PUT", "/app/ratings", a, &bad.to_string()).0,
+                400,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn completions_are_recorded_with_who_asked() {
+        let (app, store) = app_with_store();
+        let body = json!({"prompt": "Hello", "max_tokens": 3, "temperature": 0}).to_string();
+        assert_eq!(
+            call(&app, "POST", "/v1/completions", Some("token-a"), &body).0,
+            200
+        );
+        // Written off the request's thread.
+        for _ in 0..200 {
+            if !store.usage.lock().unwrap().is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let usage = store.usage.lock().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].0.email.as_deref(), Some("a@example.com"));
+        assert!(usage[0].1 >= 1);
     }
 
     fn post(body: Value) -> Request {

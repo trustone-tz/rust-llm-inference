@@ -1,6 +1,7 @@
 //! Google ID tokens (`Sign in with Google`) as API credentials: RS256 JWTs checked against
 //! Google's published keys, the audience set to this server's OAuth client ID.
 
+use crate::store::User;
 use aws_lc_rs::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
@@ -57,8 +58,9 @@ impl GoogleAuth {
         &self.client_id
     }
 
-    /// The token's verified email address, or why it was refused.
-    pub fn verify(&self, token: &str) -> Result<String, String> {
+    /// The token's user (`google:<sub>`, Google's stable ID for the account, and its verified
+    /// email address), or why it was refused.
+    pub fn verify(&self, token: &str) -> Result<User, String> {
         let mut parts = token.split('.');
         let (Some(h), Some(p), Some(s), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -94,7 +96,14 @@ impl GoogleAuth {
         if claims["email_verified"] != true {
             return Err("email not verified".into());
         }
-        Ok(claims["email"].as_str().unwrap_or_default().to_owned())
+        let sub = claims["sub"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("no sub")?;
+        Ok(User {
+            id: format!("google:{sub}"),
+            email: claims["email"].as_str().map(str::to_owned),
+        })
     }
 
     fn key(&self, kid: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
@@ -205,7 +214,7 @@ mod tests {
 
     fn claims() -> Value {
         json!({"iss": "https://accounts.google.com", "aud": CLIENT, "exp": now() + 3600,
-               "email": "a@example.com", "email_verified": true})
+               "sub": "1234", "email": "a@example.com", "email_verified": true})
     }
 
     fn auth(fetches: Arc<AtomicUsize>) -> GoogleAuth {
@@ -229,7 +238,10 @@ mod tests {
         let a = auth(Arc::default());
         assert_eq!(
             a.verify(&token(&keypair(), "k1", claims())),
-            Ok("a@example.com".into())
+            Ok(User {
+                id: "google:1234".into(),
+                email: Some("a@example.com".into())
+            })
         );
     }
 
@@ -248,6 +260,7 @@ mod tests {
                 with(|c| c["email_verified"] = json!(false)),
                 "email not verified",
             ),
+            (with(|c| c["sub"] = json!("")), "no sub"),
         ] {
             assert_eq!(a.verify(&token(&kp, "k1", c)), Err(why.into()));
         }

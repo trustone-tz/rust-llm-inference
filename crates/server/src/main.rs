@@ -4,6 +4,9 @@ mod api;
 #[cfg(feature = "google-auth")]
 mod google;
 mod http;
+#[cfg(feature = "history")]
+mod pg;
+mod store;
 mod tool_stream;
 
 use api::{App, Auth, IdTokenCheck};
@@ -14,9 +17,11 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use store::Store;
 
 const USAGE: &str = "\
-usage: rli-server -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--gpu-layers N]
+usage: rli-server migrate
+       rli-server -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--gpu-layers N]
                   [--threads N] [--repack] [--coarse-acts] [--fp4-acts] [--draft <small.gguf>]
                   [--draft-tokens 4] [--lookup N] [--prompt-cache <dir>] [--prompt-cache-gb 4]
                   [--expert-cache-gb N]
@@ -51,6 +56,12 @@ With RLI_API_KEY set in the environment, /v1/* requires `Authorization: Bearer <
 page asks for the key in its settings. With RLI_GOOGLE_CLIENT_ID (an OAuth client ID; needs a
 build with --features google-auth), it also accepts Google ID tokens issued to that client, and the
 page shows a Sign in with Google button. Either credential then works.
+
+With DATABASE_URL (a Postgres URL; needs a build with --features history), the chat page keeps
+each user's chats on the server, under /app/*, with their ratings of replies, and every
+completion's token counts are recorded with who asked. DB_MAX_CONNECTIONS caps the connections
+(default 5). `rli-server migrate` creates or updates the tables, from DATABASE_URL_DIRECT or else
+DATABASE_URL, and exits.
 ";
 
 /// For the whole request, not each read: a client sending a byte every few seconds would
@@ -208,12 +219,45 @@ fn serve(app: &App, mut stream: TcpStream) {
 fn google_check(client_id: String) -> Result<(String, IdTokenCheck), String> {
     let g = google::GoogleAuth::new(client_id);
     let id = g.client_id().to_owned();
-    Ok((id, Box::new(move |t| g.verify(t).is_ok())))
+    Ok((id, Box::new(move |t| g.verify(t).ok())))
 }
 
 #[cfg(not(feature = "google-auth"))]
 fn google_check(_: String) -> Result<(String, IdTokenCheck), String> {
     Err("RLI_GOOGLE_CLIENT_ID needs rli-server built with --features google-auth".into())
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+#[cfg(feature = "history")]
+fn open_store(url: String) -> Result<Arc<dyn Store>, String> {
+    let max = match env("DB_MAX_CONNECTIONS") {
+        Some(n) => n.parse().map_err(|_| "DB_MAX_CONNECTIONS: invalid value")?,
+        None => 5,
+    };
+    Ok(Arc::new(pg::Pg::new(url, max)?))
+}
+
+#[cfg(not(feature = "history"))]
+fn open_store(_: String) -> Result<Arc<dyn Store>, String> {
+    Err("DATABASE_URL needs rli-server built with --features history".into())
+}
+
+#[cfg(feature = "history")]
+fn migrate() -> Result<(), String> {
+    let url = env("DATABASE_URL_DIRECT")
+        .or_else(|| env("DATABASE_URL"))
+        .ok_or("migrate needs DATABASE_URL_DIRECT or DATABASE_URL")?;
+    let n = pg::migrate(&url)?;
+    eprintln!("migrate: {n} step(s) applied");
+    Ok(())
+}
+
+#[cfg(not(feature = "history"))]
+fn migrate() -> Result<(), String> {
+    Err("migrate needs rli-server built with --features history".into())
 }
 
 fn run(a: Args) -> Result<(), String> {
@@ -264,7 +308,6 @@ fn run(a: Args) -> Result<(), String> {
         engine.prompt_cache = Some(c);
     }
     let session = engine.new_session(a.ctx);
-    let env = |name| std::env::var(name).ok().filter(|v: &String| !v.is_empty());
     // From the environment, not a flag, so the key isn't in the process list.
     let auth = Auth {
         api_key: env("RLI_API_KEY"),
@@ -283,7 +326,13 @@ fn run(a: Args) -> Result<(), String> {
         auth,
         chat_page: api::chat_page(env("RLI_CHAT_BRAND").as_deref())
             .map_err(|e| format!("RLI_CHAT_BRAND: {e}"))?,
+        store: env("DATABASE_URL").map(open_store).transpose()?,
     });
+    let store_note = if app.store.is_some() {
+        ", chats kept in Postgres"
+    } else {
+        ""
+    };
     let listener = TcpListener::bind((a.host.as_str(), a.port))
         .map_err(|e| format!("bind {}:{}: {e}", a.host, a.port))?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
@@ -293,7 +342,7 @@ fn run(a: Args) -> Result<(), String> {
         .accelerator()
         .map_or("cpu".into(), |(n, l)| format!("{n}, {l} layers"));
     eprintln!(
-        "serving {} [{backend}{draft_name}] on http://{addr}{auth_note}",
+        "serving {} [{backend}{draft_name}] on http://{addr}{auth_note}{store_note}",
         app.engine.model_name
     );
     let warming = Arc::clone(&app);
@@ -327,6 +376,15 @@ fn run(a: Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("migrate") {
+        return match migrate() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(e) => {

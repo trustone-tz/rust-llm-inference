@@ -1,0 +1,369 @@
+//! `Store` in Postgres. Built for a pooler in transaction mode (Neon's PgBouncer): every call is one
+//! transaction, so nothing depends on which server connection the pooler gives it.
+
+use crate::store::{ChatSummary, Rating, Store, Usage, User};
+use postgres::{Client, Config, Transaction};
+use serde_json::Value;
+use std::str::FromStr;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+/// Waking a suspended Neon compute takes a few seconds.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The schema, one step per entry, applied in order by `migrate`. Never edit an applied step:
+/// add another.
+const MIGRATIONS: &[&str] = &[r"
+CREATE TABLE chats (
+    user_id    text        NOT NULL,
+    id         text        NOT NULL,
+    title      text        NOT NULL,
+    data       jsonb       NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, id)
+);
+CREATE TABLE ratings (
+    user_id    text        NOT NULL,
+    chat_id    text        NOT NULL,
+    turn       integer     NOT NULL,
+    rating     smallint    NOT NULL CHECK (rating IN (-1, 1)),
+    messages   jsonb       NOT NULL,
+    model      text        NOT NULL,
+    comment    text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, chat_id, turn)
+);
+CREATE TABLE usage (
+    id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id           text        NOT NULL,
+    email             text,
+    model             text        NOT NULL,
+    prompt_tokens     integer     NOT NULL,
+    cached_tokens     integer     NOT NULL,
+    completion_tokens integer     NOT NULL,
+    prompt_ms         double precision NOT NULL,
+    completion_ms     double precision NOT NULL,
+    finish            text        NOT NULL,
+    created_at        timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX usage_created_at ON usage (created_at);
+"];
+
+fn connect(url: &str) -> Result<Client, String> {
+    let mut config = Config::from_str(url).map_err(|e| format!("database URL: {e}"))?;
+    config.connect_timeout(CONNECT_TIMEOUT);
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config
+        .connect(MakeRustlsConnect::new(tls))
+        .map_err(|e| format!("connecting to the database: {e}"))
+}
+
+/// Applies the steps of `MIGRATIONS` the database doesn't have yet. Several at once (two
+/// deploys) take turns on a lock.
+pub fn migrate(url: &str) -> Result<usize, String> {
+    let mut c = connect(url)?;
+    let mut t = c.transaction().map_err(|e| e.to_string())?;
+    let run = |t: &mut Transaction| -> Result<usize, postgres::Error> {
+        t.batch_execute(
+            "SELECT pg_advisory_xact_lock(7262011); \
+             CREATE TABLE IF NOT EXISTS rli_migrations \
+             (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
+        )?;
+        let done: i32 = t
+            .query_one("SELECT count(*)::integer FROM rli_migrations", &[])?
+            .get(0);
+        let mut applied = 0;
+        for (i, step) in MIGRATIONS.iter().enumerate().skip(done as usize) {
+            t.batch_execute(step)?;
+            t.execute(
+                "INSERT INTO rli_migrations (version) VALUES ($1)",
+                &[&(i as i32 + 1)],
+            )?;
+            applied += 1;
+        }
+        Ok(applied)
+    };
+    let applied = run(&mut t).map_err(|e| format!("migrating: {e}"))?;
+    t.commit().map_err(|e| e.to_string())?;
+    Ok(applied)
+}
+
+/// Connections made as they are needed, at most `max`, kept for the next call.
+pub struct Pg {
+    url: String,
+    max: usize,
+    /// Idle connections, and how many exist in all.
+    pool: Mutex<(Vec<Client>, usize)>,
+    freed: Condvar,
+}
+
+impl Pg {
+    /// Connects nothing yet: the first call does, so a sleeping database never delays startup.
+    pub fn new(url: String, max: usize) -> Result<Self, String> {
+        Config::from_str(&url).map_err(|e| format!("database URL: {e}"))?;
+        Ok(Pg {
+            url,
+            max: max.max(1),
+            pool: Mutex::new((Vec::new(), 0)),
+            freed: Condvar::new(),
+        })
+    }
+
+    fn take(&self) -> Result<Client, String> {
+        let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(c) = p.0.pop() {
+                return Ok(c);
+            }
+            if p.1 < self.max {
+                p.1 += 1;
+                drop(p);
+                return connect(&self.url).inspect_err(|_| self.forget());
+            }
+            p = self.freed.wait(p).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn give(&self, c: Client) {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .push(c);
+        self.freed.notify_one();
+    }
+
+    fn forget(&self) {
+        self.pool.lock().unwrap_or_else(|e| e.into_inner()).1 -= 1;
+        self.freed.notify_one();
+    }
+
+    /// Runs `f` in a transaction. A connection the database closed meanwhile (a compute that
+    /// slept, a pooler restart) is replaced and the call tried once more.
+    fn with<T>(
+        &self,
+        f: impl Fn(&mut Transaction) -> Result<T, postgres::Error>,
+    ) -> Result<T, String> {
+        for retry in [true, false] {
+            let mut c = self.take()?;
+            let r = c.transaction().and_then(|mut t| {
+                let v = f(&mut t)?;
+                t.commit()?;
+                Ok(v)
+            });
+            if c.is_closed() {
+                self.forget();
+                if retry {
+                    continue;
+                }
+            } else {
+                self.give(c);
+            }
+            return r.map_err(|e| format!("database: {e}"));
+        }
+        unreachable!("the second attempt returns")
+    }
+}
+
+impl Store for Pg {
+    fn chats(&self, user: &str) -> Result<Vec<ChatSummary>, String> {
+        self.with(|t| {
+            let rows = t.query(
+                "SELECT id, title, (extract(epoch FROM updated_at) * 1000)::bigint \
+                 FROM chats WHERE user_id = $1 ORDER BY updated_at DESC",
+                &[&user],
+            )?;
+            Ok(rows
+                .iter()
+                .map(|r| ChatSummary {
+                    id: r.get(0),
+                    title: r.get(1),
+                    updated_ms: r.get(2),
+                })
+                .collect())
+        })
+    }
+
+    fn chat(&self, user: &str, id: &str) -> Result<Option<Value>, String> {
+        self.with(|t| {
+            let row = t.query_opt(
+                "SELECT data FROM chats WHERE user_id = $1 AND id = $2",
+                &[&user, &id],
+            )?;
+            Ok(row.map(|r| r.get(0)))
+        })
+    }
+
+    fn put_chat(&self, user: &str, id: &str, title: &str, chat: &Value) -> Result<(), String> {
+        self.with(|t| {
+            t.execute(
+                "INSERT INTO chats (user_id, id, title, data) VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (user_id, id) \
+                 DO UPDATE SET title = $3, data = $4, updated_at = now()",
+                &[&user, &id, &title, chat],
+            )
+            .map(drop)
+        })
+    }
+
+    fn delete_chat(&self, user: &str, id: &str) -> Result<(), String> {
+        self.with(|t| {
+            t.execute(
+                "DELETE FROM chats WHERE user_id = $1 AND id = $2",
+                &[&user, &id],
+            )
+            .map(drop)
+        })
+    }
+
+    fn rate(&self, user: &str, r: &Rating) -> Result<(), String> {
+        self.with(|t| {
+            if r.rating == 0 {
+                return t
+                    .execute(
+                        "DELETE FROM ratings WHERE user_id = $1 AND chat_id = $2 AND turn = $3",
+                        &[&user, &r.chat_id, &r.turn],
+                    )
+                    .map(drop);
+            }
+            t.execute(
+                "INSERT INTO ratings (user_id, chat_id, turn, rating, messages, model, comment) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (user_id, chat_id, turn) DO UPDATE SET rating = $4, messages = $5, \
+                 model = $6, comment = $7, created_at = now()",
+                &[
+                    &user, &r.chat_id, &r.turn, &r.rating, r.messages, &r.model, &r.comment,
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    fn record(&self, user: &User, u: &Usage) -> Result<(), String> {
+        self.with(|t| {
+            t.execute(
+                "INSERT INTO usage (user_id, email, model, prompt_tokens, cached_tokens, \
+                 completion_tokens, prompt_ms, completion_ms, finish) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                &[
+                    &user.id,
+                    &user.email,
+                    &u.model,
+                    &u.prompt_tokens,
+                    &u.cached_tokens,
+                    &u.completion_tokens,
+                    &u.prompt_ms,
+                    &u.completion_ms,
+                    &u.finish,
+                ],
+            )
+            .map(drop)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Against a real Postgres, which CI starts: `RLI_TEST_DATABASE_URL`. Every call, the pool
+    /// under more threads than connections, and migrating twice.
+    #[test]
+    #[ignore = "needs a Postgres at RLI_TEST_DATABASE_URL"]
+    fn store_round_trip() {
+        let url = std::env::var("RLI_TEST_DATABASE_URL").expect("RLI_TEST_DATABASE_URL");
+        migrate(&url).unwrap();
+        assert_eq!(migrate(&url).unwrap(), 0, "a second run applies nothing");
+        let mut sql = connect(&url).unwrap();
+        sql.batch_execute(
+            "DELETE FROM chats WHERE user_id LIKE 'u_'; DELETE FROM ratings WHERE user_id = 'u1'; \
+             DELETE FROM usage WHERE user_id = 'u1'",
+        )
+        .unwrap();
+        let pg = Arc::new(Pg::new(url, 2).unwrap());
+        let chat = json!({"title": "Hi", "turns": [{"role": "user", "text": "héllo"}]});
+        pg.put_chat("u1", "c1", "Hi", &chat).unwrap();
+        pg.put_chat("u1", "c1", "Hi again", &chat).unwrap();
+        let list = pg.chats("u1").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].title, "Hi again");
+        assert!(list[0].updated_ms > 1_700_000_000_000);
+        assert_eq!(pg.chat("u1", "c1").unwrap(), Some(chat));
+        assert_eq!(pg.chat("u2", "c1").unwrap(), None);
+        assert!(pg.chats("u2").unwrap().is_empty());
+
+        let messages = json!([{"role": "assistant", "content": "x"}]);
+        let rating = |rating| Rating {
+            chat_id: "c1",
+            turn: 1,
+            rating,
+            messages: &messages,
+            model: "m",
+            comment: None,
+        };
+        pg.rate("u1", &rating(-1)).unwrap();
+        pg.rate("u1", &rating(1)).unwrap();
+        pg.rate("u1", &rating(0)).unwrap();
+        pg.rate("u1", &rating(1)).unwrap();
+        let rows = sql
+            .query(
+                "SELECT rating, messages FROM ratings WHERE user_id = 'u1'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, i16>(0), 1);
+        assert_eq!(rows[0].get::<_, Value>(1), messages);
+
+        let user = User {
+            id: "u1".into(),
+            email: Some("u1@example.com".into()),
+        };
+        let threads: Vec<_> = (0..6)
+            .map(|_| {
+                let (pg, user) = (Arc::clone(&pg), user.clone());
+                std::thread::spawn(move || {
+                    let usage = Usage {
+                        model: "m".into(),
+                        prompt_tokens: 10,
+                        cached_tokens: 2,
+                        completion_tokens: 5,
+                        prompt_ms: 1.5,
+                        completion_ms: 20.0,
+                        finish: "stop",
+                    };
+                    pg.record(&user, &usage).unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let pool = pg.pool.lock().unwrap();
+        assert!(
+            pool.1 <= 2 && pool.0.len() == pool.1,
+            "connections: {}",
+            pool.1
+        );
+        drop(pool);
+        let n: i64 = sql
+            .query_one(
+                "SELECT count(*) FROM usage WHERE user_id = 'u1' AND email = 'u1@example.com'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        assert_eq!(n, 6);
+
+        pg.delete_chat("u1", "c1").unwrap();
+        assert!(pg.chats("u1").unwrap().is_empty());
+    }
+}

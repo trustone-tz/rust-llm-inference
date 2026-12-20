@@ -12,6 +12,9 @@ cuda = ["rli-models/cuda"]
 # Accepts Google ID tokens on /v1/* (RLI_GOOGLE_CLIENT_ID). aws-lc-rs does both the TLS for
 # fetching Google's keys (rustls's default provider) and the RS256 checks.
 google-auth = ["dep:ureq", "dep:aws-lc-rs", "dep:base64"]
+# Keeps the chat page's chats, reply ratings and usage in Postgres (DATABASE_URL), and runs
+# `rli-server migrate`. TLS through rustls on aws-lc-rs, as google-auth's.
+history = ["dep:postgres", "dep:tokio-postgres-rustls", "dep:rustls", "dep:webpki-roots"]
 
 [dependencies]
 base64 = { version = "0.23.1", optional = true }
@@ -19,6 +22,10 @@ rli-models.workspace = true
 serde_json.workspace = true
 ureq = { version = "3.6.0", optional = true, default-features = false, features = ["rustls"] }
 aws-lc-rs = { version = "1.20", optional = true }
+postgres = { version = "0.19", features = ["with-serde_json-1"], optional = true }
+tokio-postgres-rustls = { version = "0.14", features = ["aws-lc-rs"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"], optional = true }
+webpki-roots = { version = "1", optional = true }
 
 [dev-dependencies]
 # Writes the tiny tool-calling model the server tests run.

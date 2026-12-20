@@ -1,0 +1,62 @@
+//! What the chat page keeps for each user on the server: their chats, their ratings of replies,
+//! and a record of every completion. `pg::Pg` keeps them in Postgres (feature `history`); with no
+//! store the page keeps chats in the browser, and there are no ratings or records.
+
+use serde_json::Value;
+
+/// Who a request is from, as its credential says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct User {
+    /// `google:<sub>` for a Google sign-in, `api-key` for the API key, `anonymous` on an open server.
+    pub id: String,
+    pub email: Option<String>,
+}
+
+/// A chat in the list: the chat itself is the page's own JSON, stored and returned as it is.
+pub struct ChatSummary {
+    pub id: String,
+    pub title: String,
+    /// Milliseconds since the Unix epoch.
+    pub updated_ms: i64,
+}
+
+/// A user's rating of one reply: `turn` is the reply's place in its chat, and `messages` the
+/// conversation up to and including it, so the rating can be read without the chat.
+#[cfg_attr(
+    not(feature = "history"),
+    allow(dead_code, reason = "only pg.rs reads every field")
+)]
+pub struct Rating<'a> {
+    pub chat_id: &'a str,
+    pub turn: i32,
+    /// 1 or -1; 0 takes a rating back.
+    pub rating: i16,
+    pub messages: &'a Value,
+    pub model: &'a str,
+    pub comment: Option<&'a str>,
+}
+
+/// One completion's numbers; never its text.
+#[cfg_attr(
+    not(feature = "history"),
+    allow(dead_code, reason = "only pg.rs reads every field")
+)]
+pub struct Usage {
+    pub model: String,
+    pub prompt_tokens: i32,
+    pub cached_tokens: i32,
+    pub completion_tokens: i32,
+    pub prompt_ms: f64,
+    pub completion_ms: f64,
+    pub finish: &'static str,
+}
+
+/// Every method acts on the given user's rows only.
+pub trait Store: Send + Sync {
+    fn chats(&self, user: &str) -> Result<Vec<ChatSummary>, String>;
+    fn chat(&self, user: &str, id: &str) -> Result<Option<Value>, String>;
+    fn put_chat(&self, user: &str, id: &str, title: &str, chat: &Value) -> Result<(), String>;
+    fn delete_chat(&self, user: &str, id: &str) -> Result<(), String>;
+    fn rate(&self, user: &str, rating: &Rating) -> Result<(), String>;
+    fn record(&self, user: &User, usage: &Usage) -> Result<(), String>;
+}

@@ -3,6 +3,10 @@
 # so any flag can still be passed directly.
 set -eu
 
+# A deploy's migrate step (TrustOne's runs the image with the single argument `migrate`): create
+# or update the chat store's tables from DATABASE_URL_DIRECT and exit, without any model.
+if [ "$#" -eq 1 ] && [ "$1" = migrate ]; then exec rli-server migrate; fi
+
 fetch() {
     # -C - resumes the .part an interrupted start left behind. curl drops a header given with
     # -H on a redirect to another host, so a token stays with RLI_MODEL_URL's host.
