@@ -5,10 +5,11 @@
 //! Qwen4's ([`ToolFormat::Qwen4`]), whose grammar is in `tools/qwen4.rs`.
 //!
 //! For the first two only a subset of JSON Schema is accepted: an object whose properties are all
-//! required strings, optionally limited to an enum. Anything else is an error rather than ignored,
-//! so a client never believes a constraint holds that the server doesn't know about. Qwen4 takes
-//! any schema ([`parse_any_tools`]), as coding agents need: the model is held to the functions and
-//! parameters it names, and it says which type a value is read as, but values are free text.
+//! required, each a string (optionally limited to an enum), a number or an integer. Anything else
+//! is an error rather than ignored, so a client never believes a constraint holds that the server
+//! doesn't know about. Qwen4 takes any schema ([`parse_any_tools`]), as coding agents need: the
+//! model is held to the functions and parameters it names, and it says which type a value is read
+//! as, but values are free text.
 
 use crate::tokenizer::Tokenizer;
 use serde::Serialize;
@@ -33,8 +34,27 @@ pub struct Tool {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
+    pub kind: Kind,
     /// `Some` when the value must be one of these strings.
     pub values: Option<Vec<String>>,
+}
+
+/// A parameter's JSON Schema type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    String,
+    Number,
+    Integer,
+}
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::String => "string",
+            Kind::Number => "number",
+            Kind::Integer => "integer",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,9 +225,11 @@ fn parse_parameters(v: Option<&Value>, what: &str) -> Result<Vec<Param>, String>
         let prop = props
             .get(name)
             .ok_or(format!("{what} is required but not defined"))?;
+        let (kind, values) = parse_property(prop, &what)?;
         params.push(Param {
             name: name.to_owned(),
-            values: parse_property(prop, &what)?,
+            kind,
+            values,
         });
     }
     if params.len() > MAX_PARAMS {
@@ -221,15 +243,25 @@ fn parse_parameters(v: Option<&Value>, what: &str) -> Result<Vec<Param>, String>
     Ok(params)
 }
 
-fn parse_property(v: &Value, what: &str) -> Result<Option<Vec<String>>, String> {
+fn parse_property(v: &Value, what: &str) -> Result<(Kind, Option<Vec<String>>), String> {
     let p = object(v, what)?;
     only_keys(p, &["type", "enum"], what)?;
-    if p.get("type").and_then(Value::as_str) != Some("string") {
-        return Err(format!("{what}.type must be \"string\""));
-    }
-    let Some(e) = p.get("enum") else {
-        return Ok(None);
+    let kind = match p.get("type").and_then(Value::as_str) {
+        Some("string") => Kind::String,
+        Some("number") => Kind::Number,
+        Some("integer") => Kind::Integer,
+        _ => {
+            return Err(format!(
+                "{what}.type must be \"string\", \"number\" or \"integer\""
+            ));
+        }
     };
+    let Some(e) = p.get("enum") else {
+        return Ok((kind, None));
+    };
+    if kind != Kind::String {
+        return Err(format!("{what}.enum is only for strings"));
+    }
     let e = e
         .as_array()
         .filter(|e| !e.is_empty())
@@ -242,7 +274,7 @@ fn parse_property(v: &Value, what: &str) -> Result<Option<Vec<String>>, String> 
         }
         values.push(s.to_owned());
     }
-    Ok(Some(values))
+    Ok((kind, Some(values)))
 }
 
 /// A JSON string literal, escaped as Python's `json.dumps(ensure_ascii=False)` escapes it.
@@ -309,7 +341,7 @@ impl Tool {
             .params
             .iter()
             .map(|p| {
-                let mut s = vec![field("type", "\"string\"")];
+                let mut s = vec![field("type", &json_str(p.kind.name()))];
                 if let Some(values) = &p.values {
                     let v: Vec<String> = values.iter().map(|v| json_str(v)).collect();
                     s.push(field("enum", &format!("[{}]", v.join(item))));
@@ -340,7 +372,7 @@ impl Tool {
 pub fn parse_call(body: &str, format: ToolFormat, tools: &[Tool]) -> Option<ToolCall> {
     match format {
         ToolFormat::Hermes => parse_hermes(body),
-        ToolFormat::Spark => parse_spark(body),
+        ToolFormat::Spark => parse_spark(body, tools),
         ToolFormat::Qwen4 => parse_qwen4(body, tools),
     }
 }
@@ -439,9 +471,9 @@ fn parse_hermes(body: &str) -> Option<ToolCall> {
 }
 
 /// `name<arg_key>k</arg_key><arg_value>v</arg_value>...`, whitespace allowed around the tags.
-/// Values are the text between their tags (the template writes strings as they are), and a key
-/// may appear once.
-fn parse_spark(body: &str) -> Option<ToolCall> {
+/// Values are the text between their tags (the template writes strings as they are), read as a
+/// number where `tools` declares one and the text is one, and a key may appear once.
+fn parse_spark(body: &str, tools: &[Tool]) -> Option<ToolCall> {
     const KEY: &str = "<arg_key>";
     let body = body.trim();
     let (name, mut rest) = body.split_at(body.find(KEY).unwrap_or(body.len()));
@@ -457,11 +489,12 @@ fn parse_spark(body: &str) -> Option<ToolCall> {
             .strip_prefix("<arg_value>")?
             .split_once("</arg_value>")?;
         let k = k.trim();
-        if k.is_empty()
-            || args
-                .insert(k.to_owned(), Value::String(v.to_owned()))
-                .is_some()
-        {
+        let kind = tools
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.params.iter().find(|p| p.name == k))
+            .map(|p| p.kind);
+        if k.is_empty() || args.insert(k.to_owned(), spark_value(v, kind)).is_some() {
             return None;
         }
         rest = r.trim_start();
@@ -470,6 +503,21 @@ fn parse_spark(body: &str) -> Option<ToolCall> {
         name: name.to_owned(),
         arguments: Value::Object(args).to_string(),
     })
+}
+
+/// A Spark value as its parameter's type: a number only where one is declared and the text is a
+/// JSON number of that kind.
+fn spark_value(text: &str, kind: Option<Kind>) -> Value {
+    let n = match kind {
+        Some(Kind::Number) => serde_json::from_str::<Value>(text.trim())
+            .ok()
+            .filter(Value::is_number),
+        Some(Kind::Integer) => serde_json::from_str::<Value>(text.trim())
+            .ok()
+            .filter(|v| v.is_i64() || v.is_u64()),
+        _ => None,
+    };
+    n.unwrap_or_else(|| Value::String(text.to_owned()))
 }
 
 /// Splits generated text into the text outside `<tool_call>` blocks (trimmed) and the calls.
@@ -499,9 +547,9 @@ pub fn extract_calls(text: &str, format: ToolFormat, tools: &[Tool]) -> (String,
 // Constrained decoding. Inside a `<tool_call>` block the reply must be
 //   ["\n"] {"name": NAME, "arguments": {KEY: VALUE, ...}} ["\n"]
 // with a known function name, each of its keys exactly once (in any order), enum values from
-// their list and other values JSON strings; the space after ':' and ',' is optional. It is
-// checked a byte at a time, since tokens span several JSON characters and the boundaries of the
-// literals in it. Names, keys and enum values are JSON-quoted literals in byte tries: each ends
+// their list, numbers and integers JSON numbers of that kind, and other values JSON strings; the
+// space after ':' and ',' is optional. It is checked a byte at a time, since tokens span several
+// JSON characters and the boundaries of the literals in it. Names, keys and enum values are JSON-quoted literals in byte tries: each ends
 // in its closing quote, so no literal is a prefix of another.
 
 #[derive(Debug, Default)]
@@ -555,6 +603,7 @@ struct ToolGrammar {
     keys: Trie,
     /// Per key: the trie of its enum values, if it has an enum.
     values: Vec<Option<Trie>>,
+    kinds: Vec<Kind>,
     /// Every key's bit.
     all: u64,
 }
@@ -586,6 +635,7 @@ impl Grammar {
                             })
                         })
                         .collect(),
+                    kinds: t.params.iter().map(|p| p.kind).collect(),
                     all: if t.params.len() == 64 {
                         u64::MAX
                     } else {
@@ -630,6 +680,23 @@ const QUOTE: u8 = 3;
 const COMMA: u8 = 4;
 const CLOSE: u8 = 5;
 
+// The parts of a JSON number, `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`: what has
+// been written so far. A number has no closing character: it ends at the `,` or `}` after it,
+// where the part written must be a whole number. At most `NUM_INT_DIGITS` before the point and
+// `NUM_EXP_DIGITS` in the exponent, so that every number parses: an i64 for an integer, a finite
+// f64 otherwise (serde_json refuses a call with a number out of range).
+const NUM_START: u8 = 0;
+const NUM_MINUS: u8 = 1;
+const NUM_ZERO: u8 = 2;
+const NUM_INT: u8 = 3;
+const NUM_POINT: u8 = 4;
+const NUM_FRAC: u8 = 5;
+const NUM_E: u8 = 6;
+const NUM_E_SIGN: u8 = 7;
+const NUM_EXP: u8 = 8;
+const NUM_INT_DIGITS: u8 = 18;
+const NUM_EXP_DIGITS: u8 = 2;
+
 /// Where a call is: `tool` is the function, `used` the keys written, `key` the one being given
 /// a value.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -656,6 +723,14 @@ enum St {
         used: u64,
         key: u16,
         node: u32,
+    },
+    /// In a number value, at `part` of it (`NUM_*`), with `digits` written in that part.
+    Num {
+        tool: u16,
+        used: u64,
+        key: u16,
+        part: u8,
+        digits: u8,
     },
     /// In a free string value. `esc`: 0 plain, 1 after `\`, 2 to 5 in `\u` digits.
     Str {
@@ -714,6 +789,13 @@ impl Grammar {
                 used,
                 key,
                 node: 0,
+            },
+            COLON if t.kinds[key as usize] != Kind::String => St::Num {
+                tool,
+                used,
+                key,
+                part: NUM_START,
+                digits: 0,
             },
             COLON => self.lit(QUOTE, 0, tool, used, key),
             QUOTE => St::Str { tool, used, esc: 0 },
@@ -788,6 +870,47 @@ impl Grammar {
                         key,
                         node: n,
                     },
+                }
+            }
+            St::Num {
+                tool,
+                used,
+                key,
+                part,
+                digits,
+            } => {
+                let int = self.tools[tool as usize].kinds[key as usize] == Kind::Integer;
+                let digit = b.is_ascii_digit();
+                let next = match (part, b) {
+                    (NUM_START, b'-') => NUM_MINUS,
+                    (NUM_START, b'0') => NUM_ZERO,
+                    // serde_json reads `-0` as the float -0.0, not an integer.
+                    (NUM_MINUS, b'0') if !int => NUM_ZERO,
+                    (NUM_START | NUM_MINUS, b'1'..=b'9') => NUM_INT,
+                    (NUM_INT, _) if digit && digits < NUM_INT_DIGITS => NUM_INT,
+                    (NUM_ZERO | NUM_INT, b'.') if !int => NUM_POINT,
+                    (NUM_POINT | NUM_FRAC, _) if digit => NUM_FRAC,
+                    (NUM_ZERO | NUM_INT | NUM_FRAC, b'e' | b'E') if !int => NUM_E,
+                    (NUM_E, b'+' | b'-') => NUM_E_SIGN,
+                    (NUM_E | NUM_E_SIGN, _) if digit => NUM_EXP,
+                    (NUM_EXP, _) if digit && digits < NUM_EXP_DIGITS => NUM_EXP,
+                    (NUM_ZERO | NUM_INT | NUM_FRAC | NUM_EXP, _) if !digit => {
+                        return self.step(St::After { tool, used }, b);
+                    }
+                    _ => return None,
+                };
+                // Digits counted in the integer part and the exponent, where they are bounded.
+                let digits = match next {
+                    NUM_INT | NUM_EXP if next == part => digits + 1,
+                    NUM_INT | NUM_EXP | NUM_ZERO => 1,
+                    _ => 0,
+                };
+                St::Num {
+                    tool,
+                    used,
+                    key,
+                    part: next,
+                    digits,
                 }
             }
             St::Str { tool, used, esc } => {
@@ -1142,7 +1265,7 @@ mod tests {
 
     #[test]
     fn rejects_everything_outside_the_subset() {
-        let edits: [(&str, Value); 13] = [
+        let edits: [(&str, Value); 15] = [
             ("/0/type", json!("retrieval")),
             ("/0/function/name", json!("bad name")),
             ("/0/function/strict", json!("yes")),
@@ -1162,7 +1285,15 @@ mod tests {
             ),
             (
                 "/0/function/parameters/properties/value",
-                json!({"type": "number"}),
+                json!({"type": "boolean"}),
+            ),
+            (
+                "/0/function/parameters/properties/value",
+                json!({"type": ["string", "number"]}),
+            ),
+            (
+                "/0/function/parameters/properties/value",
+                json!({"type": "number", "enum": ["1"]}),
             ),
             (
                 "/0/function/parameters/properties/value",
@@ -1244,6 +1375,94 @@ mod tests {
             (content.as_str(), calls.len()),
             ("<tool_call>oops</tool_call>", 1)
         );
+    }
+
+    fn convert() -> Value {
+        json!([{"type": "function", "function": {
+            "name": "convert",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "amount": {"type": "number"},
+                    "places": {"type": "integer"},
+                    "to": {"type": "string"}
+                },
+                "required": ["amount", "places", "to"],
+                "additionalProperties": false
+            }
+        }}])
+    }
+
+    #[test]
+    fn parses_and_renders_number_and_integer_parameters() {
+        let t = &parse_tools(&convert()).unwrap()[0];
+        let kinds: Vec<Kind> = t.params.iter().map(|p| p.kind).collect();
+        assert_eq!(kinds, [Kind::Number, Kind::Integer, Kind::String]);
+        assert_eq!(
+            t.to_json(),
+            r#"{"type": "function", "function": {"name": "convert", "parameters": {"type": "object", "properties": {"amount": {"type": "number"}, "places": {"type": "integer"}, "to": {"type": "string"}}, "required": ["amount", "places", "to"], "additionalProperties": false}}}"#
+        );
+    }
+
+    #[test]
+    fn grammar_holds_numbers_and_integers_to_json_numbers() {
+        let g = Grammar::new(&parse_tools(&convert()).unwrap());
+        let call = |amount: &str, places: &str| {
+            format!(
+                "{{\"name\": \"convert\", \"arguments\": {{\"amount\": {amount}, \"places\": {places}, \"to\": \"TZS\"}}}}"
+            )
+        };
+        for (amount, places) in [
+            ("100", "2"),
+            ("0", "0"),
+            ("-3.25", "-1"),
+            ("1.5e3", "10"),
+            ("2E-7", "0"),
+            ("0.5", "12"),
+            ("-1.5e99", "-123456789012345678"),
+            ("-0.0", "0"),
+        ] {
+            assert!(accepts(&g, &call(amount, places)), "{amount} {places}");
+        }
+        // The number may end the arguments, with no space before `}`, or come before a key.
+        assert!(accepts(
+            &g,
+            "{\"name\":\"convert\",\"arguments\":{\"to\":\"EUR\",\"places\":3,\"amount\":7}}"
+        ));
+        for (amount, places) in [
+            ("\"100\"", "2"),
+            ("01", "2"),
+            ("1.", "2"),
+            (".5", "2"),
+            ("-", "2"),
+            ("1e", "2"),
+            ("1e+", "2"),
+            ("+1", "2"),
+            ("1", "2.0"),
+            ("1", "1e2"),
+            ("1", "\"2\""),
+            ("NaN", "2"),
+            ("1 ", "2"),
+            ("1e100", "2"),
+            ("1", "-0"),
+            ("1", "1234567890123456789"),
+        ] {
+            assert!(!accepts(&g, &call(amount, places)), "{amount} {places}");
+        }
+    }
+
+    #[test]
+    fn spark_values_are_numbers_where_the_schema_says_so() {
+        let tools = parse_tools(&convert()).unwrap();
+        let call = parse_call(
+            "convert<arg_key>amount</arg_key><arg_value>12.5</arg_value><arg_key>places</arg_key>\
+             <arg_value>2.5</arg_value><arg_key>to</arg_key><arg_value>7</arg_value>",
+            ToolFormat::Spark,
+            &tools,
+        )
+        .unwrap();
+        // places isn't an integer as written, and to is a string whatever it holds.
+        assert_eq!(call.arguments, r#"{"amount":12.5,"places":"2.5","to":"7"}"#);
     }
 
     fn tools2() -> Vec<Tool> {
@@ -1341,6 +1560,19 @@ mod tests {
             "\": {}}",
             "\\u00",
             "\\\"",
+            "convert",
+            "\"amount\": ",
+            "places",
+            "100",
+            "12.5",
+            "-0",
+            "\"100\"",
+            "01",
+            "1.",
+            ".5",
+            "e+",
+            "3,",
+            "7}}",
         ] {
             v.push(t.as_bytes().to_vec());
         }
@@ -1497,20 +1729,30 @@ mod tests {
         let args = v["arguments"].as_object().unwrap();
         assert_eq!(args.len(), tool.params.len(), "{text}");
         for p in &tool.params {
-            let a = args
-                .get(&p.name)
-                .and_then(Value::as_str)
-                .unwrap_or_else(|| panic!("{text}"));
-            if let Some(values) = &p.values {
-                assert!(values.iter().any(|v| v == a), "{text}");
+            let a = args.get(&p.name).unwrap_or_else(|| panic!("{text}"));
+            match p.kind {
+                Kind::Number => assert!(a.is_number(), "{text}"),
+                Kind::Integer => assert!(a.is_i64() || a.is_u64(), "{text}"),
+                Kind::String => {
+                    let a = a.as_str().unwrap_or_else(|| panic!("{text}"));
+                    if let Some(values) = &p.values {
+                        assert!(values.iter().any(|v| v == a), "{text}");
+                    }
+                }
             }
         }
     }
 
     #[test]
     fn random_and_adversarial_logits_only_produce_valid_calls() {
-        let tools = tools2();
-        let g = Grammar::new(&tools);
+        // String parameters, then numbers and integers.
+        for tools in [tools2(), parse_tools(&convert()).unwrap()] {
+            random_calls(&tools);
+        }
+    }
+
+    fn random_calls(tools: &[Tool]) {
+        let g = Grammar::new(tools);
         let (bytes, open, close) = vocab();
         let t = TokenTable::from_bytes(bytes.clone(), Some(open), Some(close));
         let mut closed = 0;
@@ -1532,6 +1774,9 @@ mod tests {
                         b"\"evil\": \"",
                         b"other\"",
                         b"\", \"value\": \"x",
+                        // A number quoted: never valid. (`01`, `1.` and `e+` aren't favoured, being
+                        // valid inside a number, where they would make it endless.)
+                        b"\"100\"",
                     ];
                     let bias = if forbidden.contains(&tok.as_slice()) {
                         100.0
@@ -1548,7 +1793,7 @@ mod tests {
                 best.1
             });
             if let Some(text) = text {
-                check_call(&tools, &text);
+                check_call(tools, &text);
                 closed += 1;
             }
         }

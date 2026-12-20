@@ -759,8 +759,9 @@ fn tool_definitions_cannot_inject_special_tokens() {
 #[test]
 fn tools_requests_outside_the_supported_subset_get_400() {
     let srv = start_with(&tools_model(), 2048);
-    let mut number = tools_body(json!({}));
-    number["tools"][0]["function"]["parameters"]["properties"]["value"] = json!({"type": "number"});
+    let mut boolean = tools_body(json!({}));
+    boolean["tools"][0]["function"]["parameters"]["properties"]["value"] =
+        json!({"type": "boolean"});
     for (what, body) in [
         ("required", tools_body(json!({"tool_choice": "required"}))),
         (
@@ -773,13 +774,23 @@ fn tools_requests_outside_the_supported_subset_get_400() {
             "parallel",
             tools_body(json!({"parallel_tool_calls": false})),
         ),
-        ("number", number),
+        ("boolean", boolean),
     ] {
         let (st, resp) = request(&srv.addr, "POST", "/v1/chat/completions", Some(&body));
         assert_eq!(st, 400, "{what}: {resp}");
         let v: Value = serde_json::from_str(&resp).unwrap();
         assert!(v["error"]["message"].is_string(), "{what}: {resp}");
     }
+    // Numbers and integers are in the subset.
+    let mut numbers = tools_body(json!({}));
+    numbers["tools"][0]["function"]["parameters"]["properties"]["value"] =
+        json!({"type": "number"});
+    numbers["tools"][0]["function"]["parameters"]["properties"]["count"] =
+        json!({"type": "integer"});
+    numbers["tools"][0]["function"]["parameters"]["required"] =
+        json!(["form_id", "field_id", "value", "count"]);
+    let (st, resp) = request(&srv.addr, "POST", "/v1/chat/completions", Some(&numbers));
+    assert_eq!(st, 200, "numbers: {resp}");
 }
 
 /// What a coding agent sends on its second turn: any schema, the reply's calls and their results.
