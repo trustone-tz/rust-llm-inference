@@ -1,5 +1,5 @@
 //! What the chat page keeps for each user on the server: their chats, their ratings of replies,
-//! and a record of every completion. `pg::Pg` keeps them in Postgres (feature `history`); with no
+//! their feedback, and a record of every completion. `pg::Pg` keeps them in Postgres (feature `history`); with no
 //! store the page keeps chats in the browser, and there are no ratings or records.
 
 use serde_json::Value;
@@ -34,6 +34,28 @@ pub struct Rating<'a> {
     pub messages: &'a Value,
     pub model: &'a str,
     pub comment: Option<&'a str>,
+    /// What was wrong, from `REASONS` in api.rs.
+    pub reasons: &'a [&'a str],
+    /// What a good reply would have said, in the user's words.
+    pub better: Option<&'a str>,
+}
+
+/// Feedback on the whole experience rather than one reply: a note, or the survey's answers.
+#[cfg_attr(
+    not(feature = "history"),
+    allow(dead_code, reason = "only pg.rs reads every field")
+)]
+pub struct Feedback<'a> {
+    /// `problem`, `idea`, `quality`, `other` or `survey`.
+    pub kind: &'a str,
+    pub text: &'a str,
+    /// The survey's overall score, 1 to 5.
+    pub score: Option<i16>,
+    /// The survey's "would you use it again": `yes`, `maybe` or `no`.
+    pub again: Option<&'a str>,
+    /// The chat the user chose to attach, as the page keeps it.
+    pub chat: Option<&'a Value>,
+    pub model: &'a str,
 }
 
 /// One completion's numbers; never its text.
@@ -58,5 +80,6 @@ pub trait Store: Send + Sync {
     fn put_chat(&self, user: &str, id: &str, title: &str, chat: &Value) -> Result<(), String>;
     fn delete_chat(&self, user: &str, id: &str) -> Result<(), String>;
     fn rate(&self, user: &str, rating: &Rating) -> Result<(), String>;
+    fn feedback(&self, user: &str, feedback: &Feedback) -> Result<(), String>;
     fn record(&self, user: &User, usage: &Usage) -> Result<(), String>;
 }

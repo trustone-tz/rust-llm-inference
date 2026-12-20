@@ -194,13 +194,45 @@
   dialog::backdrop { background: #0005; }
   .dialog-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
   dialog h2 { font-size: 16px; margin: 0; }
-  #settings { display: flex; flex-direction: column; gap: 14px; }
-  #settings label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; font-weight: 500; }
-  #settings small { color: var(--muted); font-weight: 400; font-size: 12px; }
-  #settings label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 400; }
-  #settings label.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
-  #settings input:not([type="checkbox"]), #settings textarea, #settings select { width: 100%; padding: 8px 10px; background: var(--bg);
+  .form { display: flex; flex-direction: column; gap: 14px; }
+  .form label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; font-weight: 500; }
+  .form small { color: var(--muted); font-weight: 400; font-size: 12px; }
+  .form label.check { flex-direction: row; align-items: center; gap: 8px; font-weight: 400; }
+  .form label.check input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+  .form input:not([type="checkbox"], [type="radio"]), .form textarea, .form select { width: 100%; padding: 8px 10px; background: var(--bg);
     border: 1px solid var(--line); border-radius: 8px; resize: vertical; font-weight: 400; }
+  .form fieldset { margin: 0; padding: 0; border: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  .form legend { padding: 0; margin-bottom: 6px; font-size: 14px; font-weight: 500; }
+  /* Tick boxes and choices drawn as chips; the input stays visible for its state. */
+  .form label.chip { flex-direction: row; align-items: center; gap: 6px; min-height: var(--target); padding: 0 12px;
+    border: 1px solid var(--line); border-radius: 999px; font-weight: 400; cursor: pointer; }
+  .form label.chip:has(input:checked) { border-color: var(--accent); background: var(--surface-hover); }
+  .form label.chip input { margin: 0; accent-color: var(--accent); }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .btn { min-height: var(--target); padding: 0 14px; background: none; border: 1px solid var(--line); border-radius: 8px; font-size: 14px; }
+  .btn:hover:not(:disabled) { background: var(--surface-hover); }
+  .btn.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent); }
+  .btn.primary:hover:not(:disabled) { background: var(--accent); opacity: .9; }
+  .form-status { color: var(--muted); font-size: 13px; }
+
+  /* Feedback on one reply, under it. */
+  .rate-panel { padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+  .rate-panel p { margin: 0; font-size: 14px; font-weight: 600; }
+  .sent { color: var(--muted); font-size: 12px; margin-left: 4px; }
+
+  /* Preview: a badge in the header, a notice on the first visit, and a survey card. */
+  .badge { min-height: 24px; padding: 0 9px; background: none; border: 1px solid var(--gold); border-radius: 999px;
+    color: var(--text); font-size: 12px; font-weight: 600; }
+  .badge:hover { background: var(--surface-hover); }
+  dialog.center { margin: auto; height: fit-content; max-height: calc(100dvh - 32px); width: min(460px, calc(100vw - 32px));
+    border: 1px solid var(--line); border-radius: 14px; padding: 20px; }
+  #preview-text p { margin: 10px 0; white-space: pre-wrap; }
+  #survey { max-width: var(--column); margin: 0 auto 10px; padding: 14px 16px; border: 1px solid var(--line);
+    border-radius: 12px; background: var(--surface); gap: 12px; }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .card-head .tool { margin: -6px -8px -6px 0; }
+  .tasks-note { grid-column: 1 / -1; margin: 0 0 2px; color: var(--muted); font-size: 13px; text-align: center; }
+  #starters .clamp { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
   #advanced summary { cursor: pointer; min-height: var(--target); display: list-item; align-content: center; font-size: 14px; font-weight: 600; }
   #advanced > div { display: flex; flex-direction: column; gap: 14px; padding-top: 8px; }
   #about { margin: 0; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
@@ -227,6 +259,7 @@
   <symbol id="i-good" viewBox="0 0 24 24"><path d="M7 11v9H4v-9zM7 11l4-7c1.5 0 2.5 1 2.2 2.6L12.6 10H19a2 2 0 0 1 2 2.3l-1.2 6A2 2 0 0 1 17.8 20H7"/></symbol>
   <symbol id="i-bad" viewBox="0 0 24 24"><use href="#i-good" transform="rotate(180 12 12)"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
+  <symbol id="i-message" viewBox="0 0 24 24"><path d="M5 5h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 9h8M8 13h5"/></symbol>
   <symbol id="i-signout" viewBox="0 0 24 24"><path d="M10 5H5v14h5M14 8l4 4-4 4M18 12H9"/></symbol>
 </svg>
 
@@ -241,6 +274,7 @@
   <nav id="history" aria-label="Past chats"></nav>
   <div id="history-undo" class="notice neutral" role="status" hidden></div>
   <p id="history-note" class="side-note"></p>
+  <button id="side-feedback" class="tool wide" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-message"/></svg>Send feedback</button>
   <button id="side-settings" class="tool wide" type="button"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>Settings</button>
   <button id="side-signout" class="tool wide" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-signout"/></svg>Sign out</button>
 </aside>
@@ -251,6 +285,7 @@
   <div class="bar">
     <button id="open-sidebar" class="tool" type="button" aria-label="Show chats" title="Show chats"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
     <span class="logo" aria-hidden="true">@@LOGO@@</span>
+    <button id="preview-badge" class="badge" type="button" title="About this preview" hidden>Preview</button>
     <span id="status" role="status">connecting…</span>
     <button id="export" class="tool" type="button" aria-label="Download this chat" title="Download this chat" hidden><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></button>
     <button id="new" class="tool" type="button" aria-label="New chat" title="New chat"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
@@ -279,6 +314,18 @@
     <p><strong>Sign in with Google to start chatting.</strong> Any Google account works.</p>
     <div id="signin-button"></div>
   </div>
+  <form id="survey" class="form" aria-labelledby="survey-title" hidden>
+    <div class="card-head">
+      <strong id="survey-title">How is @@NAME@@ doing so far?</strong>
+      <button id="survey-close" class="tool" type="button" aria-label="Not now" title="Not now"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <fieldset id="survey-score"><legend>Overall, from 1 (poor) to 5 (great)</legend></fieldset>
+    <fieldset id="survey-again"><legend>Would you use it again?</legend></fieldset>
+    <label>What's missing, or would make it better?
+      <textarea id="survey-text" rows="2" maxlength="4000"></textarea>
+    </label>
+    <div class="actions"><button class="btn primary" type="submit">Send</button><span id="survey-status" class="form-status" role="status"></span></div>
+  </form>
   <form id="composer">
     <textarea id="input" rows="1" aria-label="Message" placeholder="Message @@NAME@@"></textarea>
     <button id="action" type="submit" aria-label="Send" title="Send" disabled><svg class="icon" aria-hidden="true"><use id="action-icon" href="#i-send"/></svg></button>
@@ -301,7 +348,7 @@
     <h2 id="settings-title">Settings</h2>
     <button id="close-settings" class="tool" type="button" aria-label="Close settings"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
   </div>
-  <form id="settings" method="dialog">
+  <form id="settings" class="form" method="dialog">
     <label>Theme
       <select id="theme">
         <option value="system">Match this device</option>
@@ -346,11 +393,60 @@
   </form>
 </dialog>
 
+<dialog id="feedback-dialog" aria-labelledby="feedback-title">
+  <div class="dialog-head">
+    <h2 id="feedback-title">Send feedback</h2>
+    <button id="close-feedback" class="tool" type="button" aria-label="Close feedback"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+  <form id="feedback" class="form">
+    <label>About
+      <select id="feedback-kind">
+        <option value="problem">A problem</option>
+        <option value="quality">The quality of replies</option>
+        <option value="idea">An idea</option>
+        <option value="other">Something else</option>
+      </select>
+    </label>
+    <label>Your feedback
+      <textarea id="feedback-text" rows="6" maxlength="4000" required></textarea>
+      <small>Please leave out personal or confidential details.</small>
+    </label>
+    <label class="check"><input id="feedback-chat" type="checkbox">Attach the current chat</label>
+    <div class="actions"><button class="btn primary" type="submit">Send</button><span id="feedback-status" class="form-status" role="status"></span></div>
+  </form>
+</dialog>
+
+<dialog id="preview-dialog" class="center" aria-labelledby="preview-title">
+  <h2 id="preview-title">About this preview</h2>
+  <div id="preview-text"></div>
+  <form method="dialog"><button class="btn primary" type="submit">I understand</button></form>
+</dialog>
+
+<script id="brand" type="application/json">@@BRAND@@</script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const scroller = $("scroller");
 const log = $("log");
+// The operator's brand: a preview notice (which also turns on the survey) and tasks for testers.
+// Shown only as text.
+const brand = (() => {
+  try {
+    return JSON.parse($("brand").textContent) ?? {};
+  } catch {
+    return {};
+  }
+})();
+if (Array.isArray(brand.tasks)) {
+  const note = el("p", "tasks-note", "Tasks to try. Rate each reply, and tell us what went wrong.");
+  $("starters").replaceChildren(note, ...brand.tasks.map((t) => {
+    const b = el("button");
+    b.type = "button";
+    b.dataset.prompt = t.prompt;
+    b.append(el("b", "", t.title), el("span", "clamp", t.prompt));
+    return b;
+  }));
+}
 const starters = [...document.querySelectorAll("#starters button")];
 // Credentials: a Google ID token when the server offers sign-in, otherwise the API key from
 // Settings. The token is kept in localStorage until it expires (an hour), so a reload stays
@@ -820,7 +916,8 @@ function addAssistantFooter(turn) {
       b.dataset.value = value;
       return b;
     });
-    turn.footer.append(...turn.rateButtons);
+    turn.sent = el("span", "sent", "Details sent");
+    turn.footer.append(...turn.rateButtons, turn.sent);
     renderRating(turn);
   }
   turn.footer.append(turn.stats);
@@ -830,26 +927,129 @@ function addAssistantFooter(turn) {
 
 function renderRating(turn) {
   for (const b of turn.rateButtons ?? []) b.setAttribute("aria-pressed", String(turn.rating === Number(b.dataset.value)));
+  if (turn.sent) turn.sent.hidden = !turn.rating || !turn.feedback;
 }
 
 // A rating goes to the server with the conversation up to the reply, so it can be read without
-// the chat; the same button again takes it back.
-async function rate(turn, value) {
+// the chat; null if the reply isn't in a saved chat.
+function ratingBody(turn, rating) {
   const index = turns.indexOf(turn);
-  if (index < 0 || !chatId) return;
-  const rating = turn.rating === value ? 0 : value;
+  if (index < 0 || !chatId) return null;
   const messages = turns.slice(0, index + 1).map((t) => ({ role: t.role, content: t.text }));
   const system = $("system").value;
   if (system.trim()) messages.unshift({ role: "system", content: system });
+  return { chat_id: chatId, turn: index, rating, messages };
+}
+
+// The same button again takes a rating back. A new rating opens the panel that asks for details.
+async function rate(turn, value) {
+  const rating = turn.rating === value ? 0 : value;
+  const body = ratingBody(turn, rating);
+  if (!body) return;
   try {
-    await serverCall("PUT", "app/ratings", { chat_id: chatId, turn: index, rating, messages });
+    await serverCall("PUT", "app/ratings", body);
   } catch {
     announce("Couldn't save your rating. Try again.");
     return;
   }
   turn.rating = rating || undefined;
+  turn.feedback = undefined;
   renderRating(turn);
+  renderRatePanel(turn, rating !== 0);
   saveConversation();
+}
+
+// The values match the server's list of reasons.
+const REASONS = [
+  ["wrong_facts", "Wrong facts"], ["made_up", "Made things up"], ["instructions", "Didn't follow instructions"],
+  ["language", "Wrong or poor language"], ["incomplete", "Incomplete"], ["unsafe", "Unsafe or offensive"], ["other", "Other"],
+];
+
+function textField(label, rows, max) {
+  const wrap = el("label", "", label);
+  const area = el("textarea");
+  area.rows = rows;
+  area.maxLength = max;
+  wrap.append(area);
+  return { wrap, area };
+}
+
+// Under a rated reply: what was wrong (a bad rating) and what a good reply would have said, or
+// a comment. Sent as the same rating with those details, which replace any sent before.
+function renderRatePanel(turn, open) {
+  turn.panel?.remove();
+  turn.panel = null;
+  if (!open || !turn.rating) return;
+  const bad = turn.rating === -1;
+  const panel = el("form", "rate-panel form");
+  panel.setAttribute("aria-label", bad ? "What went wrong" : "What was good");
+  panel.append(el("p", "", bad ? "What went wrong? Details help us improve it." : "Thanks! Anything to add?"));
+  const boxes = REASONS.map(([value, label]) => {
+    const box = el("input");
+    box.type = "checkbox";
+    box.value = value;
+    return [box, label];
+  });
+  if (bad) {
+    const group = el("fieldset");
+    group.append(el("legend", "visually-hidden", "Reasons"));
+    for (const [box, label] of boxes) {
+      const chip = el("label", "chip");
+      chip.append(box, label);
+      group.append(chip);
+    }
+    panel.append(group);
+  }
+  const comment = textField(bad ? "Comment (optional)" : "What was good about it? (optional)", 2, 2000);
+  panel.append(comment.wrap);
+  const better = bad ? textField("What would a good reply have said? (optional)", 3, 4000) : null;
+  if (better) panel.append(better.wrap);
+  const status = el("span", "form-status");
+  status.setAttribute("role", "status");
+  const send = el("button", "btn primary", "Send");
+  send.type = "submit";
+  const close = el("button", "btn", "Close");
+  close.type = "button";
+  close.addEventListener("click", () => renderRatePanel(turn, false));
+  const actions = el("div", "actions");
+  actions.append(send, close, status);
+  panel.append(actions);
+  panel.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const details = {
+      reasons: bad ? boxes.filter(([box]) => box.checked).map(([box]) => box.value) : [],
+      comment: comment.area.value.trim() || null,
+      better: better?.area.value.trim() || null,
+    };
+    if (!details.reasons.length && !details.comment && !details.better) {
+      status.textContent = bad ? "Pick a reason or write something first." : "Write something first, or close this.";
+      return;
+    }
+    const body = ratingBody(turn, turn.rating);
+    if (!body) return;
+    send.disabled = true;
+    status.textContent = "Sending…";
+    try {
+      await serverCall("PUT", "app/ratings", { ...body, ...details });
+    } catch {
+      send.disabled = false;
+      status.textContent = "Couldn't send. Try again.";
+      return;
+    }
+    turn.feedback = details;
+    renderRatePanel(turn, false);
+    renderRating(turn);
+    saveConversation();
+    announce("Thanks, your details were sent.");
+  });
+  panel.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") renderRatePanel(turn, false);
+  });
+  turn.node.append(panel);
+  turn.panel = panel;
+  // Keyboard users land in it; a touch keyboard isn't opened for a reply that was only liked.
+  if (bad) boxes[0][0].focus();
+  afterContent();
 }
 
 // Only the newest exchange can be changed, and not while a reply is being written.
@@ -951,7 +1151,7 @@ function saveConversation() {
   chats.set(chatId, {
     title: turns[0].text.trim().replace(/\s+/g, " ").slice(0, 80),
     updated: Date.now(),
-    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating })),
+    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback })),
     session: { ...session },
     skip,
   });
@@ -1062,7 +1262,7 @@ function restore(data) {
       continue;
     }
     const turn = newAssistantTurn();
-    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating });
+    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback });
     renderBody(turn);
     addAssistantFooter(turn);
     turns.push(turn);
@@ -1398,6 +1598,7 @@ async function generate(fit = true) {
     renderContext();
     setBusy(false);
     announce(rawOutput() ? turn.text : splitThinking(turn.text).answer);
+    countReply();
   }
   saveConversation();
   afterContent();
@@ -1631,6 +1832,141 @@ function signInAgain() {
   window.google?.accounts.id.prompt();
 }
 
+// Feedback on the whole experience, from the sidebar; it can carry the current chat.
+function openFeedback() {
+  $("feedback-status").textContent = "";
+  $("feedback-chat").checked = false;
+  $("feedback-chat").disabled = !turns.length;
+  showDrawer(false);
+  $("feedback-dialog").showModal();
+}
+
+async function sendFeedback(e) {
+  e.preventDefault();
+  const text = $("feedback-text").value.trim();
+  const status = $("feedback-status");
+  if (!text) {
+    status.textContent = "Write your feedback first.";
+    return;
+  }
+  const body = { kind: $("feedback-kind").value, text };
+  if ($("feedback-chat").checked && turns.length) {
+    body.chat = { title: turns[0].text.trim().slice(0, 80), turns: turns.map((t) => ({ role: t.role, text: t.text, rating: t.rating })) };
+  }
+  const button = $("feedback").querySelector("button[type=submit]");
+  button.disabled = true;
+  status.textContent = "Sending…";
+  try {
+    await serverCall("POST", "app/feedback", body);
+  } catch {
+    status.textContent = "Couldn't send. Try again.";
+    return;
+  } finally {
+    button.disabled = false;
+  }
+  $("feedback-text").value = "";
+  $("feedback-dialog").close();
+  announce("Thanks, your feedback was sent.");
+}
+
+// The survey: once, after a preview's tester has had SURVEY_AFTER replies in this browser.
+const SURVEY_KEY = "rli-survey";
+const SURVEY_AFTER = 10;
+const surveyOn = () => Boolean(brand.preview) && serverHistory;
+
+function surveyState() {
+  try {
+    return JSON.parse(localStorage.getItem(SURVEY_KEY)) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+function setSurveyState(state) {
+  try {
+    localStorage.setItem(SURVEY_KEY, JSON.stringify(state));
+  } catch { /* unavailable: it asks again next time */ }
+}
+
+function showSurveyIfDue() {
+  const state = surveyState();
+  $("survey").hidden = !surveyOn() || state.done || (state.replies ?? 0) < SURVEY_AFTER;
+}
+
+function countReply() {
+  if (!surveyOn()) return;
+  const state = surveyState();
+  if (state.done) return;
+  state.replies = (state.replies ?? 0) + 1;
+  setSurveyState(state);
+  showSurveyIfDue();
+}
+
+function closeSurvey() {
+  setSurveyState({ ...surveyState(), done: true });
+  $("survey").hidden = true;
+  input.focus();
+}
+
+function buildSurvey() {
+  const choices = (group, name, options) => {
+    for (const [value, label] of options) {
+      const chip = el("label", "chip");
+      const radio = el("input");
+      radio.type = "radio";
+      radio.name = name;
+      radio.value = value;
+      chip.append(radio, label);
+      $(group).append(chip);
+    }
+  };
+  choices("survey-score", "score", [1, 2, 3, 4, 5].map((n) => [String(n), String(n)]));
+  choices("survey-again", "again", [["yes", "Yes"], ["maybe", "Maybe"], ["no", "No"]]);
+}
+
+async function sendSurvey(e) {
+  e.preventDefault();
+  const form = $("survey");
+  const score = form.querySelector("input[name=score]:checked")?.value;
+  const again = form.querySelector("input[name=again]:checked")?.value;
+  const status = $("survey-status");
+  if (!score) {
+    status.textContent = "Pick a score from 1 to 5 first.";
+    return;
+  }
+  status.textContent = "Sending…";
+  try {
+    await serverCall("POST", "app/feedback", { kind: "survey", text: $("survey-text").value.trim(), score: Number(score), again: again ?? null });
+  } catch {
+    status.textContent = "Couldn't send. Try again.";
+    return;
+  }
+  closeSurvey();
+  announce("Thanks, your answers were sent.");
+}
+
+// The preview notice: on the first visit, and again whenever its text changes.
+const PREVIEW_KEY = "rli-preview-seen";
+
+function setUpPreview() {
+  if (!brand.preview) return;
+  const text = $("preview-text");
+  text.replaceChildren(...brand.preview.split(/\n\s*\n/).map((para) => el("p", "", para.trim())));
+  const badge = $("preview-badge");
+  badge.hidden = false;
+  badge.addEventListener("click", () => $("preview-dialog").showModal());
+  $("preview-dialog").addEventListener("close", () => {
+    try {
+      localStorage.setItem(PREVIEW_KEY, brand.preview);
+    } catch { /* unavailable: shown again next time */ }
+  });
+  let seen = null;
+  try {
+    seen = localStorage.getItem(PREVIEW_KEY);
+  } catch { /* unavailable: show it */ }
+  if (seen !== brand.preview) $("preview-dialog").showModal();
+}
+
 $("composer").addEventListener("submit", (e) => {
   e.preventDefault();
   submit();
@@ -1668,6 +2004,14 @@ $("jump").addEventListener("click", toEnd);
 $("reconnect").addEventListener("click", connect);
 $("api-key").addEventListener("change", connect);
 $("side-settings").addEventListener("click", () => $("settings-dialog").showModal());
+$("side-feedback").addEventListener("click", openFeedback);
+$("close-feedback").addEventListener("click", () => $("feedback-dialog").close());
+$("feedback").addEventListener("submit", sendFeedback);
+$("feedback-dialog").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();
+});
+$("survey").addEventListener("submit", sendSurvey);
+$("survey-close").addEventListener("click", closeSurvey);
 $("side-signout").addEventListener("click", signOut);
 $("export").addEventListener("click", exportChat);
 $("close-settings").addEventListener("click", () => $("settings-dialog").close());
@@ -1698,6 +2042,8 @@ try {
   document.body.classList.toggle("side-hidden", localStorage.getItem(SIDEBAR_KEY) === "1");
 } catch { /* unavailable: shown */ }
 loadSettings();
+buildSurvey();
+setUpPreview();
 applyView();
 renderSession();
 setBusy(false);
@@ -1710,6 +2056,8 @@ fetch("auth/config")
   .then((r) => r.json())
   .then((c) => {
     serverHistory = c.history === true;
+    $("side-feedback").hidden = !serverHistory;
+    showSurveyIfDue();
     if (!serverHistory) loadLocalChats();
     if (c.google_client_id) setUpGoogle(c.google_client_id);
   })

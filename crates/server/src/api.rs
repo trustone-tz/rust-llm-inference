@@ -3,7 +3,7 @@
 //! reply ratings where the server has a store.
 
 use crate::http::{self, Request};
-use crate::store::{Rating, Store, Usage, User};
+use crate::store::{Feedback, Rating, Store, Usage, User};
 use crate::tool_stream::{Delta, ToolStream};
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
 use rli_models::{
@@ -86,10 +86,13 @@ impl App {
 const CHAT_PAGE: &str = include_str!("chat.html");
 
 /// The chat page under its own name, or under the brand in `dir`: `name.txt`, `logo.svg` and
-/// `icon.svg`. The operator's files are trusted: the logo is inlined as markup.
+/// `icon.svg`, and optionally `preview.txt` (a notice that makes the page a preview, which also
+/// asks for a short survey) and `tasks.json` (`[{"title", "prompt"}]`, tasks for testers in place
+/// of the starters). The operator's files are trusted: the logo is inlined as markup. The notice
+/// and tasks reach the page as JSON and are shown as text.
 pub fn chat_page(dir: Option<&str>) -> Result<String, String> {
     let Some(dir) = dir else {
-        return Ok(fill_page("rli", "rli", ""));
+        return Ok(fill_page("rli", "rli", "", &json!({})));
     };
     let read = |file| {
         let path = std::path::Path::new(dir).join(file);
@@ -109,14 +112,44 @@ pub fn chat_page(dir: Option<&str>) -> Result<String, String> {
         .collect();
     let icon =
         format!(r#"<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,{icon}">"#);
-    Ok(fill_page(&name, &read("logo.svg")?, &icon))
+    let optional = |file| {
+        let path = std::path::Path::new(dir).join(file);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    };
+    let mut brand = json!({});
+    if let Some(text) = optional("preview.txt")? {
+        brand["preview"] = json!(text.trim());
+    }
+    if let Some(text) = optional("tasks.json")? {
+        let tasks: Value = serde_json::from_str(&text).map_err(|e| format!("tasks.json: {e}"))?;
+        let valid = tasks.as_array().is_some_and(|a| {
+            (1..=MAX_TASKS).contains(&a.len())
+                && a.iter()
+                    .all(|t| t["title"].is_string() && t["prompt"].is_string())
+        });
+        if !valid {
+            return Err(format!(
+                "tasks.json: 1 to {MAX_TASKS} tasks, each with a `title` and a `prompt`"
+            ));
+        }
+        brand["tasks"] = tasks;
+    }
+    Ok(fill_page(&name, &read("logo.svg")?, &icon, &brand))
 }
 
-fn fill_page(name: &str, logo: &str, icon: &str) -> String {
+const MAX_TASKS: usize = 12;
+
+/// `brand` goes into a JSON script element, where only `<` could end it early.
+fn fill_page(name: &str, logo: &str, icon: &str, brand: &Value) -> String {
     CHAT_PAGE
         .replace("@@NAME@@", name)
         .replace("@@LOGO@@", logo)
         .replace("@@ICON@@", icon)
+        .replace("@@BRAND@@", &brand.to_string().replace('<', "\\u003c"))
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -539,6 +572,29 @@ fn same(key: &str, given: &str) -> bool {
 const MAX_CHAT_BYTES: usize = 2 << 20;
 const MAX_TITLE_CHARS: usize = 200;
 const MAX_COMMENT_CHARS: usize = 2000;
+/// A better reply, or a feedback note, in the user's own words.
+const MAX_TEXT_CHARS: usize = 4000;
+/// What can be wrong with a reply; the page offers these as tick boxes.
+const REASONS: [&str; 7] = [
+    "wrong_facts",
+    "made_up",
+    "instructions",
+    "language",
+    "incomplete",
+    "unsafe",
+    "other",
+];
+const FEEDBACK_KINDS: [&str; 5] = ["problem", "idea", "quality", "other", "survey"];
+const AGAIN: [&str; 3] = ["yes", "maybe", "no"];
+
+/// A JSON string of at most `max` characters, or nothing; anything else is an error.
+fn short_text(v: &Value, max: usize) -> Result<Option<&str>, ()> {
+    match v {
+        Value::Null => Ok(None),
+        Value::String(t) if t.chars().count() <= max => Ok(Some(t.as_str())),
+        _ => Err(()),
+    }
+}
 
 /// A chat ID as the page makes them, so one can't be confused with a path.
 fn chat_id(id: &str) -> bool {
@@ -549,7 +605,7 @@ fn chat_id(id: &str) -> bool {
 }
 
 /// `/app/chats` (the user's chats), `/app/chats/<id>` (one, to read, save or delete) and
-/// `/app/ratings` (a rating of one reply).
+/// `/app/ratings` (a rating of one reply) and `/app/feedback` (a note or the survey's answers).
 fn history(
     app: &App,
     user: &User,
@@ -595,19 +651,43 @@ fn history(
             let chat = v["chat_id"].as_str().filter(|id| chat_id(id));
             let turn = v["turn"].as_i64().and_then(|t| i32::try_from(t).ok());
             let rating = v["rating"].as_i64().filter(|r| (-1..=1).contains(r));
-            let comment = match &v["comment"] {
-                Value::Null => Ok(None),
-                Value::String(c) if c.chars().count() <= MAX_COMMENT_CHARS => Ok(Some(c.as_str())),
-                _ => Err(()),
+            let comment = short_text(&v["comment"], MAX_COMMENT_CHARS);
+            let better = short_text(&v["better"], MAX_TEXT_CHARS);
+            let reasons: Option<Vec<&str>> = match &v["reasons"] {
+                Value::Null => Some(Vec::new()),
+                Value::Array(a) => a
+                    .iter()
+                    .map(|r| r.as_str().filter(|r| REASONS.contains(r)))
+                    .collect(),
+                _ => None,
             };
-            let (Some(chat_id), Some(turn @ 0..), Some(rating), Some(_), Ok(comment)) =
-                (chat, turn, rating, v["messages"].as_array(), comment)
+            let reasons = reasons.filter(|r| {
+                r.len() <= REASONS.len() && r.iter().enumerate().all(|(i, x)| !r[..i].contains(x))
+            });
+            let (
+                Some(chat_id),
+                Some(turn @ 0..),
+                Some(rating),
+                Some(_),
+                Ok(comment),
+                Ok(better),
+                Some(reasons),
+            ) = (
+                chat,
+                turn,
+                rating,
+                v["messages"].as_array(),
+                comment,
+                better,
+                reasons,
+            )
             else {
                 return respond(
                     w,
                     400,
-                    "a rating needs `chat_id`, `turn` (0 or more), `rating` (-1, 0 or 1), \
-                     `messages` (an array) and at most a short `comment`",
+                    "a rating needs `chat_id`, `turn` (0 or more), `rating` (-1, 0 or 1) and \
+                     `messages` (an array); it may have a short `comment`, `reasons` from a \
+                     fixed list, and a `better` reply",
                 );
             };
             let r = Rating {
@@ -617,8 +697,65 @@ fn history(
                 messages: &v["messages"],
                 model: &app.engine.model_name,
                 comment,
+                reasons: &reasons,
+                better,
             };
             done(w, store.rate(&user.id, &r))
+        }
+        ("POST", "/app/feedback") => {
+            if body.len() > MAX_CHAT_BYTES {
+                return respond(w, 413, "this feedback is too long to save");
+            }
+            let v = match object() {
+                Ok(v) => v,
+                Err(m) => return respond(w, 400, m),
+            };
+            let kind = v["kind"].as_str().filter(|k| FEEDBACK_KINDS.contains(k));
+            let text = match short_text(&v["text"], MAX_TEXT_CHARS) {
+                Ok(t) => Ok(t.unwrap_or("")),
+                Err(()) => Err(()),
+            };
+            let score = match &v["score"] {
+                Value::Null => Ok(None),
+                s => s
+                    .as_i64()
+                    .filter(|s| (1..=5).contains(s))
+                    .map(|s| Some(s as i16))
+                    .ok_or(()),
+            };
+            let again = match &v["again"] {
+                Value::Null => Ok(None),
+                a => a.as_str().filter(|a| AGAIN.contains(a)).map(Some).ok_or(()),
+            };
+            let chat = match &v["chat"] {
+                Value::Null => Ok(None),
+                c @ Value::Object(_) => Ok(Some(c)),
+                _ => Err(()),
+            };
+            let (Some(kind), Ok(text), Ok(score), Ok(again), Ok(chat)) =
+                (kind, text, score, again, chat)
+            else {
+                return respond(
+                    w,
+                    400,
+                    "feedback needs a `kind` from a fixed list and a short `text`; it may have \
+                     a `score` (1 to 5), `again` (yes, maybe or no) and a `chat` (an object)",
+                );
+            };
+            // A note needs words; the survey needs at least its score.
+            if (kind == "survey" && score.is_none()) || (kind != "survey" && text.trim().is_empty())
+            {
+                return respond(w, 400, "a note needs `text`, and the survey a `score`");
+            }
+            let f = Feedback {
+                kind,
+                text,
+                score,
+                again,
+                chat,
+                model: &app.engine.model_name,
+            };
+            done(w, store.feedback(&user.id, &f))
         }
         (method, path) => {
             let Some(id) = path.strip_prefix("/app/chats/").filter(|id| chat_id(id)) else {
@@ -1232,11 +1369,18 @@ mod tests {
         );
     }
 
+    /// The last rating saved: its value, reasons and better reply.
+    type RatingDetails = (i16, Vec<String>, Option<String>);
+    /// User, kind, text, score, and whether a chat was attached.
+    type FeedbackRow = (String, String, String, Option<i16>, bool);
+
     /// A `Store` in memory, which also keeps what `record` was given.
     #[derive(Default)]
     struct Memory {
         chats: Mutex<Vec<(String, String, String, Value)>>,
         ratings: Mutex<Vec<(String, String, i32, i16)>>,
+        last_rating: Mutex<Option<RatingDetails>>,
+        feedback: Mutex<Vec<FeedbackRow>>,
         usage: Mutex<Vec<(User, i32)>>,
     }
 
@@ -1277,6 +1421,21 @@ mod tests {
             if r.rating != 0 {
                 v.push((user.into(), r.chat_id.into(), r.turn, r.rating));
             }
+            *self.last_rating.lock().unwrap() = Some((
+                r.rating,
+                r.reasons.iter().map(|x| x.to_string()).collect(),
+                r.better.map(str::to_owned),
+            ));
+            Ok(())
+        }
+        fn feedback(&self, user: &str, f: &Feedback) -> Result<(), String> {
+            self.feedback.lock().unwrap().push((
+                user.into(),
+                f.kind.into(),
+                f.text.into(),
+                f.score,
+                f.chat.is_some(),
+            ));
             Ok(())
         }
         fn record(&self, user: &User, u: &Usage) -> Result<(), String> {
@@ -1423,6 +1582,12 @@ mod tests {
             json!({"chat_id": "c-1", "turn": -1, "rating": 1, "messages": []}),
             json!({"chat_id": "c-1", "turn": 1, "rating": 1}),
             json!({"chat_id": "c-1", "turn": 1, "rating": 1, "messages": [], "comment": 5}),
+            json!({"chat_id": "c-1", "turn": 1, "rating": -1, "messages": [], "reasons": ["rude"]}),
+            json!({"chat_id": "c-1", "turn": 1, "rating": -1, "messages": [], "reasons": "other"}),
+            json!({"chat_id": "c-1", "turn": 1, "rating": -1, "messages": [],
+                "reasons": ["other", "other"]}),
+            json!({"chat_id": "c-1", "turn": 1, "rating": -1, "messages": [],
+                "better": "x".repeat(MAX_TEXT_CHARS + 1)}),
         ] {
             assert_eq!(
                 call(&app, "PUT", "/app/ratings", a, &bad.to_string()).0,
@@ -1430,6 +1595,104 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_bad_rating_keeps_its_reasons_and_better_reply() {
+        let (app, store) = app_with_store();
+        let body = json!({"chat_id": "c-1", "turn": 1, "rating": -1, "messages": [],
+            "comment": "wrong city", "reasons": ["wrong_facts", "language"],
+            "better": "The capital is Dodoma."});
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/app/ratings",
+                Some("token-a"),
+                &body.to_string()
+            )
+            .0,
+            200
+        );
+        assert_eq!(
+            *store.last_rating.lock().unwrap(),
+            Some((
+                -1,
+                vec!["wrong_facts".to_owned(), "language".to_owned()],
+                Some("The capital is Dodoma.".to_owned())
+            ))
+        );
+    }
+
+    #[test]
+    fn feedback_is_kept_and_checked() {
+        let (app, store) = app_with_store();
+        let a = Some("token-a");
+        let post = |v: Value| call(&app, "POST", "/app/feedback", a, &v.to_string()).0;
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/app/feedback",
+                None,
+                r#"{"kind":"idea","text":"x"}"#
+            )
+            .0,
+            401
+        );
+        assert_eq!(
+            post(json!({"kind": "idea", "text": "Add voice input"})),
+            200
+        );
+        assert_eq!(
+            post(json!({"kind": "problem", "text": "Slow", "chat": {"turns": []}})),
+            200
+        );
+        assert_eq!(
+            post(json!({"kind": "survey", "text": "", "score": 4, "again": "maybe"})),
+            200
+        );
+        assert_eq!(
+            *store.feedback.lock().unwrap(),
+            [
+                (
+                    "google:a".into(),
+                    "idea".into(),
+                    "Add voice input".into(),
+                    None,
+                    false
+                ),
+                (
+                    "google:a".into(),
+                    "problem".into(),
+                    "Slow".into(),
+                    None,
+                    true
+                ),
+                (
+                    "google:a".into(),
+                    "survey".into(),
+                    String::new(),
+                    Some(4),
+                    false
+                ),
+            ]
+        );
+        for bad in [
+            json!({"kind": "rant", "text": "x"}),
+            json!({"kind": "idea", "text": "  "}),
+            json!({"kind": "idea"}),
+            json!({"kind": "idea", "text": "x".repeat(MAX_TEXT_CHARS + 1)}),
+            json!({"kind": "survey", "text": ""}),
+            json!({"kind": "survey", "text": "", "score": 6}),
+            json!({"kind": "survey", "text": "", "score": 3, "again": "never"}),
+            json!({"kind": "idea", "text": "x", "chat": "all of it"}),
+        ] {
+            assert_eq!(post(bad.clone()), 400, "{bad}");
+        }
+        let huge = json!({"kind": "idea", "text": "x", "chat": {"t": "y".repeat(MAX_CHAT_BYTES)}});
+        assert_eq!(post(huge), 413);
+        assert_eq!(store.feedback.lock().unwrap().len(), 3);
     }
 
     #[test]

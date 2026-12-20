@@ -1,7 +1,7 @@
 //! `Store` in Postgres. Built for a pooler in transaction mode (Neon's PgBouncer): every call is one
 //! transaction, so nothing depends on which server connection the pooler gives it.
 
-use crate::store::{ChatSummary, Rating, Store, Usage, User};
+use crate::store::{ChatSummary, Feedback, Rating, Store, Usage, User};
 use postgres::{Client, Config, Transaction};
 use serde_json::Value;
 use std::str::FromStr;
@@ -14,7 +14,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The schema, one step per entry, applied in order by `migrate`. Never edit an applied step:
 /// add another.
-const MIGRATIONS: &[&str] = &[r"
+const MIGRATIONS: &[&str] = &[
+    r"
 CREATE TABLE chats (
     user_id    text        NOT NULL,
     id         text        NOT NULL,
@@ -48,7 +49,24 @@ CREATE TABLE usage (
     created_at        timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX usage_created_at ON usage (created_at);
-"];
+",
+    r"
+ALTER TABLE ratings ADD COLUMN reasons text[] NOT NULL DEFAULT '{}',
+                    ADD COLUMN better  text;
+CREATE TABLE feedback (
+    id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id    text        NOT NULL,
+    kind       text        NOT NULL CHECK (kind IN ('problem', 'idea', 'quality', 'other', 'survey')),
+    text       text        NOT NULL,
+    score      smallint    CHECK (score BETWEEN 1 AND 5),
+    again      text        CHECK (again IN ('yes', 'maybe', 'no')),
+    chat       jsonb,
+    model      text        NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX feedback_created_at ON feedback (created_at);
+",
+];
 
 fn connect(url: &str) -> Result<Client, String> {
     let mut config = Config::from_str(url).map_err(|e| format!("database URL: {e}"))?;
@@ -234,12 +252,26 @@ impl Store for Pg {
                     .map(drop);
             }
             t.execute(
-                "INSERT INTO ratings (user_id, chat_id, turn, rating, messages, model, comment) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                "INSERT INTO ratings (user_id, chat_id, turn, rating, messages, model, comment, \
+                 reasons, better) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
                  ON CONFLICT (user_id, chat_id, turn) DO UPDATE SET rating = $4, messages = $5, \
-                 model = $6, comment = $7, created_at = now()",
+                 model = $6, comment = $7, reasons = $8, better = $9, created_at = now()",
                 &[
                     &user, &r.chat_id, &r.turn, &r.rating, r.messages, &r.model, &r.comment,
+                    &r.reasons, &r.better,
+                ],
+            )
+            .map(drop)
+        })
+    }
+
+    fn feedback(&self, user: &str, f: &Feedback) -> Result<(), String> {
+        self.with(|t| {
+            t.execute(
+                "INSERT INTO feedback (user_id, kind, text, score, again, chat, model) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[
+                    &user, &f.kind, &f.text, &f.score, &f.again, &f.chat, &f.model,
                 ],
             )
             .map(drop)
@@ -285,7 +317,8 @@ mod tests {
         let mut sql = connect(&url).unwrap();
         sql.batch_execute(
             "DELETE FROM chats WHERE user_id LIKE 'u_'; DELETE FROM ratings WHERE user_id = 'u1'; \
-             DELETE FROM usage WHERE user_id = 'u1'",
+             DELETE FROM usage WHERE user_id = 'u1'; \
+             DELETE FROM feedback WHERE user_id = 'u1'",
         )
         .unwrap();
         let pg = Arc::new(Pg::new(url, 2).unwrap());
@@ -308,6 +341,8 @@ mod tests {
             messages: &messages,
             model: "m",
             comment: None,
+            reasons: &[],
+            better: None,
         };
         pg.rate("u1", &rating(-1)).unwrap();
         pg.rate("u1", &rating(1)).unwrap();
@@ -322,6 +357,58 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get::<_, i16>(0), 1);
         assert_eq!(rows[0].get::<_, Value>(1), messages);
+        pg.rate(
+            "u1",
+            &Rating {
+                rating: -1,
+                comment: Some("off"),
+                reasons: &["wrong_facts", "other"],
+                better: Some("Dodoma"),
+                ..rating(0)
+            },
+        )
+        .unwrap();
+        let row = sql
+            .query_one(
+                "SELECT rating, comment, reasons, better FROM ratings WHERE user_id = 'u1'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(row.get::<_, i16>(0), -1);
+        assert_eq!(row.get::<_, Option<String>>(1).as_deref(), Some("off"));
+        assert_eq!(row.get::<_, Vec<String>>(2), ["wrong_facts", "other"]);
+        assert_eq!(row.get::<_, Option<String>>(3).as_deref(), Some("Dodoma"));
+
+        let chat_json = json!({"turns": []});
+        for f in [
+            Feedback {
+                kind: "idea",
+                text: "dark mode",
+                score: None,
+                again: None,
+                chat: Some(&chat_json),
+                model: "m",
+            },
+            Feedback {
+                kind: "survey",
+                text: "",
+                score: Some(4),
+                again: Some("yes"),
+                chat: None,
+                model: "m",
+            },
+        ] {
+            pg.feedback("u1", &f).unwrap();
+        }
+        let rows = sql
+            .query(
+                "SELECT kind, score, chat FROM feedback WHERE user_id = 'u1' ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get::<_, Option<Value>>(2), Some(chat_json.clone()));
+        assert_eq!(rows[1].get::<_, Option<i16>>(1), Some(4));
 
         let user = User {
             id: "u1".into(),

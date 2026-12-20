@@ -320,6 +320,33 @@ fn chat_page_takes_the_brand_name_logo_and_icon() {
 }
 
 #[test]
+fn chat_page_takes_a_preview_notice_and_tasks_as_text() {
+    let dir = std::env::temp_dir().join(format!("rli-brand-preview-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("name.txt"), "N").unwrap();
+    std::fs::write(dir.join("logo.svg"), "<svg/>").unwrap();
+    std::fs::write(dir.join("icon.svg"), "<svg/>").unwrap();
+    std::fs::write(dir.join("preview.txt"), "Early </script><b>preview</b>\n").unwrap();
+    std::fs::write(
+        dir.join("tasks.json"),
+        r#"[{"title": "Greet", "prompt": "Say <hi>"}]"#,
+    )
+    .unwrap();
+    let srv = start_env(&[("RLI_CHAT_BRAND", dir.to_str().unwrap())]);
+    let (_, body) = request(&srv.addr, "GET", "/", None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    let json = body
+        .split(r#"<script id="brand" type="application/json">"#)
+        .nth(1)
+        .and_then(|rest| rest.split("</script>").next())
+        .expect("brand script element");
+    let brand: Value = serde_json::from_str(json).unwrap();
+    assert_eq!(brand["preview"], "Early </script><b>preview</b>");
+    assert_eq!(brand["tasks"][0]["prompt"], "Say <hi>");
+    assert!(!json.contains('<'));
+}
+
+#[test]
 fn root_rejects_other_methods() {
     let srv = start();
     let (st, _) = request(&srv.addr, "POST", "/", None);

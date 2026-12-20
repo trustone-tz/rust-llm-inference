@@ -103,8 +103,10 @@ Workspace crates (dependencies flow downward only):
   `Engine::generate` polls between prompt slices (`Model::prompt_slice`: 256 tokens, 512 with
   every layer on a GPU) and before each token. Responses carry
   OpenAI's `usage` (streams need `stream_options.include_usage`) plus a non-standard `timings`.
-  With `DATABASE_URL` (feature `history`, `pg.rs`) it keeps the chat page's chats and reply
-  ratings per user under `/app/*`, and a usage row per completion with who asked (`store.rs`; the
+  With `DATABASE_URL` (feature `history`, `pg.rs`) it keeps the chat page's chats, reply
+  ratings (with reasons, a comment and the reply the user wanted) and feedback per user under
+  `/app/*` (reading them: `docs/feedback.md`; a brand's `preview.txt` and `tasks.json` add a
+  preview notice, a survey and tester tasks), and a usage row per completion with who asked (`store.rs`; the
   user comes from the credential, a Google token's `sub`); every call is one transaction, for
   Neon's pooler in transaction mode. `rli-server migrate` applies `pg.rs`'s `MIGRATIONS`, and
   `docker/entrypoint.sh migrate` runs it, for TrustOne's migrate job. Without a store the page
