@@ -60,6 +60,7 @@ if [ -n "${RLI_GPU_LAYERS:-}" ]; then set -- "$@" --gpu-layers "$RLI_GPU_LAYERS"
 if [ -n "${RLI_THREADS:-}" ]; then set -- "$@" --threads "$RLI_THREADS"; fi
 if [ -n "${RLI_DRAFT:-}" ]; then set -- "$@" --draft "$RLI_DRAFT"; fi
 if [ -n "${RLI_DRAFT_TOKENS:-}" ]; then set -- "$@" --draft-tokens "$RLI_DRAFT_TOKENS"; fi
+if [ -n "${RLI_REPEAT_PENALTY:-}" ]; then set -- "$@" --repeat-penalty "$RLI_REPEAT_PENALTY"; fi
 # Bare switches such as "--repack --coarse-acts"; split on spaces on purpose.
 # shellcheck disable=SC2086
 if [ -n "${RLI_EXTRA_ARGS:-}" ]; then set -- "$@" $RLI_EXTRA_ARGS; fi

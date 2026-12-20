@@ -92,6 +92,7 @@ container shows unhealthy during a longer download (`docker logs rli` says when 
 | `RLI_CTX` | `--ctx` | 4096 |
 | `RLI_THREADS` | `--threads` | one per core the container may use |
 | `RLI_DRAFT`, `RLI_DRAFT_TOKENS` | `--draft`, `--draft-tokens` | none |
+| `RLI_REPEAT_PENALTY` | `--repeat-penalty` | 1 (none) |
 | `RLI_EXTRA_ARGS` | switches such as `--repack` | none |
 | `RLI_PORT` | `--port` | 8080 |
 | `RLI_API_KEY` | (environment only) | none |

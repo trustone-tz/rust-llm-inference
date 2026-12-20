@@ -26,6 +26,8 @@ pub struct App {
     pub chat_page: String,
     /// Chats, ratings and usage records; without one the page keeps chats in the browser.
     pub store: Option<Arc<dyn Store>>,
+    /// The repetition penalty of a request that doesn't give one (`--repeat-penalty`; 1 is none).
+    pub repeat_penalty: f32,
 }
 
 /// What `/v1/*` and `/app/*` accept as `Authorization: Bearer <credential>`; with nothing set the
@@ -196,9 +198,9 @@ fn boolean(req: &Value, k: &str) -> Result<bool, String> {
     }
 }
 
-/// Sampling parameters with OpenAI's defaults (temperature 1, top_p 1, no penalty).
-/// `top_k`, `repeat_penalty` and `seed` are accepted as extensions.
-pub fn gen_params(req: &Value, room: usize) -> Result<GenParams, String> {
+/// Sampling parameters with OpenAI's defaults (temperature 1, top_p 1), and the server's repetition
+/// penalty, `penalty`. `top_k`, `repeat_penalty` and `seed` are accepted as extensions.
+pub fn gen_params(req: &Value, room: usize, penalty: f32) -> Result<GenParams, String> {
     let max_tokens = match whole(req, "max_completion_tokens")? {
         Some(n) => Some(n),
         None => whole(req, "max_tokens")?,
@@ -220,7 +222,7 @@ pub fn gen_params(req: &Value, room: usize) -> Result<GenParams, String> {
         return Err("top_p must be between 0 and 1".into());
     }
     // 0 makes every penalized logit infinite, and the sampler NaN.
-    let repeat_penalty = number(req, "repeat_penalty")?.unwrap_or(1.0) as f32;
+    let repeat_penalty = number(req, "repeat_penalty")?.map_or(penalty, |p| p as f32);
     if !(repeat_penalty.is_finite() && repeat_penalty > 0.0) {
         return Err("repeat_penalty must be a positive number".into());
     }
@@ -749,7 +751,7 @@ fn complete(
             ),
         );
     }
-    let mut params = match gen_params(&req, app.max_ctx - tokens.len()) {
+    let mut params = match gen_params(&req, app.max_ctx - tokens.len(), app.repeat_penalty) {
         Ok(p) => p,
         Err(msg) => return bad(w, &msg),
     };
@@ -873,7 +875,7 @@ mod tests {
 
     #[test]
     fn gen_params_use_openai_defaults_and_clamp_to_context() {
-        let p = gen_params(&json!({"max_tokens": 10_000, "seed": 3}), 100).unwrap();
+        let p = gen_params(&json!({"max_tokens": 10_000, "seed": 3}), 100, 1.0).unwrap();
         assert_eq!(p.max_tokens, 100);
         assert_eq!(
             (
@@ -884,7 +886,15 @@ mod tests {
             ),
             (1.0, 1.0, 0, 3)
         );
-        assert!(gen_params(&json!({"temperature": 5}), 10).is_err());
+        assert!(gen_params(&json!({"temperature": 5}), 10, 1.0).is_err());
+    }
+
+    #[test]
+    fn gen_params_take_the_servers_penalty_unless_the_request_gives_one() {
+        let p = gen_params(&json!({}), 10, 1.05).unwrap();
+        assert_eq!(p.sampler.repeat_penalty, 1.05);
+        let p = gen_params(&json!({"repeat_penalty": 1.0}), 10, 1.05).unwrap();
+        assert_eq!(p.sampler.repeat_penalty, 1.0);
     }
 
     #[test]
@@ -901,9 +911,9 @@ mod tests {
             json!({"seed": -3}),
             json!({"n": 2}),
         ] {
-            assert!(gen_params(&bad, 10).is_err(), "{bad}");
+            assert!(gen_params(&bad, 10, 1.0).is_err(), "{bad}");
         }
-        let p = gen_params(&json!({"max_tokens": null, "n": 1, "top_p": 0}), 10).unwrap();
+        let p = gen_params(&json!({"max_tokens": null, "n": 1, "top_p": 0}), 10, 1.0).unwrap();
         assert_eq!((p.max_tokens, p.sampler.top_p), (10, 0.0));
     }
 
@@ -1124,6 +1134,7 @@ mod tests {
             auth: Auth::default(),
             chat_page: String::new(),
             store: None,
+            repeat_penalty: 1.0,
         }
     }
 
@@ -1295,6 +1306,7 @@ mod tests {
                 )),
             },
             store: Some(Arc::clone(&store) as Arc<dyn Store>),
+            repeat_penalty: 1.0,
             ..app()
         };
         (app, store)
