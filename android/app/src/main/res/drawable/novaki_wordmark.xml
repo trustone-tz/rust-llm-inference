@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- The Novaki wordmark, from minigpt-serve/brand/logo.svg. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    android:width="81.6dp" android:height="24dp"
+    android:width="81.6dp" android:height="@dimen/wordmark_height"
     android:viewportWidth="571" android:viewportHeight="168">
     <group android:translateY="66">
         <group android:translateX="0">

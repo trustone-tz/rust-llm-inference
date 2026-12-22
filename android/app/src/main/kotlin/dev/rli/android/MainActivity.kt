@@ -334,6 +334,9 @@ class MainActivity : Activity() {
             setImageResource(R.drawable.novaki_wordmark)
             contentDescription = "Novaki"
             setPadding(dp(4), 0, 0, 0)
+            // The drawable is 168 units tall with the star above the letters, so their body
+            // (units 66-166) sits below its middle; lift it to the icons' centre line.
+            translationY = -resources.getDimension(R.dimen.wordmark_height) * (116f - 84f) / 168f
         }
         newChat = TextView(this).apply {
             text = "New chat"
@@ -361,7 +364,9 @@ class MainActivity : Activity() {
             sidebar.open()
         }
         val header = headerRow(listOf(menu, title), listOf(newChat)).apply {
-            setPadding(dp(4), dp(8), dp(12), dp(8))
+            // The menu's lines start 4 + 12 + 3 dp from the left edge (padding, button, the
+            // icon's own inset): the pill ends as far from the right one.
+            setPadding(dp(4), dp(8), dp(19), dp(8))
         }
         menu.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         newChat.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(40))
