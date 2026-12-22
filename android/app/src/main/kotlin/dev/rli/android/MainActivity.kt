@@ -13,6 +13,7 @@ import android.text.Editable
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.EditText
@@ -37,6 +38,7 @@ class MainActivity : Activity() {
     private lateinit var store: Store
     private lateinit var settings: Settings
 
+    private lateinit var sidebar: Sidebar
     private lateinit var newChat: TextView
     private lateinit var messages: LinearLayout
     private lateinit var scroll: ScrollView
@@ -72,18 +74,6 @@ class MainActivity : Activity() {
             engine = null
         }
         super.onDestroy()
-    }
-
-    @Deprecated("Activity's own; there is no AndroidX here")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != OPEN_CHAT) return
-        val id = if (resultCode == RESULT_OK) data?.getLongExtra(HistoryActivity.CHAT, -1L) ?: -1L else -1L
-        when {
-            id >= 0 -> openChat(id)
-            // The open chat was deleted there.
-            currentChat?.let { !store.exists(it) } == true -> clearChat()
-        }
     }
 
     private fun start(model: File) {
@@ -323,6 +313,17 @@ class MainActivity : Activity() {
         if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
     }
 
+    private fun hideKeyboard() {
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(input.windowToken, 0)
+        input.clearFocus()
+    }
+
+    @Deprecated("Activity's own; Android 12 has no OnBackInvokedCallback")
+    override fun onBackPressed() {
+        // Android 13+ sends back to the sidebar's own callback while it is open.
+        if (sidebar.isOpen) sidebar.close() else @Suppress("DEPRECATION") super.onBackPressed()
+    }
+
     private fun scrollToEnd() = scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
 
     /** Whether the conversation is scrolled to (near) its end, so a growing reply should follow. */
@@ -346,19 +347,24 @@ class MainActivity : Activity() {
             background = ripple(rounded(color(R.color.surface), 20))
             setOnClickListener { clearChat() }
         }
-        val chats = iconButton(R.drawable.ic_history, "Chats") {
-            @Suppress("DEPRECATION")
-            startActivityForResult(Intent(this, HistoryActivity::class.java), OPEN_CHAT)
+        sidebar = Sidebar(
+            this, store,
+            current = { currentChat },
+            onOpen = ::openChat,
+            onNew = ::clearChat,
+            onSettings = { startActivity(Intent(this, SettingsActivity::class.java)) },
+            // null: every chat was deleted.
+            onDeleted = { id -> if (id == null || id == currentChat) clearChat() },
+        )
+        val menu = iconButton(R.drawable.ic_menu, "Chats") {
+            hideKeyboard()
+            sidebar.open()
         }
-        val gear = iconButton(R.drawable.ic_settings, "Settings") {
-            startActivity(Intent(this, SettingsActivity::class.java))
+        val header = headerRow(listOf(menu, title), listOf(newChat)).apply {
+            setPadding(dp(4), dp(8), dp(12), dp(8))
         }
-        val header = headerRow(listOf(chats, title), listOf(newChat, gear)).apply {
-            setPadding(dp(4), dp(8), dp(4), dp(8))
-        }
-        chats.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        menu.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
         newChat.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(40))
-        gear.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(4) }
 
         messages = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -426,13 +432,12 @@ class MainActivity : Activity() {
             addView(send, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
         }
 
-        setScreen(header, body, bar, onKeyboard = { scrollToEnd() })
+        setScreen(header, body, bar, overlay = sidebar.view, onKeyboard = { scrollToEnd() })
         updateSend()
     }
 
     companion object {
         private const val RENDER_MS = 100L
-        private const val OPEN_CHAT = 1
 
         /** The one model the app runs, in its files directory. */
         private const val MODEL = "novaki.gguf"

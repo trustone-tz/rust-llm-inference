@@ -12,6 +12,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
+import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -76,9 +77,16 @@ private fun LinearLayout.children() = (0 until childCount).map { getChildAt(it) 
 
 /**
  * Sets [header], a divider, [body] (taking the rest) and [footer] as the content, padded clear of
- * the system bars and the keyboard: from Android 15 an app draws edge to edge.
+ * the system bars and the keyboard: from Android 15 an app draws edge to edge. [overlay], if
+ * given, is laid over all of it.
  */
-fun Activity.setScreen(header: View, body: View, footer: View? = null, onKeyboard: () -> Unit = {}) {
+fun Activity.setScreen(
+    header: View,
+    body: View,
+    footer: View? = null,
+    overlay: View? = null,
+    onKeyboard: () -> Unit = {},
+) {
     val root = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(color(R.color.bg))
@@ -104,5 +112,12 @@ fun Activity.setScreen(header: View, body: View, footer: View? = null, onKeyboar
         if (ime.bottom > 0) onKeyboard()
         WindowInsets.CONSUMED
     }
-    setContentView(root)
+    if (overlay == null) {
+        setContentView(root)
+        return
+    }
+    setContentView(FrameLayout(this).apply {
+        addView(root, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        addView(overlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    })
 }
