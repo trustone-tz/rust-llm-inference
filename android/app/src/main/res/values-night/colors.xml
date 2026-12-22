@@ -1,13 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg">#FF101215</color>
-    <color name="surface">#FF181B20</color>
-    <color name="bubble_model">#FF22262D</color>
-    <color name="accent">#FF4C8DF6</color>
-    <color name="on_accent">#FFFFFFFF</color>
-    <color name="text">#FFE8EAED</color>
-    <color name="text_muted">#FF9AA0A8</color>
-    <color name="divider">#FF2A2E35</color>
-    <color name="error">#FFFF8A80</color>
-    <color name="error_bg">#FF3A1F1F</color>
+    <color name="bg">#FF12141F</color>
+    <color name="surface">#FF1C1F2E</color>
+    <color name="bubble_user">#FF2A2F52</color>
+    <color name="accent">#FFB3B9FF</color>
+    <color name="on_accent">#FF141836</color>
+    <color name="text">#FFE9E9F0</color>
+    <color name="text_muted">#FFA3A7BD</color>
+    <color name="divider">#FF31354A</color>
+    <color name="error">#FFFF9A90</color>
+    <color name="error_bg">#FF3A1F24</color>
+    <color name="ink">#FFF5F1E8</color>
+    <color name="gold">#FFF2B544</color>
 </resources>

@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The Novaki wordmark, from minigpt-serve/brand/logo.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="81.6dp" android:height="24dp"
+    android:viewportWidth="571" android:viewportHeight="168">
+    <group android:translateY="66">
+        <group android:translateX="0">
+            <path android:fillColor="@color/ink" android:pathData="M0 0H22V3A42 42 0 0 1 84 40V100H62V40A20 20 0 0 0 22 40V100H0Z" />
+        </group>
+        <group android:translateX="99">
+            <path android:fillColor="@color/ink" android:pathData="M0 50a52 52 0 1 0 104 0a52 52 0 1 0 -104 0ZM22 50a30 30 0 1 1 60 0a30 30 0 1 1 -60 0Z" />
+        </group>
+        <group android:translateX="206">
+            <path android:fillColor="@color/ink" android:pathData="M0 0H24L46 68L68 0H92L58 100H34Z" />
+        </group>
+        <group android:translateX="301">
+            <path android:fillColor="@color/ink" android:pathData="M0 50a52 52 0 1 0 104 0a52 52 0 1 0 -104 0ZM22 50a30 30 0 1 1 60 0a30 30 0 1 1 -60 0ZM82 0V100H104V0Z" />
+        </group>
+        <group android:translateX="425">
+            <path android:fillColor="@color/ink" android:pathData="M0 -44H22V42L60 0H88L53.6 38L92 100H66L38.2 55.1L22 73V100H0Z" />
+        </group>
+        <group android:translateX="531">
+            <path android:fillColor="@color/ink" android:pathData="M0 0H22V100H0Z" />
+        </group>
+        <group android:translateX="0">
+            <path android:fillColor="@color/gold" android:pathData="M542 -66Q546.64 -41.64 571 -37Q546.64 -32.36 542 -8Q537.36 -32.36 513 -37Q537.36 -41.64 542 -66Z" />
+        </group>
+    </group>
+</vector>

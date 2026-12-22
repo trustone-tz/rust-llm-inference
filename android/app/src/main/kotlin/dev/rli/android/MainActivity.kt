@@ -18,6 +18,7 @@ import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.ProgressBar
@@ -42,6 +43,7 @@ class MainActivity : Activity() {
     private lateinit var empty: LinearLayout
     private lateinit var emptySpinner: ProgressBar
     private lateinit var emptyText: TextView
+    private lateinit var emptyNote: TextView
     private lateinit var input: EditText
     private lateinit var send: ImageButton
 
@@ -220,14 +222,18 @@ class MainActivity : Activity() {
             empty.visibility = View.GONE
             return
         }
-        val m = engine?.model ?: return
-        showEmpty("Ask ${label(m)} anything")
+        if (engine?.model == null) return
+        showEmpty("What can I help you with?", welcome = true)
     }
 
-    private fun showEmpty(text: String, spinner: Boolean = false) {
+    private fun showEmpty(text: String, spinner: Boolean = false, welcome: Boolean = false) {
         empty.visibility = View.VISIBLE
         emptySpinner.visibility = if (spinner) View.VISIBLE else View.GONE
         emptyText.text = text
+        emptyText.textSize = if (welcome) 24f else 16f
+        emptyText.setTypeface(null, if (welcome) Typeface.BOLD else Typeface.NORMAL)
+        emptyText.setTextColor(color(if (welcome) R.color.text else R.color.text_muted))
+        emptyNote.visibility = if (welcome) View.VISIBLE else View.GONE
     }
 
     private fun bubble(text: String, user: Boolean): TextView {
@@ -235,10 +241,15 @@ class MainActivity : Activity() {
             this.text = text
             textSize = 16f
             setLineSpacing(0f, 1.15f)
-            setTextColor(color(if (user) R.color.on_accent else R.color.text))
-            setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = rounded(color(if (user) R.color.accent else R.color.bubble_model), 18)
-            maxWidth = (resources.displayMetrics.widthPixels * 0.82).toInt()
+            setTextColor(color(R.color.text))
+            // As on Novaki's chat page: the user's turns in a bubble, replies as plain text.
+            if (user) {
+                setPadding(dp(14), dp(9), dp(14), dp(9))
+                background = rounded(color(R.color.bubble_user), 16)
+                maxWidth = (resources.displayMetrics.widthPixels * 0.82).toInt()
+            } else {
+                setPadding(dp(4), dp(4), dp(4), 0)
+            }
             setOnLongClickListener { copy(this.text.toString()); true }
         }
         val row = LinearLayout(this).apply {
@@ -256,7 +267,7 @@ class MainActivity : Activity() {
         val caption = TextView(this).apply {
             textSize = 12f
             setTextColor(color(R.color.text_muted))
-            setPadding(dp(6), dp(4), 0, 0)
+            setPadding(dp(4), dp(4), 0, 0)
             visibility = View.GONE
         }
         (reply.parent as LinearLayout).addView(caption)
@@ -269,7 +280,7 @@ class MainActivity : Activity() {
             textSize = 14f
             setTextColor(color(if (error) R.color.error else R.color.text_muted))
             setPadding(dp(14), dp(10), dp(14), dp(10))
-            background = rounded(color(if (error) R.color.error_bg else R.color.bubble_model), 12)
+            background = rounded(color(if (error) R.color.error_bg else R.color.surface), 12)
             setTextIsSelectable(true)
         }
         messages.addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dp(10) })
@@ -277,7 +288,7 @@ class MainActivity : Activity() {
     }
 
     private fun copy(text: String) {
-        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("rli", text))
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Novaki", text))
         // Android 13+ shows its own confirmation.
         if (android.os.Build.VERSION.SDK_INT < 33) Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
     }
@@ -285,17 +296,15 @@ class MainActivity : Activity() {
     private fun scrollToEnd() = scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
 
     private fun buildViews() {
-        val title = TextView(this).apply {
-            text = "rli"
-            textSize = 20f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(color(R.color.text))
+        val title = ImageView(this).apply {
+            setImageResource(R.drawable.novaki_wordmark)
+            contentDescription = "Novaki"
         }
         modelChip = TextView(this).apply {
             textSize = 14f
             setTextColor(color(R.color.text))
             setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = rounded(color(R.color.bubble_model), 16)
+            background = rounded(color(R.color.surface), 16)
             setOnClickListener { pickModel() }
         }
         newChat = ImageButton(this).apply {
@@ -309,7 +318,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16), dp(8), dp(8), dp(8))
-            setBackgroundColor(color(R.color.surface))
+            setBackgroundColor(color(R.color.bg))
             addView(title)
             addView(modelChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(12) })
             addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
@@ -331,11 +340,19 @@ class MainActivity : Activity() {
             setTextColor(color(R.color.text_muted))
             setPadding(dp(32), dp(12), dp(32), 0)
         }
+        emptyNote = TextView(this).apply {
+            text = "Novaki runs on this phone, offline.\nIts replies can be wrong, so check anything important."
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(color(R.color.text_muted))
+            setPadding(dp(32), dp(12), dp(32), 0)
+        }
         empty = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             addView(emptySpinner)
             addView(emptyText)
+            addView(emptyNote)
         }
         val body = FrameLayout(this).apply {
             addView(scroll, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
@@ -347,7 +364,7 @@ class MainActivity : Activity() {
             textSize = 16f
             setTextColor(color(R.color.text))
             setHintTextColor(color(R.color.text_muted))
-            background = rounded(color(R.color.bubble_model), 24)
+            background = rounded(color(R.color.surface), 24)
             setPadding(dp(16), dp(12), dp(16), dp(12))
             minHeight = dp(48)
             maxLines = 5
@@ -362,13 +379,14 @@ class MainActivity : Activity() {
                 shape = GradientDrawable.OVAL
                 setColor(color(R.color.accent))
             }
+            setColorFilter(color(R.color.on_accent))
             setOnClickListener { onSend() }
         }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
             setPadding(dp(12), dp(8), dp(12), dp(10))
-            setBackgroundColor(color(R.color.surface))
+            setBackgroundColor(color(R.color.bg))
             addView(input, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(send, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
         }

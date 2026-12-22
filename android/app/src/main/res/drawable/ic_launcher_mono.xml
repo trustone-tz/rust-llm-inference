@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- From minigpt-serve/brand/icon.svg. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:translateX="13.55" android:translateY="13.55" android:scaleX="0.158" android:scaleY="0.158">
+        <group android:translateX="128" android:translateY="210" android:scaleX="2.1" android:scaleY="2.1">
+            <path android:fillColor="#FFFFFFFF" android:pathData="M0 0H22V3A42 42 0 0 1 84 40V100H62V40A20 20 0 0 0 22 40V100H0Z" />
+            <path android:fillColor="#FFFFFFFF" android:pathData="M92 -56Q96.8 -30.8 122 -26Q96.8 -21.2 92 4Q87.2 -21.2 62 -26Q87.2 -30.8 92 -56Z" />
+        </group>
+    </group>
+</vector>
