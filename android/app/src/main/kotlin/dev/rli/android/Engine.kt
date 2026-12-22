@@ -92,6 +92,8 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
     fun chat(messages: List<Pair<String, String>>, call: Call, onText: (String) -> Unit): Double? {
         val body = JSONObject()
             .put("stream", true)
+            // Greedy: the same question gets the same, most likely answer.
+            .put("temperature", 0)
             .put("stream_options", JSONObject().put("include_usage", true))
             .put("messages", JSONArray(messages.map { (role, content) ->
                 JSONObject().put("role", role).put("content", content)
