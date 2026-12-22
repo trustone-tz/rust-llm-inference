@@ -651,6 +651,13 @@ and NEON are checked only locally, so run the tests and clippy above before push
 (`docker/server.Dockerfile`: the x86-64 binary with `google-auth,history` and the entrypoint, nothing
 else); minigpt-serve copies from it by digest instead of compiling rli.
 
+Android: `android/` is a native Kotlin chat app (no libraries) that runs the `rli-server` built for
+`aarch64-linux-android` as a child process on 127.0.0.1:18080, packaged as `librli_server.so` since
+only the native library directory may hold programs an app runs. `scripts/android_install.sh`
+pulls that binary and the models from the device's `/data/local/tmp/rli`, builds (system `gradle`,
+Android Studio's JDK), installs, and copies the models into the app's files with `run-as` (so a
+debug build). On a Galaxy A07, novaki decodes 19-23 tok/s in the app, 26.5-28 from `adb shell`.
+
 Run: `rli -m model.gguf -p "prompt"` (without `-p` it starts an interactive chat), or
 `rli-server -m model.gguf --port 8080`, which also serves a chat page for manual testing at `/`
 (`crates/server/src/chat.html`, embedded in the binary). Real models go in `models/`, which is

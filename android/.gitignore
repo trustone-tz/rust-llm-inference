@@ -1,0 +1,6 @@
+/.gradle
+/build
+/app/build
+/local.properties
+# rli-server, copied in by scripts/android_install.sh
+/app/src/main/jniLibs
