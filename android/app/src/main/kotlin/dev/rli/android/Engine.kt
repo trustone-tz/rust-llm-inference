@@ -100,6 +100,11 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
             }))
         val c = URL("$BASE/v1/chat/completions").openConnection() as HttpURLConnection
         call.connection = c
+        // A stop that came before the connection existed: cancel() had nothing to close.
+        if (call.cancelled) {
+            c.disconnect()
+            return null
+        }
         c.requestMethod = "POST"
         c.doOutput = true
         c.setRequestProperty("Content-Type", "application/json")
@@ -113,6 +118,7 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
         try {
             c.inputStream.bufferedReader().useLines { lines ->
                 for (line in lines) {
+                    if (call.cancelled) break
                     if (!line.startsWith("data: ")) continue
                     val data = line.removePrefix("data: ")
                     if (data == "[DONE]") break
@@ -138,7 +144,10 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
         @Volatile var cancelled = false
         fun cancel() {
             cancelled = true
-            connection?.disconnect()
+            // Closing the socket wakes the read in chat(), and the server stops generating when
+            // its client goes. Not on the caller's thread: that is the UI's.
+            val c = connection ?: return
+            Thread { c.disconnect() }.start()
         }
     }
 

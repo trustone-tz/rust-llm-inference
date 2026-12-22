@@ -34,7 +34,7 @@ class MainActivity : Activity() {
     private var call: Engine.Call? = null
     private var loading = false
 
-    private lateinit var newChat: ImageButton
+    private lateinit var newChat: TextView
     private lateinit var messages: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var empty: LinearLayout
@@ -143,8 +143,9 @@ class MainActivity : Activity() {
                     val shown = out.toString()
                     runOnUiThread {
                         ui.removeCallbacks(dots)
+                        val follow = atEnd()
                         reply.text = shown
-                        scrollToEnd()
+                        if (follow) scrollToEnd()
                     }
                 }
             }
@@ -279,26 +280,34 @@ class MainActivity : Activity() {
 
     private fun scrollToEnd() = scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
 
+    /** Whether the conversation is scrolled to (near) its end, so a growing reply should follow. */
+    private fun atEnd() = messages.bottom - (scroll.scrollY + scroll.height) < dp(96)
+
     private fun buildViews() {
         val title = ImageView(this).apply {
             setImageResource(R.drawable.novaki_wordmark)
             contentDescription = "Novaki"
         }
-        newChat = ImageButton(this).apply {
-            setImageResource(R.drawable.ic_new)
-            setColorFilter(color(R.color.text))
-            background = null
-            contentDescription = "New chat"
+        newChat = TextView(this).apply {
+            text = "New chat"
+            textSize = 14f
+            setTextColor(color(R.color.text))
+            gravity = Gravity.CENTER_VERTICAL
+            val icon = getDrawable(R.drawable.ic_new_chat)!!.mutate().apply { setTint(color(R.color.text)) }
+            setCompoundDrawablesRelativeWithIntrinsicBounds(icon, null, null, null)
+            compoundDrawablePadding = dp(8)
+            setPadding(dp(14), 0, dp(16), 0)
+            background = ripple(rounded(color(R.color.surface), 20))
             setOnClickListener { clearChat() }
         }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(8), dp(8), dp(8))
+            setPadding(dp(16), dp(8), dp(12), dp(8))
             setBackgroundColor(color(R.color.bg))
             addView(title)
             addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
-            addView(newChat, LinearLayout.LayoutParams(dp(48), dp(48)))
+            addView(newChat, LinearLayout.LayoutParams(WRAP_CONTENT, dp(40)))
         }
 
         messages = LinearLayout(this).apply {
@@ -336,7 +345,7 @@ class MainActivity : Activity() {
         }
 
         input = EditText(this).apply {
-            hint = "Message"
+            hint = "Message Novaki"
             textSize = 16f
             setTextColor(color(R.color.text))
             setHintTextColor(color(R.color.text_muted))
@@ -351,10 +360,10 @@ class MainActivity : Activity() {
             })
         }
         send = ImageButton(this).apply {
-            background = GradientDrawable().apply {
+            background = ripple(GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(color(R.color.accent))
-            }
+            })
             setColorFilter(color(R.color.on_accent))
             setOnClickListener { onSend() }
         }
@@ -380,7 +389,7 @@ class MainActivity : Activity() {
         root.setOnApplyWindowInsetsListener { _, insets ->
             val bars = insets.getInsets(WindowInsets.Type.systemBars())
             val ime = insets.getInsets(WindowInsets.Type.ime())
-            header.setPadding(dp(16) + bars.left, dp(8) + bars.top, dp(8) + bars.right, dp(8))
+            header.setPadding(dp(16) + bars.left, dp(8) + bars.top, dp(12) + bars.right, dp(8))
             bar.setPadding(dp(12) + bars.left, dp(8), dp(12) + bars.right, dp(10) + maxOf(bars.bottom, ime.bottom))
             if (ime.bottom > 0) scrollToEnd()
             WindowInsets.CONSUMED
@@ -393,6 +402,12 @@ class MainActivity : Activity() {
         setBackgroundColor(color(R.color.divider))
         layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1)
     }
+
+    /** [shape] with the system's touch feedback drawn over it, clipped to it. */
+    private fun ripple(shape: android.graphics.drawable.Drawable) =
+        android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(color(R.color.divider)), shape, null,
+        )
 
     private fun rounded(fill: Int, radiusDp: Int) = GradientDrawable().apply {
         setColor(fill)
