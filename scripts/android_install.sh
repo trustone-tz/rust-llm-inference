@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Builds the Android app (android/) around the rli-server already on the device, installs it, and
-# copies the device's models into the app's storage. The copies are made on the device: nothing
+# copies the device's novaki.gguf into the app's storage. The copy is made on the device: nothing
 # large crosses USB. The app is a debug build, since `run-as` needs one.
 #
-#   scripts/android_install.sh [dir on the device holding rli-server and *.gguf]
+#   scripts/android_install.sh [dir on the device holding rli-server and novaki.gguf]
 set -euo pipefail
 
 DIR=${1:-/data/local/tmp/rli}
@@ -23,14 +23,13 @@ mkdir -p "$LIBS"
 (cd "$ROOT/android" && gradle --quiet assembleDebug)
 "$ADB" install -r "$ROOT/android/app/build/outputs/apk/debug/app-debug.apk"
 
-for m in $("$ADB" shell "ls $DIR/*.gguf"); do
-    name=$(basename "$m")
-    # Skip a model already copied whole.
-    if [ "$("$ADB" shell "stat -c %s $m")" = "$("$ADB" shell "run-as $PKG stat -c %s files/$name 2>/dev/null" || true)" ]; then
-        echo "$name: already there"
-        continue
-    fi
-    echo "$name: copying"
-    "$ADB" shell "run-as $PKG sh -c 'mkdir -p files && cp $m files/$name.part && mv files/$name.part files/$name'"
-done
+# The app runs one model, novaki.gguf.
+m=$DIR/novaki.gguf
+# Skip it when already copied whole.
+if [ "$("$ADB" shell "stat -c %s $m")" = "$("$ADB" shell "run-as $PKG stat -c %s files/novaki.gguf 2>/dev/null" || true)" ]; then
+    echo "novaki.gguf: already there"
+else
+    echo "novaki.gguf: copying"
+    "$ADB" shell "run-as $PKG sh -c 'mkdir -p files && cp $m files/novaki.gguf.part && mv files/novaki.gguf.part files/novaki.gguf'"
+fi
 "$ADB" shell am start -n $PKG/.MainActivity

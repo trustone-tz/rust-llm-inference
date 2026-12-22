@@ -20,7 +20,6 @@ import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -28,15 +27,13 @@ import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
 
-/** One chat with a model from the app's files directory, run by the bundled rli-server. */
+/** One chat with Novaki, run on the phone by the bundled rli-server. */
 class MainActivity : Activity() {
     private val worker = Executors.newSingleThreadExecutor()
     private val ui = Handler(Looper.getMainLooper())
     private var call: Engine.Call? = null
     private var loading = false
-    private var models: List<File> = emptyList()
 
-    private lateinit var modelChip: TextView
     private lateinit var newChat: ImageButton
     private lateinit var messages: LinearLayout
     private lateinit var scroll: ScrollView
@@ -52,15 +49,13 @@ class MainActivity : Activity() {
         if (engine == null) engine = Engine(applicationInfo.nativeLibraryDir, filesDir)
         buildViews()
 
-        models = filesDir.listFiles { f -> f.name.endsWith(".gguf") }?.sortedBy { it.name }.orEmpty()
-        if (models.isEmpty()) {
-            modelChip.text = "No model"
-            showEmpty("No models yet.\nCopy .gguf files into the app's storage:\nscripts/android_install.sh does it.")
+        val model = File(filesDir, MODEL)
+        if (!model.exists()) {
+            showEmpty("Novaki's model isn't installed.\nscripts/android_install.sh copies it in.")
             updateSend()
             return
         }
-        val last = getPreferences(MODE_PRIVATE).getString(PREF_MODEL, null)
-        load(engine!!.model ?: models.firstOrNull { it.name == last } ?: models.first())
+        start(model)
     }
 
     override fun onDestroy() {
@@ -74,8 +69,7 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
-    private fun load(model: File) {
-        modelChip.text = "${label(model)}  ▾"
+    private fun start(model: File) {
         if (model == engine?.model) {
             loading = false
             // The activity was recreated (a theme change, say): show the conversation again.
@@ -91,13 +85,11 @@ class MainActivity : Activity() {
             updateSend()
             return
         }
-        call?.cancel()
-        getPreferences(MODE_PRIVATE).edit().putString(PREF_MODEL, model.name).apply()
         chatId++
         history.clear()
         messages.removeAllViews()
         loading = true
-        showEmpty("Loading ${label(model)}…", spinner = true)
+        showEmpty("Starting Novaki…", spinner = true)
         updateSend()
         val e = engine ?: return
         worker.execute {
@@ -113,14 +105,6 @@ class MainActivity : Activity() {
                 updateSend()
             }
         }
-    }
-
-    private fun pickModel() {
-        if (models.size < 2 || call != null) return
-        val menu = PopupMenu(this, modelChip)
-        models.forEachIndexed { i, m -> menu.menu.add(0, i, i, label(m)) }
-        menu.setOnMenuItemClickListener { load(models[it.itemId]); true }
-        menu.show()
     }
 
     private fun clearChat() {
@@ -300,13 +284,6 @@ class MainActivity : Activity() {
             setImageResource(R.drawable.novaki_wordmark)
             contentDescription = "Novaki"
         }
-        modelChip = TextView(this).apply {
-            textSize = 14f
-            setTextColor(color(R.color.text))
-            setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = rounded(color(R.color.surface), 16)
-            setOnClickListener { pickModel() }
-        }
         newChat = ImageButton(this).apply {
             setImageResource(R.drawable.ic_new)
             setColorFilter(color(R.color.text))
@@ -320,7 +297,6 @@ class MainActivity : Activity() {
             setPadding(dp(16), dp(8), dp(8), dp(8))
             setBackgroundColor(color(R.color.bg))
             addView(title)
-            addView(modelChip, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(12) })
             addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
             addView(newChat, LinearLayout.LayoutParams(dp(48), dp(48)))
         }
@@ -427,12 +403,11 @@ class MainActivity : Activity() {
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    private fun label(model: File) = model.name.removeSuffix(".gguf")
-
     private class Turn(val role: String, val text: String, var caption: String = "")
 
     companion object {
-        private const val PREF_MODEL = "model"
+        /** The one model the app runs, in its files directory. */
+        private const val MODEL = "novaki.gguf"
 
         /** The conversation, kept with the engine across activity recreation. */
         private val history = mutableListOf<Turn>()
