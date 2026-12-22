@@ -3,6 +3,31 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-22: novaki on a phone: threads, and the Android app (Galaxy A07, CPU)
+
+Samsung SM-A077F: 2 Cortex-A76 at 2.2 GHz (`cpu_capacity` 1024) and 6 Cortex-A55 at 2.0 GHz (348), 3.7 GB.
+novaki-sw2 (minigpt-hybrid, Q8_0, 1.47 GB), the aarch64-linux-android build of 18:05 that day.
+
+Threads, `bench novaki.gguf --pp 64 --tg 64 --reps 2 --threads N` from `adb shell`, 10 s apart (8 and 2 twice):
+
+| threads | pp64, tok/s | tg64, tok/s |
+|---:|---:|---:|
+| 1 | 53.9 | 37.7 |
+| **2** | 93.0-97.6 | **53.8-53.9** |
+| 3 | 86.9 | 32.6 |
+| 4 | 87.7 | 34.4 |
+| 6 | 92.6 | 31.3 |
+| 8 (the default) | 77.1-96.6 | 27.3-28.1 |
+
+Work split evenly over all cores waits for the slow ones. The same through `rli-server` (a story prompt, 128 tokens,
+temperature 0, the second of two requests; 8, 2, 8, 2 with 20 s of rest): 8 threads prompt 62-66 and decode 28.6-29.1
+tok/s, 2 threads 80-82 and 53.5-54.3. The app (`android/`) now gives the server `--threads` = the cores of at least half
+the best `cpu_capacity`.
+
+In the app, the reply was laid out on every token, on the fast cores the engine needed: a reply decoded at 27.5 tok/s
+there and 53.7 through `adb forward` to the same server. Drawn at most every 100 ms, over one 1024-token reply: the app
+44.6 tok/s, the same server without the app's drawing 48.3.
+
 ## 2026-12-19: minigpt-hybrid (minimal-llm's Qwen4-mini) against v13, CPU (Core Ultra 9 285, 24 threads, Windows)
 
 P4 (`p4_sft_hybrid`, 1,376M parameters, 48 experts with 2 used a token) and the dense v13 base it replaces

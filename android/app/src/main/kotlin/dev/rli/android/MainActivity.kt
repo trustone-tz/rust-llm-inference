@@ -26,6 +26,7 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** One chat with Novaki, run on the phone by the bundled rli-server. */
 class MainActivity : Activity() {
@@ -135,22 +136,28 @@ class MainActivity : Activity() {
         val sent = history.map { it.role to it.text }
         val id = chatId
         val e = engine ?: return
+        val out = StringBuilder()
+        // The reply is drawn at most every RENDER_MS, not per token: laying out the growing text
+        // ran on the fast cores the engine needs, and halved its speed (54 -> 27 tok/s).
+        val pending = AtomicBoolean(false)
+        val render = Runnable {
+            pending.set(false)
+            ui.removeCallbacks(dots)
+            val follow = atEnd()
+            reply.text = synchronized(out) { out.toString() }
+            if (follow) scrollToEnd()
+        }
         worker.execute {
-            val out = StringBuilder()
             val result = runCatching {
                 e.chat(sent, c) { piece ->
-                    out.append(piece)
-                    val shown = out.toString()
-                    runOnUiThread {
-                        ui.removeCallbacks(dots)
-                        val follow = atEnd()
-                        reply.text = shown
-                        if (follow) scrollToEnd()
-                    }
+                    synchronized(out) { out.append(piece) }
+                    if (pending.compareAndSet(false, true)) ui.postDelayed(render, RENDER_MS)
                 }
             }
             runOnUiThread {
                 ui.removeCallbacks(dots)
+                ui.removeCallbacks(render)
+                if (out.isNotEmpty()) reply.text = out.toString()
                 call = null
                 updateSend()
                 if (id != chatId) return@runOnUiThread
@@ -421,6 +428,8 @@ class MainActivity : Activity() {
     private class Turn(val role: String, val text: String, var caption: String = "")
 
     companion object {
+        private const val RENDER_MS = 100L
+
         /** The one model the app runs, in its files directory. */
         private const val MODEL = "novaki.gguf"
 

@@ -24,11 +24,12 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
         killStale()
         synchronized(log) { log.clear() }
         val bin = File(nativeDir, "librli_server.so").path
+        val threads = fastCores()?.let { " --threads $it" } ?: ""
         // The shell records the server's pid, which it keeps through exec, so a server left
         // behind by a killed app process can be stopped on the next start.
         val p = ProcessBuilder(
             "/system/bin/sh", "-c",
-            "echo \$\$ > \"\$0\"; exec \"\$1\" -m \"\$2\" --host 127.0.0.1 --port $PORT",
+            "echo \$\$ > \"\$0\"; exec \"\$1\" -m \"\$2\" --host 127.0.0.1 --port $PORT$threads",
             pidFile.path, bin, model.path,
         ).redirectErrorStream(true).start()
         process = p
@@ -66,6 +67,20 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
         pidFile.delete()
     }
 
+    /**
+     * The cores at least half as capable as the best, as the kernel rates them (`cpu_capacity`), or
+     * null where it doesn't say. Phones mix fast and slow cores, and a token's work split evenly
+     * across all of them waits for the slow ones: on a Galaxy A07 (2 Cortex-A76 and 6 Cortex-A55),
+     * novaki decodes 54 tok/s on the 2 fast cores and 28 on all 8.
+     */
+    private fun fastCores(): Int? {
+        val caps = File("/sys/devices/system/cpu").listFiles { f -> f.name.matches(Regex("cpu\\d+")) }
+            ?.mapNotNull { File(it, "cpu_capacity").takeIf(File::canRead)?.readText()?.trim()?.toIntOrNull() }
+            .orEmpty()
+        val best = caps.maxOrNull() ?: return null
+        return caps.count { it * 2 >= best }
+    }
+
     fun lastOutput(): String = synchronized(log) { log.takeLast(8).joinToString("\n") }
 
     private fun killStale() {
@@ -94,6 +109,9 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
             .put("stream", true)
             // Greedy: the same question gets the same, most likely answer.
             .put("temperature", 0)
+            // The model can repeat itself until its context is full (4081 tokens for one story),
+            // which nobody reads and which slows every turn after it.
+            .put("max_tokens", MAX_TOKENS)
             .put("stream_options", JSONObject().put("include_usage", true))
             .put("messages", JSONArray(messages.map { (role, content) ->
                 JSONObject().put("role", role).put("content", content)
@@ -153,6 +171,7 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
 
     companion object {
         const val PORT = 18080
+        const val MAX_TOKENS = 1024
         const val BASE = "http://127.0.0.1:$PORT"
     }
 }

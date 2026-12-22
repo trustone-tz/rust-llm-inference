@@ -656,7 +656,8 @@ Android: `android/` is a native Kotlin chat app (no libraries) that runs the `rl
 only the native library directory may hold programs an app runs. `scripts/android_install.sh`
 pulls that binary and `novaki.gguf`, the one model it runs, from the device's `/data/local/tmp/rli`, builds (system `gradle`,
 Android Studio's JDK), installs, and copies the model into the app's files with `run-as` (so a
-debug build). On a Galaxy A07, novaki decodes 19-23 tok/s in the app, 26.5-28 from `adb shell`.
+debug build). The app gives the server `--threads` = its fast cores (`cpu_capacity`): a Galaxy A07 decodes
+54 tok/s on its 2 Cortex-A76 and 28 on all 8 cores (`docs/benchmarks.md`, 2026-12-22).
 
 Run: `rli -m model.gguf -p "prompt"` (without `-p` it starts an interactive chat), or
 `rli-server -m model.gguf --port 8080`, which also serves a chat page for manual testing at `/`
