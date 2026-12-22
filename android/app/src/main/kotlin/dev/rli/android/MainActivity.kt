@@ -3,6 +3,7 @@ package dev.rli.android
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
@@ -14,7 +15,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
-import android.view.WindowInsets
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageButton
@@ -34,6 +34,8 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private var call: Engine.Call? = null
     private var loading = false
+    private lateinit var store: Store
+    private lateinit var settings: Settings
 
     private lateinit var newChat: TextView
     private lateinit var messages: LinearLayout
@@ -47,6 +49,8 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        store = Store(this)
+        settings = Settings(this)
         if (engine == null) engine = Engine(applicationInfo.nativeLibraryDir, filesDir)
         buildViews()
 
@@ -70,25 +74,26 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
 
+    @Deprecated("Activity's own; there is no AndroidX here")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != OPEN_CHAT) return
+        val id = if (resultCode == RESULT_OK) data?.getLongExtra(HistoryActivity.CHAT, -1L) ?: -1L else -1L
+        when {
+            id >= 0 -> openChat(id)
+            // The open chat was deleted there.
+            currentChat?.let { !store.exists(it) } == true -> clearChat()
+        }
+    }
+
     private fun start(model: File) {
         if (model == engine?.model) {
             loading = false
             // The activity was recreated (a theme change, say): show the conversation again.
-            for (m in history) {
-                if (m.role == "user") bubble(m.text, user = true)
-                else replyBubble().let { (reply, caption) ->
-                    reply.text = m.text
-                    caption.text = m.caption
-                    caption.visibility = if (m.caption.isEmpty()) View.GONE else View.VISIBLE
-                }
-            }
-            refreshEmpty()
+            render()
             updateSend()
             return
         }
-        chatId++
-        history.clear()
-        messages.removeAllViews()
         loading = true
         showEmpty("Starting Novaki…", spinner = true)
         updateSend()
@@ -101,19 +106,43 @@ class MainActivity : Activity() {
                     empty.visibility = View.GONE
                     note(error.message ?: "The engine failed to start.", error = true)
                 } else {
-                    refreshEmpty()
+                    render()
                 }
                 updateSend()
             }
         }
     }
 
+    /** Draws [history] afresh. */
+    private fun render() {
+        messages.removeAllViews()
+        for (m in history) {
+            if (m.role == "user") bubble(m.text, user = true)
+            else replyBubble().let { (reply, caption) ->
+                reply.text = m.text
+                caption.text = m.caption
+                caption.visibility = if (m.caption.isEmpty()) View.GONE else View.VISIBLE
+            }
+        }
+        refreshEmpty()
+    }
+
     private fun clearChat() {
         call?.cancel()
-        chatId++
+        generation++
+        currentChat = null
         history.clear()
-        messages.removeAllViews()
-        refreshEmpty()
+        render()
+    }
+
+    private fun openChat(id: Long) {
+        call?.cancel()
+        generation++
+        currentChat = id
+        history.clear()
+        history.addAll(store.messages(id))
+        render()
+        scrollToEnd()
     }
 
     private fun onSend() {
@@ -124,7 +153,10 @@ class MainActivity : Activity() {
         val text = input.text.toString().trim()
         if (text.isEmpty() || loading) return
         input.text.clear()
-        history.add(Turn("user", text))
+        val chat = currentChat ?: store.createChat(text).also { currentChat = it }
+        val asked = Turn("user", text)
+        history.add(asked)
+        store.addMessage(chat, asked)
         empty.visibility = View.GONE
         bubble(text, user = true)
         val (reply, caption) = replyBubble()
@@ -133,14 +165,17 @@ class MainActivity : Activity() {
         val c = Engine.Call()
         call = c
         updateSend()
-        val sent = history.map { it.role to it.text }
-        val id = chatId
+        val system = settings.systemPrompt.trim()
+        val sent = (if (system.isEmpty()) emptyList() else listOf("system" to system)) +
+            history.map { it.role to it.text }
+        val options = settings.options()
+        val id = generation
         val e = engine ?: return
         val out = StringBuilder()
         // The reply is drawn at most every RENDER_MS, not per token: laying out the growing text
         // ran on the fast cores the engine needs, and halved its speed (54 -> 27 tok/s).
         val pending = AtomicBoolean(false)
-        val render = Runnable {
+        val draw = Runnable {
             pending.set(false)
             ui.removeCallbacks(dots)
             val follow = atEnd()
@@ -149,19 +184,17 @@ class MainActivity : Activity() {
         }
         worker.execute {
             val result = runCatching {
-                e.chat(sent, c) { piece ->
+                e.chat(sent, options, c) { piece ->
                     synchronized(out) { out.append(piece) }
-                    if (pending.compareAndSet(false, true)) ui.postDelayed(render, RENDER_MS)
+                    if (pending.compareAndSet(false, true)) ui.postDelayed(draw, RENDER_MS)
                 }
             }
             runOnUiThread {
                 ui.removeCallbacks(dots)
-                ui.removeCallbacks(render)
+                ui.removeCallbacks(draw)
                 if (out.isNotEmpty()) reply.text = out.toString()
                 call = null
                 updateSend()
-                if (id != chatId) return@runOnUiThread
-                val turn = Turn("assistant", out.toString()).also { if (out.isNotEmpty()) history.add(it) }
                 when {
                     c.cancelled -> {
                         if (out.isEmpty()) reply.text = "Stopped."
@@ -177,8 +210,13 @@ class MainActivity : Activity() {
                     }
                 }
                 caption.visibility = if (caption.text.isEmpty()) View.GONE else View.VISIBLE
-                turn.caption = caption.text.toString()
-                scrollToEnd()
+                // A reply that finishes after its chat was left is still saved to that chat.
+                if (out.isNotEmpty()) {
+                    val turn = Turn("assistant", out.toString(), caption.text.toString())
+                    if (store.exists(chat)) store.addMessage(chat, turn)
+                    if (id == generation) history.add(turn)
+                }
+                if (id == generation) scrollToEnd()
             }
         }
     }
@@ -294,6 +332,7 @@ class MainActivity : Activity() {
         val title = ImageView(this).apply {
             setImageResource(R.drawable.novaki_wordmark)
             contentDescription = "Novaki"
+            setPadding(dp(4), 0, 0, 0)
         }
         newChat = TextView(this).apply {
             text = "New chat"
@@ -307,15 +346,19 @@ class MainActivity : Activity() {
             background = ripple(rounded(color(R.color.surface), 20))
             setOnClickListener { clearChat() }
         }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(8), dp(12), dp(8))
-            setBackgroundColor(color(R.color.bg))
-            addView(title)
-            addView(View(context), LinearLayout.LayoutParams(0, 0, 1f))
-            addView(newChat, LinearLayout.LayoutParams(WRAP_CONTENT, dp(40)))
+        val chats = iconButton(R.drawable.ic_history, "Chats") {
+            @Suppress("DEPRECATION")
+            startActivityForResult(Intent(this, HistoryActivity::class.java), OPEN_CHAT)
         }
+        val gear = iconButton(R.drawable.ic_settings, "Settings") {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        }
+        val header = headerRow(listOf(chats, title), listOf(newChat, gear)).apply {
+            setPadding(dp(4), dp(8), dp(4), dp(8))
+        }
+        chats.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        newChat.layoutParams = LinearLayout.LayoutParams(WRAP_CONTENT, dp(40))
+        gear.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(4) }
 
         messages = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -383,61 +426,25 @@ class MainActivity : Activity() {
             addView(send, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginStart = dp(8) })
         }
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(color(R.color.bg))
-            addView(header)
-            addView(divider())
-            addView(body, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            addView(divider())
-            addView(bar)
-        }
-        // Edge to edge from Android 15: the header and input bar extend under the system bars.
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val bars = insets.getInsets(WindowInsets.Type.systemBars())
-            val ime = insets.getInsets(WindowInsets.Type.ime())
-            header.setPadding(dp(16) + bars.left, dp(8) + bars.top, dp(12) + bars.right, dp(8))
-            bar.setPadding(dp(12) + bars.left, dp(8), dp(12) + bars.right, dp(10) + maxOf(bars.bottom, ime.bottom))
-            if (ime.bottom > 0) scrollToEnd()
-            WindowInsets.CONSUMED
-        }
-        setContentView(root)
+        setScreen(header, body, bar, onKeyboard = { scrollToEnd() })
         updateSend()
     }
 
-    private fun divider() = View(this).apply {
-        setBackgroundColor(color(R.color.divider))
-        layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 1)
-    }
-
-    /** [shape] with the system's touch feedback drawn over it, clipped to it. */
-    private fun ripple(shape: android.graphics.drawable.Drawable) =
-        android.graphics.drawable.RippleDrawable(
-            android.content.res.ColorStateList.valueOf(color(R.color.divider)), shape, null,
-        )
-
-    private fun rounded(fill: Int, radiusDp: Int) = GradientDrawable().apply {
-        setColor(fill)
-        cornerRadius = dp(radiusDp).toFloat()
-    }
-
-    private fun color(id: Int) = getColor(id)
-
-    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-
-    private class Turn(val role: String, val text: String, var caption: String = "")
-
     companion object {
         private const val RENDER_MS = 100L
+        private const val OPEN_CHAT = 1
 
         /** The one model the app runs, in its files directory. */
         private const val MODEL = "novaki.gguf"
 
-        /** The conversation, kept with the engine across activity recreation. */
+        /** The open chat's id in the [Store], or null before its first message. */
+        private var currentChat: Long? = null
+
+        /** The open chat's messages, kept with the engine across activity recreation. */
         private val history = mutableListOf<Turn>()
 
-        /** Bumped when the conversation is cleared, so a reply still finishing stays out of the new one. */
-        private var chatId = 0
+        /** Bumped when another chat is opened, so a reply still finishing stays out of it. */
+        private var generation = 0
 
         /** Outlives the activity across recreation, so the model stays loaded. */
         private var engine: Engine? = null

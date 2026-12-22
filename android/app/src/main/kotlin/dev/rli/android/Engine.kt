@@ -100,18 +100,16 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
     }
 
     /**
-     * Streams a reply to [messages] (role, content), calling [onText] with each piece of text.
+     * Streams a reply to [messages] (role, content) under [options], calling [onText] with each piece of text.
      * Returns the decode speed in tokens a second, or null if the server sent none. Cancelled by
      * [Call.cancel] from another thread, which closes the connection: the server then stops.
      */
-    fun chat(messages: List<Pair<String, String>>, call: Call, onText: (String) -> Unit): Double? {
+    fun chat(messages: List<Pair<String, String>>, options: Options, call: Call, onText: (String) -> Unit): Double? {
         val body = JSONObject()
             .put("stream", true)
-            // Greedy: the same question gets the same, most likely answer.
-            .put("temperature", 0)
-            // The model can repeat itself until its context is full (4081 tokens for one story),
-            // which nobody reads and which slows every turn after it.
-            .put("max_tokens", MAX_TOKENS)
+            .put("temperature", options.temperature)
+            .put("max_tokens", options.maxTokens)
+            .put("repeat_penalty", options.repeatPenalty)
             .put("stream_options", JSONObject().put("include_usage", true))
             .put("messages", JSONArray(messages.map { (role, content) ->
                 JSONObject().put("role", role).put("content", content)
@@ -157,6 +155,12 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
         return speed
     }
 
+    /**
+     * How to sample a reply. [maxTokens] matters: the model can repeat itself until its context is
+     * full (4081 tokens for one story), which nobody reads and which slows every turn after it.
+     */
+    class Options(val temperature: Double, val maxTokens: Int, val repeatPenalty: Double)
+
     class Call {
         @Volatile var connection: HttpURLConnection? = null
         @Volatile var cancelled = false
@@ -171,7 +175,6 @@ class Engine(private val nativeDir: String, private val dataDir: File) {
 
     companion object {
         const val PORT = 18080
-        const val MAX_TOKENS = 1024
         const val BASE = "http://127.0.0.1:$PORT"
     }
 }

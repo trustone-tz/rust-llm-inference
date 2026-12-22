@@ -657,7 +657,8 @@ only the native library directory may hold programs an app runs. `scripts/androi
 pulls that binary and `novaki.gguf`, the one model it runs, from the device's `/data/local/tmp/rli`, builds (system `gradle`,
 Android Studio's JDK), installs, and copies the model into the app's files with `run-as` (so a
 debug build). The app gives the server `--threads` = its fast cores (`cpu_capacity`): a Galaxy A07 decodes
-54 tok/s on its 2 Cortex-A76 and 28 on all 8 cores (`docs/benchmarks.md`, 2026-12-22).
+54 tok/s on its 2 Cortex-A76 and 28 on all 8 cores (`docs/benchmarks.md`, 2026-12-22). Chats are kept in SQLite (`Store.kt`, the platform's own `SQLiteOpenHelper`) and
+settings in preferences (`Settings.kt`: temperature, repetition penalty, reply length, system prompt, theme).
 
 Run: `rli -m model.gguf -p "prompt"` (without `-p` it starts an interactive chat), or
 `rli-server -m model.gguf --port 8080`, which also serves a chat page for manual testing at `/`
