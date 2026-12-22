@@ -3,6 +3,8 @@ package dev.rli.android
 import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
 import android.os.Build
 import android.text.TextUtils
 import android.view.Gravity
@@ -64,7 +66,12 @@ class Sidebar(
         }
         panel = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(a.color(R.color.bg))
+            // A line down its right edge: on a dark theme the shadow doesn't show.
+            val fill = GradientDrawable().apply {
+                setColor(a.color(R.color.bg))
+                setStroke(1, a.color(R.color.divider))
+            }
+            background = InsetDrawable(fill, -1, -1, 0, -1)
             elevation = a.dp(8).toFloat()
             isClickable = true
             addView(logo, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
