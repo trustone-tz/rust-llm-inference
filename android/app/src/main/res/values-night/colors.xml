@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg">#FF101215</color>
+    <color name="surface">#FF181B20</color>
+    <color name="bubble_model">#FF22262D</color>
+    <color name="accent">#FF4C8DF6</color>
+    <color name="on_accent">#FFFFFFFF</color>
+    <color name="text">#FFE8EAED</color>
+    <color name="text_muted">#FF9AA0A8</color>
+    <color name="divider">#FF2A2E35</color>
+    <color name="error">#FFFF8A80</color>
+    <color name="error_bg">#FF3A1F1F</color>
+</resources>

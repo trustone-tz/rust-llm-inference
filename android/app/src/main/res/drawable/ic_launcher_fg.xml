@@ -1,0 +1,8 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- A speech bubble with three dots, in the 66dp safe zone. -->
+    <path android:fillColor="#FFFFFFFF"
+        android:pathData="M36,34h36a8,8 0 0 1 8,8v20a8,8 0 0 1 -8,8h-22l-10,9v-9h-4a8,8 0 0 1 -8,-8v-20a8,8 0 0 1 8,-8z" />
+    <path android:fillColor="#FF1F6FEB"
+        android:pathData="M44,52m-4,0a4,4 0 1 0 8,0a4,4 0 1 0 -8,0M54,52m-4,0a4,4 0 1 0 8,0a4,4 0 1 0 -8,0M64,52m-4,0a4,4 0 1 0 8,0a4,4 0 1 0 -8,0" />
+</vector>

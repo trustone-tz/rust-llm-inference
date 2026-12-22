@@ -6,9 +6,10 @@
 
     <application
         android:label="rli"
+        android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true"
         android:usesCleartextTraffic="true"
-        android:theme="@android:style/Theme.DeviceDefault.DayNight">
+        android:theme="@style/Theme.Rli">
         <activity
             android:name=".MainActivity"
             android:exported="true"
