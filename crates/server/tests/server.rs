@@ -63,6 +63,7 @@ fn spawn(model: &str, ctx: usize, extra: &[&str], env: &[(&str, &str)]) -> Serve
         .trim()
         .rsplit("http://")
         .next()
+        .and_then(|rest| rest.split(',').next())
         .expect("listening line")
         .to_owned();
     Server { child, addr }
@@ -891,4 +892,175 @@ fn a_draft_with_another_vocabulary_is_refused() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("vocabulary"), "{err}");
+}
+
+#[test]
+fn search_requests_are_refused_where_the_server_has_no_search() {
+    let srv = start();
+    let a = srv.addr.as_str();
+    let ask = |search: Value| {
+        let body = json!({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "search": search});
+        request(a, "POST", "/v1/chat/completions", Some(&body))
+    };
+    let (st, body) = ask(json!(true));
+    assert_eq!(st, 400);
+    assert!(body.contains("--search"), "{body}");
+    assert_eq!(ask(json!("yes")).0, 400);
+    assert_eq!(ask(json!(false)).0, 200);
+    let (_, config) = request(a, "GET", "/auth/config", None);
+    assert_eq!(
+        serde_json::from_str::<Value>(&config).unwrap()["search"],
+        false
+    );
+}
+
+#[cfg(not(feature = "search"))]
+#[test]
+fn search_needs_the_search_feature() {
+    let out = Command::new(env!("CARGO_BIN_EXE_rli-server"))
+        .args(["-m", "unused.gguf", "--search"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--features search"));
+}
+
+/// A news feed on a local port: answers every request with `feed` and sends each request line
+/// down the channel.
+#[cfg(feature = "search")]
+fn serve_feed(feed: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/rss/search", listener.local_addr().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            let _ = tx.send(line);
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{feed}",
+                feed.len()
+            )
+            .unwrap();
+        }
+    });
+    (url, rx)
+}
+
+#[cfg(feature = "search")]
+const FEED: &str = "<rss><channel><item><title>Rates held - Daily</title>\
+    <pubDate>Thu, 24 Dec 2026 04:30:00 GMT</pubDate><link>https://n.example/1</link>\
+    <source url=\"https://d.example\">Daily</source></item>\
+    <item><title>Second story</title></item></channel></rss>";
+
+#[cfg(feature = "search")]
+#[test]
+fn search_puts_the_headlines_before_the_question_and_returns_them() {
+    let (url, requests) = serve_feed(FEED);
+    let srv = start_args(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../models/tests/fixtures/tiny_mixtral.gguf"
+        ),
+        256,
+        &["--search", "--search-url", &url, "--search-results", "1"],
+    );
+    let a = srv.addr.as_str();
+    let ask = |extra: Value| {
+        let mut body =
+            json!({"messages": [{"role": "user", "content": "rates?"}], "max_tokens": 1});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (st, body) = request(a, "POST", "/v1/chat/completions", Some(&body));
+        assert_eq!(st, 200, "{body}");
+        body
+    };
+
+    let v: Value = serde_json::from_str(&ask(json!({}))).unwrap();
+    assert_eq!(
+        v["sources"],
+        json!([{"title": "Rates held", "source": "Daily", "date": "24 Dec 2026", "link": "https://n.example/1"}])
+    );
+    let line = requests.recv().unwrap();
+    assert!(
+        line.starts_with("GET /rss/search?q=rates%3F%20when%3A7d&hl=en-TZ&gl=TZ&ceid=TZ%3Aen "),
+        "{line}"
+    );
+    let with = v["usage"]["prompt_tokens"].as_u64().unwrap();
+
+    let v: Value = serde_json::from_str(&ask(json!({"search": false}))).unwrap();
+    assert!(v.get("sources").is_none());
+    assert!(
+        v["usage"]["prompt_tokens"].as_u64().unwrap() + 100 < with,
+        "the headlines went in"
+    );
+    assert!(requests.try_recv().is_err(), "search: false searched");
+
+    let first = last_data_chunks(&ask(json!({"stream": true})))[0].clone();
+    assert_eq!(first["sources"][0]["title"], "Rates held");
+    assert_eq!(first["choices"][0]["delta"]["role"], "assistant");
+
+    let (_, config) = request(a, "GET", "/auth/config", None);
+    assert_eq!(
+        serde_json::from_str::<Value>(&config).unwrap()["search"],
+        true
+    );
+}
+
+#[cfg(feature = "search")]
+#[test]
+fn a_failed_search_leaves_the_reply_without_news() {
+    // Nothing listens there once the listener is dropped.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}/rss");
+    let srv = start_args(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../models/tests/fixtures/tiny_mixtral.gguf"
+        ),
+        256,
+        &["--search", "--search-url", &url],
+    );
+    let body = json!({"messages": [{"role": "user", "content": "rates?"}], "max_tokens": 1});
+    let (st, body) = request(&srv.addr, "POST", "/v1/chat/completions", Some(&body));
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["sources"],
+        json!([])
+    );
+}
+
+#[cfg(feature = "search")]
+#[test]
+fn tools_requests_never_search() {
+    let (url, requests) = serve_feed(FEED);
+    let srv = start_args(&tools_model(), 2048, &["--search", "--search-url", &url]);
+    let (st, body) = request(
+        &srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&tools_body(json!({}))),
+    );
+    assert_eq!(st, 200, "{body}");
+    assert!(
+        serde_json::from_str::<Value>(&body)
+            .unwrap()
+            .get("sources")
+            .is_none()
+    );
+    assert!(requests.try_recv().is_err());
+    let (st, _) = request(
+        &srv.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&tools_body(json!({"search": true}))),
+    );
+    assert_eq!(st, 400);
 }

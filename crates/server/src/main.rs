@@ -6,6 +6,7 @@ mod google;
 mod http;
 #[cfg(feature = "history")]
 mod pg;
+mod search;
 mod store;
 mod tool_stream;
 
@@ -25,6 +26,8 @@ usage: rli-server migrate
                   [--threads N] [--repack] [--coarse-acts] [--fp4-acts] [--draft <small.gguf>]
                   [--draft-tokens 4] [--lookup N] [--prompt-cache <dir>] [--prompt-cache-gb 4]
                   [--expert-cache-gb N] [--repeat-penalty 1.0]
+                  [--search] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
+                  [--search-days 7]
 
 --gpu-layers defaults to all layers when built with a GPU backend; 0 = CPU only.
 --expert-cache-gb is the memory for the experts of an MoE model larger than the GPU's memory
@@ -51,6 +54,12 @@ else 0, none.
 one, as every conversation of a coding agent does, goes on from there, after a restart too. It
 takes at most --prompt-cache-gb, the least recently used going first; the files hold what the
 prompts say, readable by their owner only.
+--search searches Google News for the user's last message before each chat reply and puts the
+headlines found, with today's date, ahead of it, asking for an answer from them only (needs a build
+with --features search). Every question then goes to Google. A request with `\"search\": false`
+skips it; a request with tools never searches. Replies carry the headlines in a `sources` field.
+--search-lang and --search-country choose the Google News edition (Google's hl and gl; sw for
+Swahili), --search-results how many headlines go in, --search-days how recent they must be.
 
 Endpoints: GET / (chat page), GET /healthz, GET /livez, GET /v1/models,
 POST /v1/chat/completions, POST /v1/completions
@@ -93,6 +102,12 @@ struct Args {
     prompt_cache: Option<String>,
     prompt_cache_gb: u64,
     repeat_penalty: f32,
+    search: bool,
+    search_url: String,
+    search_lang: String,
+    search_country: String,
+    search_results: usize,
+    search_days: u32,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -113,6 +128,12 @@ fn parse_args() -> Result<Args, String> {
         prompt_cache: None,
         prompt_cache_gb: 4,
         repeat_penalty: 1.0,
+        search: false,
+        search_url: search::GOOGLE_NEWS.into(),
+        search_lang: "en-TZ".into(),
+        search_country: "TZ".into(),
+        search_results: 6,
+        search_days: 7,
     };
     let mut model = None;
     while let Some(flag) = it.next() {
@@ -158,6 +179,25 @@ fn parse_args() -> Result<Args, String> {
             "-t" | "--threads" => {
                 let n = val()?.parse().map_err(|_| "--threads: invalid value")?;
                 rli_models::set_threads(n)?
+            }
+            "--search" => a.search = true,
+            // Not in the usage: for the tests, which serve a feed of their own.
+            "--search-url" => a.search_url = val()?,
+            "--search-lang" => a.search_lang = val()?,
+            "--search-country" => a.search_country = val()?,
+            "--search-results" => {
+                a.search_results = val()?
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or("--search-results: must be a positive integer")?
+            }
+            "--search-days" => {
+                a.search_days = val()?
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or("--search-days: must be a positive integer")?
             }
             "-h" | "--help" => return Err(String::new()),
             other => return Err(format!("unknown argument {other:?}")),
@@ -273,6 +313,19 @@ fn migrate() -> Result<(), String> {
 }
 
 fn run(a: Args) -> Result<(), String> {
+    // Before the model, which can take minutes to load, so a build without search says so at once.
+    let search = a
+        .search
+        .then(|| {
+            search::Search::new(
+                a.search_url.clone(),
+                a.search_lang.clone(),
+                a.search_country.clone(),
+                a.search_results,
+                a.search_days,
+            )
+        })
+        .transpose()?;
     let mut engine = Engine::load(&a.model).map_err(|e| format!("{}: {e}", a.model))?;
     if let Some(w) =
         rli_models::backend::attach_default(&mut engine.model, a.gpu_layers, a.expert_cache_gb)
@@ -340,11 +393,16 @@ fn run(a: Args) -> Result<(), String> {
             .map_err(|e| format!("RLI_CHAT_BRAND: {e}"))?,
         store: env("DATABASE_URL").map(open_store).transpose()?,
         repeat_penalty: a.repeat_penalty,
+        search,
     });
     let store_note = if app.store.is_some() {
         ", chats kept in Postgres"
     } else {
         ""
+    };
+    let search_note = match &app.search {
+        Some(s) => format!(", news search on (Google News {}, {})", s.lang, s.country),
+        None => String::new(),
     };
     let listener = TcpListener::bind((a.host.as_str(), a.port))
         .map_err(|e| format!("bind {}:{}: {e}", a.host, a.port))?;
@@ -355,7 +413,7 @@ fn run(a: Args) -> Result<(), String> {
         .accelerator()
         .map_or("cpu".into(), |(n, l)| format!("{n}, {l} layers"));
     eprintln!(
-        "serving {} [{backend}{draft_name}] on http://{addr}{auth_note}{store_note}",
+        "serving {} [{backend}{draft_name}] on http://{addr}{auth_note}{store_note}{search_note}",
         app.engine.model_name
     );
     let warming = Arc::clone(&app);

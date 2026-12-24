@@ -3,6 +3,7 @@
 //! reply ratings where the server has a store.
 
 use crate::http::{self, Request};
+use crate::search::{self, Search};
 use crate::store::{Feedback, Rating, Store, Usage, User};
 use crate::tool_stream::{Delta, ToolStream};
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
@@ -28,6 +29,8 @@ pub struct App {
     pub store: Option<Arc<dyn Store>>,
     /// The repetition penalty of a request that doesn't give one (`--repeat-penalty`; 1 is none).
     pub repeat_penalty: f32,
+    /// News searched before each chat reply (`--search`), unless the request says `"search": false`.
+    pub search: Option<Search>,
 }
 
 /// What `/v1/*` and `/app/*` accept as `Authorization: Bearer <credential>`; with nothing set the
@@ -526,7 +529,7 @@ pub fn handle(
         ("GET", "/auth/config") => {
             let id = app.auth.google.as_ref().map(|(id, _)| id);
             let body = json!({"google_client_id": id, "api_key": app.auth.api_key.is_some(),
-                "history": app.store.is_some()});
+                "history": app.store.is_some(), "search": app.search.is_some()});
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
         ("GET", "/v1/models") => {
@@ -852,6 +855,34 @@ fn record(app: &App, user: &User, out: &GenOutput) {
     }
 }
 
+/// Searches the news for the conversation's last message, if it is the user's, and puts what
+/// was found into it; the headlines, as JSON for the response's `sources`. A failed or empty
+/// search leaves the message as it was: the reply is then written without news.
+fn search_first(s: &Search, messages: &mut [Message]) -> Value {
+    let Some(last) = messages
+        .last_mut()
+        .filter(|m| m.role == "user" && !m.content.trim().is_empty())
+    else {
+        return json!([]);
+    };
+    let started = std::time::Instant::now();
+    let found = s.find(&last.content);
+    let ms = started.elapsed().as_millis();
+    // The query is the user's words: logged by neither line.
+    let line = match &found {
+        Ok(a) => json!({"severity": "INFO", "message": "search", "results": a.len(), "ms": ms}),
+        Err(e) => {
+            json!({"severity": "WARNING", "message": format!("search failed: {e}"), "ms": ms})
+        }
+    };
+    let _ = writeln!(std::io::stderr(), "{line}");
+    let articles = found.unwrap_or_default();
+    if !articles.is_empty() {
+        last.content = search::prompt(&last.content, &articles, s.swahili(), search::today());
+    }
+    Value::Array(articles.iter().map(search::Article::to_json).collect())
+}
+
 fn complete(
     app: &App,
     user: &User,
@@ -884,13 +915,30 @@ fn complete(
     };
     // Off for tools requests unless asked for: it costs a reply's worth of tokens.
     let think = thinking.unwrap_or(tool_req.is_none());
+    let search = match req.get("search") {
+        None | Some(Value::Null) => app.search.as_ref().filter(|_| chat && tool_req.is_none()),
+        Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => match &app.search {
+            None => return bad(w, "`search` is off on this server: start it with --search"),
+            Some(_) if !chat => return bad(w, "`search` needs /v1/chat/completions"),
+            Some(_) if tool_req.is_some() => return bad(w, "`search` can't be used with `tools`"),
+            s => s.as_ref(),
+        },
+        Some(_) => return bad(w, "`search` must be a boolean"),
+    };
+    let mut sources = None;
     let tokens = if chat {
         let opts = RenderOpts {
             tools: tool_req.iter().flatten().cloned().collect(),
             no_think: e.chat_defaults.thinking && !think,
         };
         match parse_messages(&req) {
-            Ok(m) => e.chat_tokens_with(&m, &opts),
+            Ok(mut m) => {
+                if let Some(s) = search {
+                    sources = Some(search_first(s, &mut m));
+                }
+                e.chat_tokens_with(&m, &opts)
+            }
             Err(msg) => return bad(w, &msg),
         }
     } else {
@@ -967,10 +1015,13 @@ fn complete(
         } else {
             json!({"index": 0, "text": out.text, "finish_reason": finish_reason(out.finish)})
         };
-        let body = json!({
+        let mut body = json!({
             "id": id, "object": object, "created": created, "model": model, "choices": [choice],
             "usage": usage(&out), "timings": timings(&out),
         });
+        if let Some(s) = sources {
+            body["sources"] = s;
+        }
         return http::respond(w, 200, "application/json", body.to_string().as_bytes());
     }
 
@@ -989,10 +1040,15 @@ fn complete(
     };
     http::start_sse(w)?;
     if chat {
-        http::sse_event(
-            w,
-            &chunk(json!({"role": "assistant", "content": opener}), None),
-        )?;
+        let mut first: Value = serde_json::from_str(&chunk(
+            json!({"role": "assistant", "content": opener}),
+            None,
+        ))
+        .expect("a chunk is JSON");
+        if let Some(s) = sources {
+            first["sources"] = s;
+        }
+        http::sse_event(w, &first.to_string())?;
     }
     let mut calls = tool_format.map(|f| {
         let tools = tool_req.as_deref().unwrap_or_default();
@@ -1303,6 +1359,7 @@ mod tests {
             chat_page: String::new(),
             store: None,
             repeat_penalty: 1.0,
+            search: None,
         }
     }
 
@@ -1396,7 +1453,7 @@ mod tests {
         let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(
             body,
-            json!({"google_client_id": "cid", "api_key": false, "history": false})
+            json!({"google_client_id": "cid", "api_key": false, "history": false, "search": false})
         );
     }
 

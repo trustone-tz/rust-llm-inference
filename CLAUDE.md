@@ -111,6 +111,11 @@ Workspace crates (dependencies flow downward only):
   Neon's pooler in transaction mode. `rli-server migrate` applies `pg.rs`'s `MIGRATIONS`, and
   `docker/entrypoint.sh migrate` runs it, for TrustOne's migrate job. Without a store the page
   keeps chats in the browser. CI's `test-postgres` job runs the store against a real Postgres.
+  With `--search` (feature `search`, `search.rs`) every chat request without tools first searches
+  Google News's RSS feed for the user's last message (5 s at most; a failure answers without news)
+  and puts the headlines and today's date into that message, asking for an answer from them only;
+  `"search": false` skips it, the response's non-standard `sources` lists the headlines, and the
+  chat page has a switch and shows them. Only counts and times are logged, never the query.
 
 Design points that span files:
 

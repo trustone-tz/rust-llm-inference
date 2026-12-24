@@ -32,7 +32,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The only build of the CUDA backend: nothing here can run it, but it must keep compiling.
       # Google sign-in and the Postgres chat store ride along, since the default build leaves them out.
-      - run: cargo clippy --workspace --all-targets --locked --features rli-models/cuda,rli-server/google-auth,rli-server/history -- -D warnings
+      - run: cargo clippy --workspace --all-targets --locked --features rli-models/cuda,rli-server/google-auth,rli-server/history,rli-server/search -- -D warnings
 
   test-linux-x86:
     runs-on: ubuntu-latest
@@ -46,7 +46,7 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --release --locked
-      - run: cargo test -p rli-server --release --locked --features google-auth
+      - run: cargo test -p rli-server --release --locked --features google-auth,search
 
   # The chat store against a real Postgres: migrations, every call, and the connection pool.
   test-postgres:

@@ -145,6 +145,10 @@
   details.think { margin: 0 0 10px; color: var(--muted); font-size: 14px; }
   details.think summary { cursor: pointer; min-height: 28px; }
   details.think div { white-space: pre-wrap; padding-left: 12px; border-left: 2px solid var(--line); }
+  details.sources { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
+  details.sources summary { cursor: pointer; min-height: 28px; }
+  details.sources ol { margin: 4px 0 0; padding-left: 22px; }
+  details.sources li { margin: 2px 0; }
 
   .footer { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; min-height: var(--target); }
   .stats { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; margin-left: 6px; }
@@ -368,6 +372,7 @@
       <input id="top-p" type="number" min="0" max="1" step="0.05">
       <small>0 to 1; picks only among the likeliest tokens that together make up this share. 1 is all of them. Empty restores 0.9.</small>
     </label>
+    <label class="check" id="search-setting" hidden><input id="search" type="checkbox">Search the news before answering</label>
     <details id="advanced"><summary>Advanced</summary><div>
     <label>Max tokens
       <input id="max-tokens" type="number" min="1" step="1">
@@ -458,6 +463,8 @@ let signInNeeded = false;
 // The server keeps each user's chats and their ratings of replies (`/app/*`), in place of this
 // browser's storage.
 let serverHistory = false;
+// The server searches the news before replies (`--search`); the page can turn it off per request.
+let serverSearch = false;
 const input = $("input");
 
 // Model output is untrusted. It reaches the page only through text nodes and textContent; this
@@ -498,7 +505,7 @@ function noticeButton(label, onClick) {
 
 // Settings: this viewer's preferences, so a blocked or empty store just means the defaults.
 const DEFAULTS = { theme: "system", system: "", temperature: "0.7", "top-p": "0.9", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
-const FLAGS = { "raw-output": false, details: false };
+const FLAGS = { "raw-output": false, details: false, search: true };
 const STORE_KEY = "rli-chat-settings";
 
 function loadSettings() {
@@ -510,6 +517,7 @@ function loadSettings() {
   // "raw" is what the raw-output switch was saved as when it sat in the header.
   $("raw-output").checked = saved["raw-output"] ?? saved.raw === true;
   $("details").checked = saved.details === true;
+  $("search").checked = saved.search !== false;
   applyTheme();
 }
 
@@ -921,8 +929,30 @@ function addAssistantFooter(turn) {
     renderRating(turn);
   }
   turn.footer.append(turn.stats);
+  if (turn.sources?.length) turn.node.append(sourcesList(turn.sources));
   turn.node.append(turn.footer);
   renderStats(turn);
+}
+
+// The headlines the server searched for and put before the question (`--search`). Their links are
+// the news feed's, not the model's.
+function sourcesList(sources) {
+  const details = el("details", "sources");
+  details.append(el("summary", "", `News used (${sources.length})`));
+  const list = el("ol");
+  for (const s of sources) {
+    const item = el("li");
+    const link = el("a", "", s.title);
+    link.href = s.link;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    item.append(s.link?.startsWith("https://") ? link : s.title);
+    const about = [s.source, s.date].filter(Boolean).join(", ");
+    if (about) item.append(` · ${about}`);
+    list.append(item);
+  }
+  details.append(list);
+  return details;
 }
 
 function renderRating(turn) {
@@ -1403,6 +1433,7 @@ function requestBody() {
     temperature: numberSetting("temperature"),
     top_p: numberSetting("top-p"),
   };
+  if (serverSearch && !$("search").checked) body.search = false;
   const maxTokens = numberSetting("max-tokens");
   if (maxTokens !== undefined) body.max_tokens = maxTokens;
   const seed = numberSetting("seed");
@@ -1524,6 +1555,7 @@ async function generate(fit = true) {
       if (data === "[DONE]") { done = true; return; }
       const event = JSON.parse(data);
       if (event.usage) { usage = event.usage; timings = event.timings; }
+      if (event.sources) turn.sources = event.sources;
       const choice = event.choices[0];
       if (!choice) return;
       if (choice.finish_reason) finish = choice.finish_reason;
@@ -2075,6 +2107,8 @@ fetch("auth/config")
   .then((r) => r.json())
   .then((c) => {
     serverHistory = c.history === true;
+    serverSearch = c.search === true;
+    $("search-setting").hidden = !serverSearch;
     countEvent("page");
     $("side-feedback").hidden = !serverHistory;
     showSurveyIfDue();
