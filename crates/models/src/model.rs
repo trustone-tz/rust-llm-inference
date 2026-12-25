@@ -11,7 +11,7 @@ use rli_gguf::{Error, Gguf, Result};
 use std::any::Any;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 pub(crate) mod qwen4;
 
@@ -289,7 +289,7 @@ pub(crate) struct Layer {
     pub(crate) mla: Option<MlaLayer>,
 }
 
-/// Where one MoE layer sent one token ([`Model::trace`]).
+/// Where one MoE layer sent one token ([`Model::set_trace`]).
 #[derive(Clone, Debug)]
 pub struct Routing {
     /// The experts and the weights of their outputs, best first.
@@ -322,9 +322,9 @@ pub struct Model {
     /// (`--fp4-acts`; CUDA, compute capability 12.0): llama.cpp's way, faster than int8
     /// activations over long prompts at about 75 times their KL divergence from f32.
     pub fp4_acts: bool,
-    /// When set, the MoE layers the CPU runs record the experts each token was sent to
-    /// ([`Model::take_trace`]).
-    pub trace: Option<Mutex<Vec<Routing>>>,
+    /// While `Some`, the MoE layers the CPU runs record the experts each token is sent to
+    /// ([`Model::set_trace`]).
+    trace: Mutex<Option<Vec<Routing>>>,
     /// Interleaved copies of weights ([`Model::repack`]), by file offset and row count.
     packed: HashMap<(usize, usize), Vec<u8>>,
     /// Weights made at load, addressed by [`Weight::offset`] past the end of the file: f32
@@ -839,7 +839,7 @@ impl Model {
             precise: false,
             coarse_acts: false,
             fp4_acts: false,
-            trace: None,
+            trace: Mutex::new(None),
             packed: HashMap::new(),
             owned,
             qwen4,
@@ -1149,13 +1149,30 @@ impl Model {
         self.forward_rows(sess, tokens, usize::from(want_logits))
     }
 
-    /// What [`Model::trace`] recorded since the last call: for each pass, each MoE layer in
-    /// turn, a row per token. A pass of several tokens records only the last one in the last
-    /// layer, so run one token at a time to have every layer of every token.
+    fn trace(&self) -> MutexGuard<'_, Option<Vec<Routing>>> {
+        self.trace.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Starts or stops recording which experts tokens are sent to, and drops what is recorded.
+    /// It is the model's, not a session's: only one session may run while it is on.
+    pub fn set_trace(&self, on: bool) {
+        *self.trace() = on.then(Vec::new);
+    }
+
+    /// What was recorded since the last call: for each pass, each MoE layer in turn, a row per
+    /// token. A pass of several tokens records only the last one in the last layer, so run one
+    /// token at a time to have every layer of every token.
     pub fn take_trace(&self) -> Vec<Routing> {
-        self.trace.as_ref().map_or(Vec::new(), |t| {
-            std::mem::take(&mut *t.lock().unwrap_or_else(|e| e.into_inner()))
-        })
+        self.trace().as_mut().map_or(Vec::new(), std::mem::take)
+    }
+
+    /// How many MoE layers a trace covers; 0 with layers on a GPU, which records nothing.
+    pub fn traced_layers(&self) -> usize {
+        if self.accel.is_some() {
+            return 0;
+        }
+        let moe = |l: &&Layer| matches!(l.ffn, Ffn::Moe { .. });
+        self.layers.iter().filter(moe).count()
     }
 
     /// [`Accelerator::usage`].
@@ -1630,19 +1647,20 @@ impl Model {
         self.matmul(router, xs, &mut probs, n);
         let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); experts.len()];
         let mut chosen = Vec::new();
+        let mut trace = self.trace();
         for (t, p) in probs.chunks_exact_mut(experts.len()).enumerate() {
-            let logits = self.trace.as_ref().map(|_| p.to_vec());
+            let logits = trace.as_ref().map(|_| p.to_vec());
             route(c, p, bias.as_deref(), &mut chosen);
-            if let (Some(trace), Some(logits)) = (&self.trace, logits) {
+            if let (Some(trace), Some(logits)) = (trace.as_mut(), logits) {
                 let margin = margin(c, &logits, bias.as_deref(), &chosen);
                 let chosen = chosen.clone();
-                let mut trace = trace.lock().unwrap_or_else(|e| e.into_inner());
                 trace.push(Routing { chosen, margin });
             }
             for &(e, w) in &chosen {
                 rows[e].push((t, w));
             }
         }
+        drop(trace);
 
         if n == 1 {
             return self.moe_token(ffn, &chosen, xs, out);

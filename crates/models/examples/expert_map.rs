@@ -39,12 +39,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("question {}: not one per group", i + 1).into());
     }
 
-    let mut engine = Engine::load(model)?;
+    let engine = Engine::load(model)?;
     let (experts, used) = (engine.model.cfg.n_expert, engine.model.cfg.n_expert_used);
     if experts == 0 {
         return Err("this model has no experts".into());
     }
-    engine.model.trace = Some(Default::default());
+    engine.model.set_trace(true);
     // The template's own tokens are those a chat with another question has too.
     let chat = |q: &str| engine.chat_tokens(&[Message::new("user", q)]);
     let empty = chat("");

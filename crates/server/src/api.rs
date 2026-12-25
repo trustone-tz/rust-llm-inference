@@ -8,7 +8,8 @@ use crate::store::{Feedback, Rating, Store, Usage, User};
 use crate::tool_stream::{Delta, ToolStream};
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
 use rli_models::{
-    Engine, Finish, GenOutput, GenParams, Message, PastCall, RenderOpts, SamplerConfig, Session,
+    Engine, Finish, GenOutput, GenParams, Message, PastCall, RenderOpts, Routing, SamplerConfig,
+    Session,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -67,6 +68,20 @@ impl Auth {
 }
 
 impl App {
+    /// Only a Google sign-in has an email, and the token check takes verified ones only.
+    fn is_admin(&self, user: &User) -> bool {
+        let email = user.email.as_ref();
+        email.is_some_and(|e| self.admins.contains(&e.to_lowercase()))
+    }
+
+    /// The size of the grid a reply's `experts` fill; none if the model has no experts or a GPU
+    /// chooses them.
+    fn expert_grid(&self) -> Option<Value> {
+        let (layers, c) = (self.engine.model.traced_layers(), &self.engine.model.cfg);
+        (layers > 0)
+            .then(|| json!({"layers": layers, "experts": c.n_expert, "used": c.n_expert_used}))
+    }
+
     /// Whether this server has an admin page.
     fn reports(&self) -> bool {
         self.store.is_some() && !self.admins.is_empty()
@@ -293,6 +308,7 @@ pub fn gen_params(req: &Value, room: usize, penalty: f32) -> Result<GenParams, S
                 .unwrap_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed) ^ now()),
         },
         tools: None,
+        trace: boolean(req, "experts")?,
     })
 }
 
@@ -553,10 +569,14 @@ pub fn handle(
         ("GET", "/v1/models") => {
             // `max_model_len` is vLLM's name for the context size; the chat page shows how
             // much of it a conversation uses.
-            let body = json!({"object": "list", "data": [{
+            let mut body = json!({"object": "list", "data": [{
                 "id": app.engine.model_name, "object": "model", "created": 0, "owned_by": "rli",
                 "max_model_len": app.max_ctx
             }]});
+            // Tells an admin's chat page that it may ask for `experts`.
+            if let Some(grid) = app.expert_grid().filter(|_| app.is_admin(&user)) {
+                body["data"][0]["experts"] = grid;
+            }
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
         ("POST", "/v1/chat/completions") => complete(app, &user, &req.body, true, w, gone),
@@ -655,12 +675,7 @@ fn chat_id(id: &str) -> bool {
 fn report(app: &App, user: &User, method: &str, w: &mut impl Write) -> std::io::Result<()> {
     let respond =
         |w: &mut _, status, msg| http::respond(w, status, "application/json", &error_body(msg));
-    // Only a Google sign-in has an email, and the token check takes verified ones only.
-    let admin = user
-        .email
-        .as_ref()
-        .is_some_and(|e| app.admins.contains(&e.to_lowercase()));
-    if !admin {
+    if !app.is_admin(user) {
         return respond(w, 403, "this account isn't an admin");
     }
     if method != "GET" {
@@ -930,6 +945,17 @@ fn search_first(s: &Search, messages: &mut [Message]) -> Value {
     Value::Array(articles.iter().map(search::Article::to_json).collect())
 }
 
+/// A row per token: expert and weight in hundredths, for each layer's experts in turn.
+fn experts_json(trace: &[Routing], layers: usize) -> Value {
+    let token = |t: &[Routing]| -> Vec<usize> {
+        t.iter()
+            .flat_map(|r| &r.chosen)
+            .flat_map(|&(e, w)| [e, (w * 100.0).round() as usize])
+            .collect()
+    };
+    trace.chunks_exact(layers).map(token).collect()
+}
+
 fn complete(
     app: &App,
     user: &User,
@@ -1033,6 +1059,18 @@ fn complete(
         Ok(s) => s,
         Err(msg) => return bad(w, &msg),
     };
+    if params.trace {
+        if !app.is_admin(user) {
+            let msg = "`experts` is for this server's admins";
+            return http::respond(w, 403, "application/json", &error_body(msg));
+        }
+        if app.expert_grid().is_none() {
+            return bad(w, "`experts` needs a model with experts, run on the CPU");
+        }
+        if !stream || tool_req.is_some() {
+            return bad(w, "`experts` needs `stream` and no `tools`");
+        }
+    }
     let include_usage = req
         .pointer("/stream_options/include_usage")
         .and_then(Value::as_bool)
@@ -1077,21 +1115,18 @@ fn complete(
     } else {
         "text_completion"
     };
-    let chunk = |delta: Value, finish: Option<&str>| {
+    let event = |delta: Value, finish: Option<&str>| {
         let choice = if chat {
             json!({"index": 0, "delta": delta, "finish_reason": finish})
         } else {
             json!({"index": 0, "text": delta.get("content").cloned().unwrap_or(json!("")), "finish_reason": finish})
         };
-        json!({"id": id, "object": chunk_object, "created": created, "model": model, "choices": [choice]}).to_string()
+        json!({"id": id, "object": chunk_object, "created": created, "model": model, "choices": [choice]})
     };
+    let chunk = |delta: Value, finish: Option<&str>| event(delta, finish).to_string();
     http::start_sse(w)?;
     if chat {
-        let mut first: Value = serde_json::from_str(&chunk(
-            json!({"role": "assistant", "content": opener}),
-            None,
-        ))
-        .expect("a chunk is JSON");
+        let mut first = event(json!({"role": "assistant", "content": opener}), None);
         if let Some(s) = sources {
             first["sources"] = s;
         }
@@ -1106,20 +1141,33 @@ fn complete(
             .into_iter()
             .try_for_each(|d| http::sse_event(w, &chunk(d, None)))
     };
+    let layers = e.model.traced_layers();
+    // With `experts`, the event that carries a text also has where its tokens were sent.
+    let text_event = |text: &str, trace: Vec<Routing>| {
+        let mut v = event(json!({"content": text}), None);
+        if !trace.is_empty() {
+            v["experts"] = experts_json(&trace, layers);
+        }
+        v.to_string()
+    };
     // A failed write means the client went away: stop generating.
-    let out = e.generate(
-        &mut app.session(),
-        &tokens,
-        &params,
-        gone,
-        |t| match &mut calls {
+    let (out, rest) = {
+        let mut session = app.session();
+        let out = e.generate(&mut session, &tokens, &params, gone, |t| match &mut calls {
             Some(c) => c.push(t).into_iter().all(|d| send(w, d).is_ok()),
-            None => http::sse_event(w, &chunk(json!({"content": t}), None)).is_ok(),
-        },
-    );
+            None => http::sse_event(w, &text_event(t, e.model.take_trace())).is_ok(),
+        });
+        // Before the next request can start a trace of its own.
+        let rest = e.model.take_trace();
+        e.model.set_trace(false);
+        (out, rest)
+    };
     record(app, user, &out);
     if out.finish == Finish::Cancelled {
         return Ok(());
+    }
+    if !rest.is_empty() {
+        http::sse_event(w, &text_event("", rest))?;
     }
     let finish = match calls {
         Some(mut c) => {
@@ -1675,6 +1723,103 @@ mod tests {
         app.auth = Auth::default();
         app.admins = admins("a@example.com");
         assert_eq!(call(&app, "GET", REPORT, None, "").0, 403);
+    }
+
+    /// The events of a streamed reply, without the closing `[DONE]`.
+    fn events(app: &App, token: &str, body: &Value) -> Vec<Value> {
+        let req = Request {
+            method: "POST".into(),
+            path: "/v1/completions".into(),
+            authorization: Some(format!("Bearer {token}")),
+            body: body.to_string().into_bytes(),
+        };
+        let mut out = Vec::new();
+        handle(app, req, &mut out, || false).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        out.split("\n\n")
+            .filter_map(|e| serde_json::from_str(e.split_once("data: ")?.1).ok())
+            .collect()
+    }
+
+    #[test]
+    fn experts_go_to_admins_only() {
+        let (mut app, _) = app_with_store();
+        app.auth.api_key = Some("k1".into());
+        app.admins = admins("a@example.com");
+        let body = json!({"prompt": "Hello", "max_tokens": 3, "stream": true, "experts": true});
+        for (token, expected) in [("k1", 403), ("token-b", 403), ("token-a", 200)] {
+            let status = call(
+                &app,
+                "POST",
+                "/v1/completions",
+                Some(token),
+                &body.to_string(),
+            );
+            assert_eq!(status.0, expected, "{token}");
+            let model = call(&app, "GET", "/v1/models", Some(token), "").1;
+            assert_eq!(
+                model["data"][0]["experts"].is_object(),
+                expected == 200,
+                "{token}"
+            );
+        }
+    }
+
+    #[test]
+    fn experts_come_with_the_text_and_change_none_of_it() {
+        let (mut app, _) = app_with_store();
+        app.admins = admins("a@example.com");
+        let plain = json!({"prompt": "Hello", "max_tokens": 8, "stream": true, "temperature": 0,
+            "stream_options": {"include_usage": true}});
+        let mut traced = plain.clone();
+        traced["experts"] = json!(true);
+        let text = |e: &[Value]| -> String {
+            e.iter()
+                .filter_map(|e| e["choices"][0]["text"].as_str())
+                .collect()
+        };
+        let with = events(&app, "token-a", &traced);
+        // Someone else's reply, right after an admin's.
+        let without = events(&app, "token-b", &plain);
+        assert_eq!(text(&with), text(&without));
+        assert!(without.iter().all(|e| e.get("experts").is_none()));
+
+        let grid = &call(&app, "GET", "/v1/models", Some("token-a"), "").1["data"][0]["experts"];
+        let per_token = 2 * (grid["layers"].as_u64().unwrap() * grid["used"].as_u64().unwrap());
+        let tokens: Vec<&Vec<Value>> = with
+            .iter()
+            .filter_map(|e| e["experts"].as_array())
+            .flatten()
+            .map(|t| t.as_array().unwrap())
+            .collect();
+        let written = with
+            .iter()
+            .find_map(|e| e["usage"]["completion_tokens"].as_u64());
+        assert_eq!(Some(tokens.len() as u64), written);
+        for t in tokens {
+            assert_eq!(t.len() as u64, per_token);
+            for pair in t.chunks(2) {
+                assert!(pair[0].as_u64().unwrap() < grid["experts"].as_u64().unwrap());
+                assert!(pair[1].as_u64().unwrap() <= 100);
+            }
+        }
+    }
+
+    #[test]
+    fn experts_need_a_stream_without_tools() {
+        let (mut app, _) = app_with_store();
+        app.admins = admins("a@example.com");
+        let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]);
+        let hi = json!([{"role": "user", "content": "hi"}]);
+        for body in [
+            json!({"messages": hi, "max_tokens": 1, "experts": true}),
+            json!({"messages": hi, "max_tokens": 1, "experts": "yes", "stream": true}),
+            json!({"messages": hi, "max_tokens": 1, "experts": true, "stream": true, "tools": tools}),
+        ] {
+            let path = "/v1/chat/completions";
+            let status = call(&app, "POST", path, Some("token-a"), &body.to_string()).0;
+            assert_eq!(status, 400, "{body}");
+        }
     }
 
     #[test]

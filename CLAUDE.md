@@ -116,6 +116,8 @@ Workspace crates (dependencies flow downward only):
   and puts the headlines and today's date into that message, asking for an answer from them only;
   `"search": false` skips it, the response's non-standard `sources` lists the headlines, and the
   chat page has a switch and shows them. Only counts and times are logged, never the query.
+  `"experts": true` (admins only, `App::is_admin`) streams which experts each token of the reply ran
+  (`GenParams::trace`, `Model::set_trace`; CPU layers only), which the chat page draws: `docs/expert-map.md`.
 
 Design points that span files:
 

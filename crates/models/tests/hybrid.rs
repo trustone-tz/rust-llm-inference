@@ -745,8 +745,8 @@ fn decoding_a_token_at_a_time_matches_the_reference() {
 #[test]
 fn the_trace_holds_the_reference_choices() {
     let r = random();
-    let mut m = load(&write(&r, "trace", ""));
-    m.trace = Some(Default::default());
+    let m = load(&write(&r, "trace", ""));
+    m.set_trace(true);
     let mut want = r.session();
     let mut s = m.new_session(256);
     for id in prompt() {
@@ -779,7 +779,7 @@ fn tracing_leaves_the_logits_alone() {
         out
     };
     let without = run(&m);
-    m.trace = Some(Default::default());
+    m.set_trace(true);
     assert_eq!(without, run(&m));
     assert!(!m.take_trace().is_empty());
 }

@@ -400,3 +400,35 @@ fn assert_close(name: &str, got: &[f32], want: &[f32]) {
         .fold(0f32, f32::max);
     assert!(err < 1e-3, "{name}: max |diff| = {err}");
 }
+
+/// A traced reply has every layer of each of its tokens and none of the prompt's; tracing changes
+/// no text and is off for the next reply.
+#[test]
+fn a_reply_can_be_traced() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    for file in ["tiny_mixtral", "tiny_qwen2moe"] {
+        let mut e = Engine::load(format!("{dir}/{file}.gguf")).expect("load fixture");
+        e.set_lookup(4).expect("several rows");
+        let layers = e.model.traced_layers();
+        assert!(layers > 0);
+        let run = |trace| {
+            let params = GenParams {
+                max_tokens: 20,
+                sampler: SamplerConfig {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                trace,
+                ..Default::default()
+            };
+            let mut sess = e.new_session(128);
+            let out = e.generate(&mut sess, &[5, 9, 7, 6, 5, 9], &params, || false, |_| true);
+            (out, e.model.take_trace())
+        };
+        let (traced, routes) = run(true);
+        assert_eq!(routes.len(), traced.completion_tokens * layers, "{file}");
+        let (plain, routes) = run(false);
+        assert!(routes.is_empty());
+        assert_eq!(plain.text, traced.text, "{file}");
+    }
+}

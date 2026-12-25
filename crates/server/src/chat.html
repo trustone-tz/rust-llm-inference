@@ -243,6 +243,28 @@
   #reset { align-self: flex-start; min-height: var(--target); padding: 0 12px; background: none;
     border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
   #reset:hover { background: var(--surface-hover); }
+
+  /* Admins: which experts write the reply. Beside the conversation, or under it on narrow screens. */
+  #experts { flex: none; width: 460px; padding: 8px 16px 16px; overflow-y: auto; border-left: 1px solid var(--line); }
+  #experts h2 { font-size: 16px; margin: 0; }
+  #experts h3 { font-size: 14px; margin: 16px 0 2px; }
+  #experts p { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
+  #expert-text { max-height: 25dvh; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 14px; line-height: 1.8; }
+  #expert-text button { all: unset; cursor: pointer; border-radius: 4px; white-space: pre-wrap; }
+  #expert-text button:hover { background: var(--surface-hover); }
+  #expert-text button:focus-visible { outline: 2px solid var(--accent); }
+  #expert-text button[aria-current] { background: var(--accent); color: var(--on-accent); }
+  .expert-grid { display: grid; gap: 1px; }
+  .expert-grid span { font-size: 10px; line-height: 10px; padding-right: 5px; text-align: right; color: var(--muted); }
+  .expert-grid i { height: 10px; border-radius: 2px; background: var(--surface-hover); }
+  .expert-grid i:hover { outline: 1px solid var(--text); }
+  #show-experts[aria-pressed="true"] { background: var(--surface-hover); color: var(--text); }
+  @media (max-width: 1179px) {
+    #experts { position: fixed; bottom: 0; left: 0; right: 0; width: auto; height: 42dvh; background: var(--bg);
+      border-left: 0; border-top: 1px solid var(--line); padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+    body.experts-on #app { padding-bottom: 42dvh; }
+  }
+  @media (min-width: 860px) and (max-width: 1179px) { body:not(.side-hidden) #experts { left: 264px; } }
 </style>
 </head>
 <body>
@@ -264,6 +286,7 @@
   <symbol id="i-bad" viewBox="0 0 24 24"><use href="#i-good" transform="rotate(180 12 12)"/></symbol>
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
   <symbol id="i-message" viewBox="0 0 24 24"><path d="M5 5h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 9h8M8 13h5"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4z"/><path d="M14 14h6v6h-6z" fill="currentColor"/></symbol>
   <symbol id="i-signout" viewBox="0 0 24 24"><path d="M10 5H5v14h5M14 8l4 4-4 4M18 12H9"/></symbol>
 </svg>
 
@@ -291,6 +314,7 @@
     <span class="logo" aria-hidden="true">@@LOGO@@</span>
     <button id="preview-badge" class="badge" type="button" title="About this preview" hidden>Preview</button>
     <span id="status" role="status">connecting…</span>
+    <button id="show-experts" class="tool" type="button" aria-label="Show experts" title="Show experts" aria-pressed="false" hidden><svg class="icon" aria-hidden="true"><use href="#i-grid"/></svg></button>
     <button id="export" class="tool" type="button" aria-label="Download this chat" title="Download this chat" hidden><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></button>
     <button id="new" class="tool" type="button" aria-label="New chat" title="New chat"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
   </div>
@@ -346,6 +370,21 @@
   </div>
 </div>
 </div>
+
+<aside id="experts" aria-labelledby="experts-title" hidden>
+  <div class="card-head">
+    <h2 id="experts-title">Experts</h2>
+    <button id="close-experts" class="tool" type="button" aria-label="Hide experts" title="Hide experts"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </div>
+  <p id="expert-note"></p>
+  <div id="expert-text"></div>
+  <h3>For this piece of the reply</h3>
+  <p>A row per layer, a column per expert. Stronger colour is more weight.</p>
+  <div id="expert-live" class="expert-grid"></div>
+  <h3>Over the whole reply</h3>
+  <p id="expert-use-note"></p>
+  <div id="expert-use" class="expert-grid"></div>
+</aside>
 
 <dialog id="settings-dialog" aria-labelledby="settings-title">
   <div class="dialog-head">
@@ -876,6 +915,124 @@ function renderContext() {
     + (share >= 0.8 ? " · long chat: the oldest messages are left out as it grows" : "");
 }
 
+// Which experts the model used for each piece of the newest reply, for admins: the server gives
+// them the grid's size with the model, and nothing of this is saved.
+const EXPERTS_KEY = "rli-show-experts";
+let expertGrid = null; // { layers, experts, used }
+let pieces = []; // Per piece of text: [cell, weight in hundredths] of each expert that ran.
+let expertUse = []; // Tokens a cell ran for.
+let expertTokens = 0;
+let pickedPiece = false; // The admin chose a piece: new ones don't take over.
+const expertsOn = () => expertGrid !== null && !$("experts").hidden;
+const cellName = (c) => `Layer ${Math.floor(c / expertGrid.experts)}, expert ${c % expertGrid.experts}`;
+
+function setExpertGrid(grid) {
+  expertGrid = grid ?? null;
+  $("show-experts").hidden = !expertGrid;
+  if (expertGrid) {
+    for (const id of ["expert-live", "expert-use"]) {
+      const g = $(id);
+      g.style.gridTemplateColumns = `22px repeat(${grid.experts}, minmax(0, 1fr))`;
+      g.replaceChildren();
+      for (let l = 0; l < grid.layers; l++) {
+        g.append(el("span", "", l % 5 ? "" : String(l)));
+        for (let e = 0; e < grid.experts; e++) g.append(el("i"));
+      }
+    }
+    resetExperts();
+  }
+  let on = false;
+  try {
+    on = localStorage.getItem(EXPERTS_KEY) === "1";
+  } catch { /* unavailable: hidden until asked for */ }
+  showExperts(expertGrid !== null && on);
+}
+
+function showExperts(on) {
+  $("experts").hidden = !on;
+  $("show-experts").setAttribute("aria-pressed", String(on));
+  document.body.classList.toggle("experts-on", on);
+}
+
+function toggleExperts() {
+  const on = $("experts").hidden;
+  showExperts(on);
+  try {
+    localStorage.setItem(EXPERTS_KEY, on ? "1" : "");
+  } catch { /* unavailable: hidden again next time */ }
+  afterContent();
+}
+
+// `share` of 0 to 1 per cell; a cell that ran is never as pale as one that didn't.
+function paintExperts(id, share, tip) {
+  $(id).querySelectorAll("i").forEach((cell, c) => {
+    const v = share(c);
+    cell.style.background = v === undefined ? "" : `color-mix(in oklab, var(--accent) ${Math.round(25 + 75 * v)}%, var(--surface-hover))`;
+    cell.title = `${cellName(c)}: ${tip(v, c)}`;
+  });
+}
+
+function resetExperts() {
+  if (!expertGrid) return;
+  pieces = [];
+  expertUse = new Array(expertGrid.layers * expertGrid.experts).fill(0);
+  expertTokens = 0;
+  pickedPiece = false;
+  $("expert-text").replaceChildren();
+  $("expert-note").textContent = "Send a message to see which experts write the reply.";
+  paintExperts("expert-live", () => undefined, () => "didn't run");
+  paintExpertUse();
+}
+
+function selectPiece(i) {
+  const text = $("expert-text");
+  text.querySelector("[aria-current]")?.removeAttribute("aria-current");
+  const button = text.children[i];
+  button.setAttribute("aria-current", "true");
+  if (!pickedPiece) text.scrollTop = text.scrollHeight;
+  const weights = new Map(pieces[i]);
+  paintExperts("expert-live", (c) => (weights.has(c) ? weights.get(c) / 100 : undefined),
+    (v) => (v === undefined ? "didn't run" : `weight ${v.toFixed(2)}`));
+  $("expert-note").textContent = `Piece ${i + 1} of ${pieces.length}. Pick another to see its experts.`;
+}
+
+function paintExpertUse() {
+  const most = Math.max(1, ...expertUse);
+  const never = expertUse.filter((n) => !n).length;
+  paintExperts("expert-use", (c) => (expertUse[c] ? expertUse[c] / most : undefined),
+    (_, c) => `ran for ${expertUse[c]} of ${expertTokens} tokens`);
+  $("expert-use-note").textContent = expertTokens
+    ? `${count(expertTokens)} tokens. ${count(never)} of ${count(expertUse.length)} experts haven't run.` : "No reply yet.";
+}
+
+// One event: its text, and per token the expert and weight of each layer's chosen ones in turn.
+function addPiece(text, tokens) {
+  const { experts, used } = expertGrid;
+  const strongest = new Map();
+  for (const t of tokens) {
+    expertTokens += 1;
+    for (let i = 0; i < t.length; i += 2) {
+      const cell = Math.floor(i / (2 * used)) * experts + t[i];
+      expertUse[cell] += 1;
+      strongest.set(cell, Math.max(strongest.get(cell) ?? 0, t[i + 1]));
+    }
+  }
+  if (!text) return; // A token that wrote nothing counts, but there is no piece to pick.
+  const i = pieces.push([...strongest]) - 1;
+  const b = el("button", "", text);
+  b.type = "button";
+  b.onclick = () => {
+    pickedPiece = true;
+    selectPiece(i);
+  };
+  $("expert-text").append(b);
+}
+
+function paintLatestExperts() {
+  if (pieces.length && !pickedPiece) selectPiece(pieces.length - 1);
+  paintExpertUse();
+}
+
 // The conversation: `turns` is what the model is sent, in order.
 let turns = [];
 let failed = null; // { notice, partial }: the last turn got no usable reply.
@@ -1219,6 +1376,7 @@ function renderHistory() {
 
 // Before another chat takes the page: end a reply in progress, keeping what it has so far.
 function leaveChat() {
+  resetExperts();
   runId += 1;
   if (controller) {
     controller.abort();
@@ -1434,6 +1592,7 @@ function requestBody() {
     top_p: numberSetting("top-p"),
   };
   if (serverSearch && !$("search").checked) body.search = false;
+  if (expertsOn()) body.experts = true;
   const maxTokens = numberSetting("max-tokens");
   if (maxTokens !== undefined) body.max_tokens = maxTokens;
   const seed = numberSetting("seed");
@@ -1514,6 +1673,7 @@ async function generate(fit = true) {
   const turn = newAssistantTurn();
   turn.chunks = 0;
   writing = turn;
+  resetExperts();
   const abort = new AbortController();
   setBusy(true, abort);
   toEnd();
@@ -1530,6 +1690,7 @@ async function generate(fit = true) {
   const paint = () => {
     frame = 0;
     renderBody(turn);
+    if (expertsOn()) paintLatestExperts();
     afterContent();
   };
 
@@ -1560,6 +1721,7 @@ async function generate(fit = true) {
       if (!choice) return;
       if (choice.finish_reason) finish = choice.finish_reason;
       const text = choice.delta?.content;
+      if (event.experts && expertGrid) addPiece(text, event.experts);
       if (!text) return;
       lastAt = performance.now();
       firstAt ??= lastAt;
@@ -1578,6 +1740,7 @@ async function generate(fit = true) {
   if (run !== runId) return;
   writing = null;
   renderBody(turn);
+  if (expertGrid) paintLatestExperts();
 
   const hasText = turn.text !== "";
   // Too long for the context: leave out the oldest exchange and ask again, while one remains.
@@ -1760,6 +1923,7 @@ async function connect() {
     const model = (await response.json()).data[0];
     $("model").textContent = model.id;
     $("status").textContent = "";
+    setExpertGrid(model.experts);
     maxCtx = model.max_model_len ?? 0;
     setReady(true);
     if (serverHistory && !chats.size) loadServerChats();
@@ -1842,6 +2006,7 @@ function signOut() {
     renderHistory();
   }
   setIdToken(null);
+  setExpertGrid(null);
   setSignInNeeded(true);
   connect();
 }
@@ -2065,6 +2230,11 @@ $("survey").addEventListener("submit", sendSurvey);
 $("survey-close").addEventListener("click", closeSurvey);
 $("side-signout").addEventListener("click", signOut);
 $("export").addEventListener("click", exportChat);
+$("show-experts").addEventListener("click", toggleExperts);
+$("close-experts").addEventListener("click", () => {
+  toggleExperts();
+  $("show-experts").focus();
+});
 $("close-settings").addEventListener("click", () => $("settings-dialog").close());
 // Clicking the backdrop lands on the dialog element itself; its padding is too small to mistake.
 $("settings-dialog").addEventListener("click", (e) => {

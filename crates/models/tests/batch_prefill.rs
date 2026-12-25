@@ -411,6 +411,7 @@ fn greedy(max_tokens: usize) -> GenParams {
             seed: 0,
         },
         tools: None,
+        trace: false,
     }
 }
 

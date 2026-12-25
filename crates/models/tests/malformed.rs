@@ -136,6 +136,7 @@ fn exercise(path: &std::path::Path) -> bool {
                 seed: 1,
             },
             tools: None,
+            trace: false,
         };
         let mut sess = e.new_session(32);
         e.generate(&mut sess, &tokens, &params, || false, |_| true);

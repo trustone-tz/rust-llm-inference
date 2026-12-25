@@ -47,6 +47,11 @@ pub struct GenParams {
     pub stop: Vec<String>,
     /// Restricts what `<tool_call>` blocks in the reply can contain to calls of these tools.
     pub tools: Option<Arc<Grammar>>,
+    /// Record the experts the reply's tokens are sent to, not the prompt's: `on_text` finds those
+    /// of the text it is given in [`Model::take_trace`], and what is left after the reply is that
+    /// of tokens without text. Turns guessing off, so that every pass is a token of the reply
+    /// (`tools` would still force several).
+    pub trace: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -389,6 +394,8 @@ impl Engine {
                 decode_secs: 0.0,
             };
         }
+        // A traced reply that panicked may have left it on.
+        self.model.set_trace(false);
         let t0 = Instant::now();
         let kv_dim = self.model.cfg.kv_dim();
         // Always re-evaluate at least the last prompt token: its logits are not cached.
@@ -469,6 +476,9 @@ impl Engine {
         let mut logits = last.expect("logits requested");
         out.prefill_secs = t0.elapsed().as_secs_f64();
 
+        if params.trace {
+            self.model.set_trace(true);
+        }
         let t1 = Instant::now();
         let mut sampler = Sampler::new(params.sampler.clone());
         let mut constraint = params
@@ -478,8 +488,9 @@ impl Engine {
         let mut pending: Vec<u8> = Vec::new();
         let mut stops = StopMatcher::new(&params.stop);
         let mut stopped = false;
-        let mut draft_sess = self.draft.as_ref().and(sess.draft.take());
-        let mut lookup = (self.lookup > 0).then(Lookup::default);
+        let guess = !params.trace;
+        let mut draft_sess = self.draft.as_ref().filter(|_| guess).and(sess.draft.take());
+        let mut lookup = (guess && self.lookup > 0).then(Lookup::default);
         // Above temperature 0 the draft samples its guesses, from a stream of its own, and the
         // target keeps or replaces each by speculative sampling (`Sampler::verify`), so what is
         // written is distributed as without a draft. At 0 it guesses argmax, kept if the

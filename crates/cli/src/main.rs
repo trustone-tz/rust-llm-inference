@@ -86,6 +86,7 @@ fn parse_args() -> Result<Args, String> {
             sampler: SamplerConfig::default(),
             stop: Vec::new(),
             tools: None,
+            trace: false,
         },
     };
     fn num<T: std::str::FromStr>(flag: &str, v: Option<String>) -> Result<T, String> {
