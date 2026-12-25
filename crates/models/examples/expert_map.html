@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Expert map</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#ffffff, #191919);
+    --text: light-dark(#191919, #efefef);
+    --muted: light-dark(#666666, #9c9c9c);
+    --line: light-dark(#dddddd, #3a3a3a);
+    --idle: light-dark(#f3f3f3, #242424);
+    --mid: light-dark(#efefef, #383838);
+    --blue: light-dark(#257de0, #338ced);
+    --red: light-dark(#ec4647, #eb6263);
+    --s1: light-dark(#cce3fd, #0e3d7e);
+    --s2: light-dark(#9dc8f7, #1757ac);
+    --s3: light-dark(#6aabf1, #2370cd);
+    --s4: light-dark(#338ced, #338ced);
+    --s5: light-dark(#2370cd, #6aabf1);
+    --s6: light-dark(#1757ac, #9dc8f7);
+    --s7: light-dark(#0e3d7e, #cce3fd);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0 auto; max-width: 1100px; padding: 24px 16px 64px; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 26px; margin: 0; }
+  h2 { font-size: 20px; margin: 48px 0 4px; }
+  p { max-width: 70ch; margin: 6px 0 12px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  button, select { font: inherit; color: inherit; background: var(--idle); border: 1px solid var(--line); border-radius: 8px;
+    min-height: 36px; padding: 0 14px; }
+  select { max-width: 100%; }
+  button { cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 12px 0; }
+  #text { margin: 12px 0; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #text button { all: unset; cursor: pointer; border-radius: 4px; padding: 1px 0; white-space: pre-wrap; }
+  #text button.t0 { color: var(--muted); font-size: 13px; }
+  #text button.t2 { text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 4px; }
+  #text button:focus-visible { outline: 2px solid var(--blue); }
+  #text button[aria-current] { background: var(--blue); color: #ffffff; }
+  .grid { display: grid; gap: 1px; margin: 8px 0; }
+  .grid span { font-size: 11px; line-height: 14px; color: var(--muted); padding-right: 6px; text-align: right;
+    font-variant-numeric: tabular-nums; }
+  .grid i { display: block; height: 14px; border-radius: 2px; background: var(--idle); }
+  .grid i:hover { outline: 2px solid var(--text); }
+  .legend { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .legend i { width: 18px; height: 12px; border-radius: 2px; }
+  .scroll { overflow-x: auto; }
+  table { border-collapse: collapse; font-size: 14px; margin-top: 8px; }
+  th, td { text-align: left; padding: 6px 20px 6px 0; border-top: 1px solid var(--line); white-space: nowrap; }
+  th { font-weight: 500; color: var(--muted); }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  #tip { position: fixed; z-index: 1; pointer-events: none; padding: 6px 10px; border-radius: 6px; font-size: 13px;
+    background: var(--text); color: var(--bg); max-width: 280px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>Expert map</h1>
+<p id="intro" class="muted"></p>
+
+<h2>Token by token</h2>
+<p class="muted">Each row is a layer and each column one of its experts. Coloured cells are the experts that ran while the
+  model read the selected token. Expert 5 in one layer has nothing to do with expert 5 in another.</p>
+<div class="bar">
+  <label for="run" class="muted">Question</label> <select id="run"></select>
+  <button id="back">Back</button><button id="play">Play</button><button id="next">Next</button>
+  <span id="where" class="muted"></span>
+</div>
+<div id="text"></div>
+<div class="legend">Weight 0 <span id="ramp" class="legend"></span> 1</div>
+<div class="scroll"><div id="live" class="grid"></div></div>
+
+<h2>How often each expert ran</h2>
+<p id="use-note"></p>
+<div class="bar"><label for="use-group" class="muted">Show</label> <select id="use-group"></select></div>
+<div class="legend">Never <span id="use-ramp" class="legend"></span> <span id="use-max"></span></div>
+<div class="scroll"><div id="use" class="grid"></div></div>
+<div class="scroll"><table id="use-table"></table></div>
+
+<h2>Near-ties</h2>
+<p id="tie-note"></p>
+<div class="scroll"><table id="tie-table"></table></div>
+
+<section id="compare" hidden>
+  <h2 id="compare-title"></h2>
+  <p id="compare-note"></p>
+  <div class="legend"><span id="left"></span> <span id="diff-ramp" class="legend"></span> <span id="right"></span></div>
+  <div class="scroll"><div id="diff" class="grid"></div></div>
+  <div class="scroll"><table id="diff-table"></table></div>
+</section>
+<div id="tip" hidden></div>
+
+<script id="data" type="application/json">@@DATA@@</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = (id) => document.getElementById(id);
+const { layers: L, experts: E, used: K, groups: G, runs: R } = D;
+const STEP = 2 * K + 1; // numbers a layer: expert and weight K times, then the margin
+const TIE = 10; // hundredths of a logit
+const pct = (v, d = 1) => `${(100 * v).toFixed(d)}%`;
+
+// All text goes through textContent: a model's words are never read as HTML.
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function option(select, value, text) {
+  const o = el("option", text);
+  o.value = value;
+  select.append(o);
+}
+
+const cells = {};
+function grid(id) {
+  const g = $(id);
+  g.style.gridTemplateColumns = `auto repeat(${E}, minmax(${E > 80 ? 6 : 9}px, 1fr))`;
+  g.append(el("span"));
+  for (let e = 0; e < E; e++) g.append(el("span", e % 8 ? "" : e));
+  cells[id] = [];
+  for (let l = 0; l < L; l++) {
+    g.append(el("span", l));
+    for (let e = 0; e < E; e++) {
+      const c = el("i");
+      c.dataset.at = l * E + e;
+      cells[id].push(c);
+      g.append(c);
+    }
+  }
+}
+
+const tips = {};
+function hover(id) {
+  $(id).addEventListener("pointermove", (ev) => {
+    const at = ev.target.dataset?.at;
+    const tip = $("tip");
+    tip.hidden = at == null;
+    if (at == null) return;
+    tip.textContent = `Layer ${Math.floor(at / E)}, expert ${at % E}: ${tips[id](+at)}`;
+    tip.style.left = `${Math.min(ev.clientX + 14, innerWidth - tip.offsetWidth - 8)}px`;
+    tip.style.top = `${Math.min(ev.clientY + 14, innerHeight - tip.offsetHeight - 8)}px`;
+  });
+  $(id).addEventListener("pointerleave", () => { $("tip").hidden = true; });
+}
+
+const shade = (v) => (v > 0 ? `var(--s${Math.min(7, 1 + Math.floor(v * 7))})` : "");
+function ramp(id, colors) {
+  for (const c of colors) {
+    const i = el("i");
+    i.style.background = c;
+    $(id).append(i);
+  }
+}
+const steps = [1, 2, 3, 4, 5, 6, 7].map((s) => `var(--s${s})`);
+ramp("ramp", steps);
+ramp("use-ramp", ["var(--idle)", ...steps]);
+
+function table(id, columns, rows) {
+  const t = $(id);
+  t.replaceChildren();
+  const head = t.createTHead().insertRow();
+  for (const [name, , cls] of columns) {
+    const th = el("th", name, cls);
+    th.scope = "col";
+    head.append(th);
+  }
+  const body = t.createTBody();
+  for (const r of rows) {
+    const tr = body.insertRow();
+    for (const [, value, cls] of columns) tr.append(el("td", value(r), cls));
+  }
+}
+
+// Token by token.
+let run = R[0];
+let at = 0;
+let lit = [];
+let timer = null;
+const weights = new Map();
+function select(i) {
+  at = Math.max(0, Math.min(run.tokens.length - 1, i));
+  for (const c of lit) cells.live[c].style.background = "";
+  weights.clear();
+  for (let l = 0; l < L; l++) {
+    const o = (at * L + l) * STEP;
+    for (let k = 0; k < K; k++) weights.set(l * E + run.routes[o + 2 * k], run.routes[o + 2 * k + 1] / 100);
+  }
+  lit = [...weights.keys()];
+  // A weight that rounds to 0 still ran.
+  for (const [c, w] of weights) cells.live[c].style.background = shade(Math.max(w, 0.001));
+  $("text").querySelector("[aria-current]")?.removeAttribute("aria-current");
+  $("text").children[at].setAttribute("aria-current", "true");
+  $("where").textContent = `Token ${at + 1} of ${run.tokens.length}, ${["chat format", "question", "reply"][run.tokens[at][1]]}`;
+}
+function stop() {
+  clearInterval(timer);
+  timer = null;
+  $("play").textContent = "Play";
+}
+function show(i) {
+  stop();
+  run = R[i];
+  $("text").replaceChildren(...run.tokens.map(([text, kind], t) => {
+    const b = el("button", text, `t${kind}`);
+    b.onclick = () => { stop(); select(t); };
+    return b;
+  }));
+  select(Math.max(0, run.tokens.findIndex((t) => t[1] === 1)));
+}
+R.forEach((r, i) => option($("run"), i, `${G[r.group]}: ${r.title}`));
+$("run").onchange = (e) => show(+e.target.value);
+$("back").onclick = () => { stop(); select(at - 1); };
+$("next").onclick = () => { stop(); select(at + 1); };
+$("play").onclick = () => {
+  if (timer) return stop();
+  if (at === run.tokens.length - 1) select(0);
+  $("play").textContent = "Pause";
+  timer = setInterval(() => {
+    select(at + 1);
+    if (at === run.tokens.length - 1) stop();
+  }, 350);
+};
+
+// Counts over question and reply tokens: the chat format is the same in every run.
+function count(runs) {
+  const n = new Float64Array(L * E);
+  let tokens = 0;
+  for (const r of runs) {
+    r.tokens.forEach(([, kind], t) => {
+      if (!kind) return;
+      tokens++;
+      for (let l = 0; l < L; l++) for (let k = 0; k < K; k++) n[l * E + r.routes[(t * L + l) * STEP + 2 * k]]++;
+    });
+  }
+  return { tokens, share: n.map((v) => v / Math.max(1, tokens)) };
+}
+const all = count(R);
+const byGroup = G.map((_, g) => count(R.filter((r) => r.group === g)));
+
+grid("live");
+grid("use");
+tips.live = (c) => (weights.has(c) ? `weight ${weights.get(c).toFixed(2)}` : "didn't run");
+let shown = all;
+tips.use = (c) => `ran for ${pct(shown.share[c])} of tokens`;
+const highest = Math.max(...all.share, ...byGroup.flatMap((g) => [...g.share]));
+$("use-max").textContent = `${pct(highest, 0)} of tokens`;
+function showUse(g) {
+  shown = g < 0 ? all : byGroup[g];
+  cells.use.forEach((c, i) => { c.style.background = shade(shown.share[i] / highest); });
+  const order = [...shown.share.keys()].sort((a, b) => shown.share[b] - shown.share[a]).slice(0, 10);
+  table("use-table", [["Busiest", (c) => `Layer ${Math.floor(c / E)}, expert ${c % E}`],
+    ["Share of tokens", (c) => pct(shown.share[c]), "num"]], order);
+  const never = shown.share.filter((v) => v === 0).length;
+  $("use-note").textContent = `Over ${shown.tokens} question and reply tokens, ${never} of ${L * E} experts never ran. ` +
+    `If work were spread evenly, each would run for ${pct(K / E)} of tokens.`;
+}
+option($("use-group"), -1, "Everything");
+G.forEach((g, i) => option($("use-group"), i, g));
+$("use-group").onchange = (e) => showUse(+e.target.value);
+showUse(-1);
+
+// Near-ties.
+{
+  const ties = Array.from({ length: L }, (_, l) => ({ l, n: 0, of: 0 }));
+  for (const r of R) r.tokens.forEach(([, kind], t) => {
+    if (kind) for (let l = 0; l < L; l++) {
+      const m = r.routes[(t * L + l) * STEP + STEP - 1];
+      if (m < 0) continue;
+      ties[l].of++;
+      if (m < TIE) ties[l].n++;
+    }
+  });
+  const n = ties.reduce((a, t) => a + t.n, 0);
+  const of = ties.reduce((a, t) => a + t.of, 0);
+  if (of) {
+    $("tie-note").textContent = `In ${pct(n / of)} of choices, the last expert picked beat the next one by less than ` +
+      `${TIE / 100} in router score. There, a small change in the numbers would have picked another expert.`;
+    table("tie-table", [["Layer", (t) => t.l], ["Near-ties", (t) => pct(t.n / Math.max(1, t.of)), "num"]], ties);
+  } else $("tie-note").textContent = "This model doesn't rank experts by router score alone, so there are no margins to show.";
+}
+
+// The first two groups against each other.
+if (G.length > 1) {
+  const [a, b] = byGroup;
+  const diff = a.share.map((v, i) => v - b.share[i]);
+  const most = Math.max(...diff.map(Math.abs)) || 1;
+  const color = (v) => `color-mix(in oklab, var(${v > 0 ? "--blue" : "--red"}) ${Math.round(100 * Math.abs(v))}%, var(--mid))`;
+  $("compare").hidden = false;
+  $("compare-title").textContent = `${G[0]} against ${G[1]}`;
+  $("left").textContent = `More in ${G[0]}`;
+  $("right").textContent = `More in ${G[1]}`;
+  ramp("diff-ramp", [1, 0.66, 0.33, 0, -0.33, -0.66, -1].map(color));
+  grid("diff");
+  tips.diff = (c) => `${G[0]} ${pct(a.share[c])}, ${G[1]} ${pct(b.share[c])}`;
+  cells.diff.forEach((c, i) => { c.style.background = color(diff[i] / most); });
+
+  // How far apart two sets of questions are: the part of a layer's choices that would have to
+  // move to make them alike, averaged over layers. Halves of one group against each other show
+  // how much of that is only different questions.
+  const apart = (x, y) => x.share.reduce((s, v, i) => s + Math.abs(v - y.share[i]), 0) / (2 * K * L);
+  const half = (g, odd) => count(R.filter((r) => r.group === g && r.question % 2 === odd));
+  const [a0, a1, b0, b1] = [half(0, 0), half(0, 1), half(1, 0), half(1, 1)];
+  const between = (apart(a0, b1) + apart(a1, b0)) / 2;
+  const within = (apart(a0, a1) + apart(b0, b1)) / 2;
+  $("compare-note").textContent = `${pct(between, 0)} of expert choices differ between ${G[0]} and ${G[1]} questions, against ` +
+    `${pct(within, 0)} between different questions in one of them. Only what is above the second number points to ` +
+    `${G[0]} or ${G[1]} itself, and ${new Set(R.map((r) => r.question)).size} questions can suggest that, not prove it.`;
+
+  const perRun = R.map((r) => ({ r, share: count([r]).share }));
+  const pairs = [...new Set(R.map((r) => r.question))].map((q) =>
+    [0, 1].map((g) => perRun.find((p) => p.r.question === q && p.r.group === g).share));
+  const order = [...diff.keys()].sort((x, y) => Math.abs(diff[y]) - Math.abs(diff[x])).slice(0, 15);
+  table("diff-table", [
+    ["Most different", (c) => `Layer ${Math.floor(c / E)}, expert ${c % E}`],
+    [G[0], (c) => pct(a.share[c]), "num"], [G[1], (c) => pct(b.share[c]), "num"],
+    ["Same direction in", (c) => `${pairs.filter(([x, y]) => (x[c] - y[c]) * diff[c] > 0).length} of ${pairs.length} questions`],
+  ], order);
+}
+for (const id of Object.keys(cells)) hover(id);
+$("intro").textContent = `${D.model}: ${L} layers with ${E} experts each, ${K} chosen per token. ` +
+  `This shows which experts were active, not why.`;
+show(0);
+</script>
+</body>
+</html>

@@ -288,6 +288,8 @@ enum St {
 }
 
 struct Sess {
+    /// Per token and layer: the chosen experts with their weights, and the margin.
+    routes: Vec<(Vec<(usize, f32)>, f32)>,
     ids: Vec<u32>,
     layers: Vec<St>,
     ple: Vec<f32>,
@@ -310,6 +312,7 @@ impl Ref {
             })
             .collect();
         Sess {
+            routes: Vec::new(),
             ids: Vec::new(),
             layers,
             ple: vec![0.0; (TAPS - 1) * NGRAM * D],
@@ -396,6 +399,7 @@ impl Ref {
             };
             x.iter_mut().zip(&y).for_each(|(x, y)| *x += y);
             let n = rms(&x, &b.ln[1]);
+            s.routes.push(choose(&b.moe, &n));
             let y = moe(&b.moe, &n);
             x.iter_mut().zip(&y).for_each(|(x, y)| *x += y);
         }
@@ -488,22 +492,29 @@ fn attn(
     mul(&p.wo, &y)
 }
 
+/// The chosen experts with their weights, and by how much the last one beat the next.
+fn choose(p: &Moe, x: &[f32]) -> (Vec<(usize, f32)>, f32) {
+    let l = mul(&p.router, x);
+    let rank = |e: usize| l[e] + p.bias[e];
+    let mut sel: Vec<usize> = (0..E).collect();
+    sel.sort_by(|&a, &c| rank(c).total_cmp(&rank(a)));
+    let margin = rank(sel[TOP - 1]) - rank(sel[TOP]);
+    sel.truncate(TOP);
+    let mx = sel.iter().map(|&e| l[e]).fold(f32::NEG_INFINITY, f32::max);
+    let z: f32 = sel.iter().map(|&e| (l[e] - mx).exp()).sum();
+    let chosen = sel.iter().map(|&e| (e, (l[e] - mx).exp() / z)).collect();
+    (chosen, margin)
+}
+
 fn moe(p: &Moe, x: &[f32]) -> Vec<f32> {
     let expert = |g: &[f32], u: &[f32], d: &[f32]| {
         let (g, u) = (mul(g, x), mul(u, x));
         let h: Vec<f32> = g.iter().zip(&u).map(|(&g, &u)| silu(g) * u).collect();
         mul(d, &h)
     };
-    let l = mul(&p.router, x);
-    let mut sel: Vec<usize> = (0..E).collect();
-    sel.sort_by(|&a, &c| (l[c] + p.bias[c]).total_cmp(&(l[a] + p.bias[a])));
-    sel.truncate(TOP);
-    let mx = sel.iter().map(|&e| l[e]).fold(f32::NEG_INFINITY, f32::max);
-    let z: f32 = sel.iter().map(|&e| (l[e] - mx).exp()).sum();
     let mut out = vec![0.0; D];
-    for e in sel {
+    for (e, w) in choose(p, x).0 {
         let y = expert(&p.gate[e], &p.up[e], &p.down[e]);
-        let w = (l[e] - mx).exp() / z;
         out.iter_mut().zip(&y).for_each(|(o, y)| *o += w * y);
     }
     let y = expert(&p.sg, &p.su, &p.sd);
@@ -729,6 +740,48 @@ fn decoding_a_token_at_a_time_matches_the_reference() {
     }
     let err = rel_err(&got, &want);
     assert!(err < 1e-4, "relative error {err:e}");
+}
+
+#[test]
+fn the_trace_holds_the_reference_choices() {
+    let r = random();
+    let mut m = load(&write(&r, "trace", ""));
+    m.trace = Some(Default::default());
+    let mut want = r.session();
+    let mut s = m.new_session(256);
+    for id in prompt() {
+        r.step(&mut want, id);
+        m.forward(&mut s, id, true);
+    }
+    let got = m.take_trace();
+    assert_eq!(got.len(), prompt().len() * LAYERS);
+    for (i, (g, (chosen, margin))) in got.iter().zip(&want.routes).enumerate() {
+        assert_eq!(g.chosen.len(), TOP);
+        for (a, b) in g.chosen.iter().zip(chosen) {
+            assert_eq!(a.0, b.0, "choice {i}");
+            assert!((a.1 - b.1).abs() < 1e-4, "choice {i}: {} {}", a.1, b.1);
+        }
+        let d = (g.margin.expect("a margin") - margin).abs();
+        assert!(d < 1e-3, "choice {i}: margin off by {d}");
+    }
+    assert!(m.take_trace().is_empty(), "taken once");
+}
+
+#[test]
+fn tracing_leaves_the_logits_alone() {
+    let r = random();
+    let mut m = load(&write(&r, "trace_logits", ""));
+    m.precise = false;
+    let run = |m: &Model| {
+        let mut s = m.new_session(256);
+        let mut out = m.forward_rows(&mut s, &prompt(), 1).expect("logits");
+        out.extend(m.forward(&mut s, 5, true).expect("logits"));
+        out
+    };
+    let without = run(&m);
+    m.trace = Some(Default::default());
+    assert_eq!(without, run(&m));
+    assert!(!m.take_trace().is_empty());
 }
 
 #[test]

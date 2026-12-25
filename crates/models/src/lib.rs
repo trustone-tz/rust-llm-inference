@@ -14,7 +14,7 @@ mod unicode_classes;
 
 pub use chat::{ChatDefaults, ChatTemplate, Message, PastCall, RenderOpts, Rendered};
 pub use engine::{Engine, Finish, GenOutput, GenParams};
-pub use model::{Accelerator, Model, Session, Weight};
+pub use model::{Accelerator, Model, Routing, Session, Weight};
 pub use prompt_cache::PromptCache;
 pub use sampler::SamplerConfig;
 pub mod backend;

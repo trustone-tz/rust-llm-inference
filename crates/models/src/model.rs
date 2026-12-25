@@ -11,6 +11,7 @@ use rli_gguf::{Error, Gguf, Result};
 use std::any::Any;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Mutex;
 
 pub(crate) mod qwen4;
 
@@ -288,6 +289,17 @@ pub(crate) struct Layer {
     pub(crate) mla: Option<MlaLayer>,
 }
 
+/// Where one MoE layer sent one token ([`Model::trace`]).
+#[derive(Clone, Debug)]
+pub struct Routing {
+    /// The experts and the weights of their outputs, best first.
+    pub chosen: Vec<(usize, f32)>,
+    /// By how much the last chosen expert's router logit (with the layer's bias, where that
+    /// decides) beat the best one left out: near 0, rounding decides. `None` where experts are
+    /// not ranked by logits (DeepSeek's groups and sigmoid routing), or none is left out.
+    pub margin: Option<f32>,
+}
+
 pub struct Model {
     /// Declared before `gguf`: fields drop in order, and a backend may hold zero-copy views of
     /// the mapping that must be released before it is unmapped.
@@ -310,6 +322,9 @@ pub struct Model {
     /// (`--fp4-acts`; CUDA, compute capability 12.0): llama.cpp's way, faster than int8
     /// activations over long prompts at about 75 times their KL divergence from f32.
     pub fp4_acts: bool,
+    /// When set, the MoE layers the CPU runs record the experts each token was sent to
+    /// ([`Model::take_trace`]).
+    pub trace: Option<Mutex<Vec<Routing>>>,
     /// Interleaved copies of weights ([`Model::repack`]), by file offset and row count.
     packed: HashMap<(usize, usize), Vec<u8>>,
     /// Weights made at load, addressed by [`Weight::offset`] past the end of the file: f32
@@ -824,6 +839,7 @@ impl Model {
             precise: false,
             coarse_acts: false,
             fp4_acts: false,
+            trace: None,
             packed: HashMap::new(),
             owned,
             qwen4,
@@ -1131,6 +1147,15 @@ impl Model {
         want_logits: bool,
     ) -> Option<Vec<f32>> {
         self.forward_rows(sess, tokens, usize::from(want_logits))
+    }
+
+    /// What [`Model::trace`] recorded since the last call: for each pass, each MoE layer in
+    /// turn, a row per token. A pass of several tokens records only the last one in the last
+    /// layer, so run one token at a time to have every layer of every token.
+    pub fn take_trace(&self) -> Vec<Routing> {
+        self.trace.as_ref().map_or(Vec::new(), |t| {
+            std::mem::take(&mut *t.lock().unwrap_or_else(|e| e.into_inner()))
+        })
     }
 
     /// [`Accelerator::usage`].
@@ -1606,7 +1631,14 @@ impl Model {
         let mut rows: Vec<Vec<(usize, f32)>> = vec![Vec::new(); experts.len()];
         let mut chosen = Vec::new();
         for (t, p) in probs.chunks_exact_mut(experts.len()).enumerate() {
+            let logits = self.trace.as_ref().map(|_| p.to_vec());
             route(c, p, bias.as_deref(), &mut chosen);
+            if let (Some(trace), Some(logits)) = (&self.trace, logits) {
+                let margin = margin(c, &logits, bias.as_deref(), &chosen);
+                let chosen = chosen.clone();
+                let mut trace = trace.lock().unwrap_or_else(|e| e.into_inner());
+                trace.push(Routing { chosen, margin });
+            }
             for &(e, w) in &chosen {
                 rows[e].push((t, w));
             }
@@ -1786,6 +1818,26 @@ pub(crate) fn route(
     };
     chosen.clear();
     chosen.extend(top.iter().map(|&e| (e, p[e] / norm * c.expert_scale)));
+}
+
+/// [`Routing::margin`] of `chosen`, picked from the router's `logits`.
+fn margin(
+    c: &Config,
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    chosen: &[(usize, f32)],
+) -> Option<f32> {
+    let by_logits = match bias {
+        Some(_) => c.select_on_logits,
+        None => c.gating == Gating::Softmax,
+    };
+    if !by_logits || c.n_group > 1 || chosen.len() == logits.len() {
+        return None;
+    }
+    let rank = |e: usize| logits[e] + bias.map_or(0.0, |b| b[e]);
+    let last = chosen.iter().map(|&(e, _)| rank(e)).reduce(f32::min)?;
+    let left_out = (0..logits.len()).filter(|e| chosen.iter().all(|c| c.0 != *e));
+    Some(last - left_out.map(rank).reduce(f32::max)?)
 }
 
 /// Per-head `k_b` and `v_b` of an MLA layer: from `attn_k_b` and `attn_v_b`, or, in files
