@@ -6,7 +6,9 @@
 //! `file<TAB><path from the repository root><TAB><ids>`; `RLI_BBPE_PARITY` names another such file.
 //!
 //! `fixtures/hybrid_chat.tsv` holds, per case of `renders_chats_as_encode_chat_does`, the ids
-//! minimal-llm's `sft::encode_chat` gave for the turns that case should render as.
+//! minimal-llm's `sft::encode_chat` gave for the turns that case should render as, with P5's
+//! tokenizer (`tokenizer_p5.bbpe`; remade by `minigpt-data chat-fixture`), so run that test with
+//! `RLI_BBPE_TOKENIZER` set to P5's file.
 
 use rli_gguf::writer::Writer;
 use rli_gguf::{Gguf, Value};
