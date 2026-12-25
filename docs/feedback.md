@@ -1,7 +1,18 @@
 # Reading the chat page's feedback
 
 With `DATABASE_URL` set (feature `history`), the chat page stores what its users say about it in
-two tables. Nothing reads them back through the server, so read them with `psql`.
+two tables. The admin page shows them; the queries below are for anything it doesn't.
+
+## The admin page
+
+`/admin` shows every user's ratings, notes and survey answers, who came, and the last 14 days. Set
+`RLI_ADMIN_EMAILS` to the Google accounts that may read it, separated by commas; it also needs
+`RLI_GOOGLE_CLIENT_ID` and `DATABASE_URL`. Without it `/admin` and the page's data,
+`GET /app/admin/feedback`, are 404. Any other account gets 403, and so does the API key. The page
+reloads its data every 5 minutes while it is visible. Lists hold the newest 200 entries and long
+texts are cut at 10000 characters; the totals count everything.
+
+## The tables
 
 - `ratings`: one row per rated reply (`rating` 1 or -1), with the conversation up to that reply
   (`messages`), the model's name, and the details the user added: `reasons` (from `wrong_facts`,

@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Tester feedback</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: light-dark(#ffffff, #12141f);
+    --surface: light-dark(#f5f5fa, #1c1f2e);
+    --text: light-dark(#1a1c2b, #e9e9f0);
+    --muted: light-dark(#5b5f75, #a3a7bd);
+    --line: light-dark(#dedfea, #31354a);
+    --accent: light-dark(#353b94, #b3b9ff);
+    --error: light-dark(#b3261e, #ff9a90);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0 auto; max-width: 960px; padding: 20px 16px 48px; background: var(--bg); color: var(--text);
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  button { font: inherit; color: inherit; min-height: 36px; padding: 0 14px; border: 1px solid var(--line);
+    border-radius: 8px; background: var(--surface); cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  header, .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+  .bar { align-items: baseline; }
+  h1 { font-size: 24px; margin: 0; flex: 1; }
+  h2 { font-size: 18px; margin: 32px 0 8px; flex: 1; }
+  .muted { color: var(--muted); font-size: 14px; }
+  #status { margin: 8px 0; }
+  #status.error { color: var(--error); }
+  dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 16px; margin: 20px 0; }
+  dt { color: var(--muted); font-size: 14px; }
+  dd { margin: 0; font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  article { padding: 14px 0; border-top: 1px solid var(--line); }
+  article p { margin: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .label { color: var(--muted); font-size: 14px; }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { padding: 8px 12px 8px 0; border-top: 1px solid var(--line); text-align: left; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Tester feedback</h1>
+  <button id="refresh" hidden>Refresh</button>
+  <button id="signout" hidden>Sign out</button>
+</header>
+<p id="status" class="muted" role="status">Loading…</p>
+<div id="signin"></div>
+<main id="report" hidden>
+  <dl id="totals"></dl>
+  <div class="bar">
+    <h2>Rated replies</h2>
+    <label><input type="checkbox" id="down-only"> Thumbs down only</label>
+  </div>
+  <div id="ratings"></div>
+  <h2>Notes and survey answers</h2>
+  <div id="feedback"></div>
+  <h2>People</h2>
+  <div id="visitors" class="scroll"></div>
+  <h2>Last 14 days (UTC)</h2>
+  <div id="daily" class="scroll"></div>
+  <p class="muted">Lists show the newest 200 entries. Totals count everything.</p>
+</main>
+<script>
+"use strict";
+// The chat page's key: one sign-in serves both.
+const TOKEN_KEY = "rli-google-id-token";
+const RELOAD_MS = 5 * 60 * 1000;
+const $ = (id) => document.getElementById(id);
+let report = null;
+let loadedAt = 0;
+let loading = false;
+
+// Everything shown goes through textContent: what testers wrote is never read as HTML.
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text != null) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function say(text, error = false) {
+  $("status").textContent = text;
+  $("status").classList.toggle("error", error);
+}
+
+const when = (t) => new Date(t).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+function labelled(label, text) {
+  const p = el("p");
+  p.append(el("span", `${label}: `, "label"), text);
+  return p;
+}
+
+function entry(title, r, parts) {
+  const a = el("article");
+  a.append(el("strong", title), el("div", [when(r.created_at), r.email ?? "unknown", r.model].join(" · "), "muted"));
+  for (const [label, text] of parts) if (text) a.append(labelled(label, text));
+  return a;
+}
+
+function table(columns, rows) {
+  const t = el("table");
+  const head = t.createTHead().insertRow();
+  for (const [name, , cls] of columns) {
+    const th = el("th", name, cls);
+    th.scope = "col";
+    head.append(th);
+  }
+  const body = t.createTBody();
+  for (const r of rows) {
+    const tr = body.insertRow();
+    for (const [, value, cls] of columns) tr.append(el("td", value(r), cls));
+  }
+  return t;
+}
+
+const orNone = (items, none) => (items.length ? items : [el("p", none, "muted")]);
+
+function showRatings() {
+  const only = $("down-only").checked;
+  const rows = report.ratings.filter((r) => !only || r.rating < 0);
+  $("ratings").replaceChildren(...orNone(rows.map((r) => entry(r.rating > 0 ? "Thumbs up" : "Thumbs down", r, [
+    ["Question", r.question],
+    ["Reply", r.reply],
+    ["Wrong with it", r.reasons.join(", ").replaceAll("_", " ")],
+    ["Comment", r.comment],
+    ["Better answer", r.better],
+  ])), only ? "No thumbs down yet." : "No ratings yet."));
+}
+
+function show() {
+  const t = report.totals;
+  $("totals").replaceChildren(...[
+    ["Thumbs up", t.up], ["Thumbs down", t.down], ["Notes", t.notes],
+    ["Survey average", t.mean_score == null ? "–" : `${t.mean_score} / 5`],
+    ["Survey answers", t.surveys], ["People", t.people], ["Replies", t.replies],
+  ].map(([name, value]) => {
+    const d = el("div");
+    d.append(el("dt", name), el("dd", value));
+    return d;
+  }));
+  showRatings();
+  $("feedback").replaceChildren(...orNone(report.feedback.map((f) =>
+    entry(f.kind[0].toUpperCase() + f.kind.slice(1), f, [
+      ["Score", f.score && `${f.score} of 5`],
+      ["Would use it again", f.again],
+      [f.kind === "survey" ? "Missing" : "Note", f.text],
+      ["Chat", f.has_chat && "attached (in the database)"],
+    ])), "No notes or survey answers yet."));
+  $("visitors").replaceChildren(table([
+    ["Email", (v) => v.email ?? "unknown"], ["Last sign-in", (v) => when(v.last_seen)],
+    ["First sign-in", (v) => when(v.first_seen)], ["Sign-ins", (v) => v.sign_ins, "num"],
+    ["Replies", (v) => v.replies, "num"], ["Ratings", (v) => v.ratings, "num"],
+  ], report.visitors));
+  $("daily").replaceChildren(table([
+    ["Day", (d) => d.day], ["Page loads", (d) => d.pages, "num"], ["Sign-ins", (d) => d.sign_ins, "num"],
+    ["Replies", (d) => d.replies, "num"], ["People", (d) => d.people, "num"],
+  ], report.daily));
+  $("report").hidden = false;
+}
+
+// Seconds until a JWT's `exp`; -Infinity if it doesn't parse.
+function secondsLeft(jwt) {
+  try {
+    return JSON.parse(atob(jwt.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).exp - Date.now() / 1000;
+  } catch {
+    return -Infinity;
+  }
+}
+
+function token() {
+  const t = localStorage.getItem(TOKEN_KEY);
+  return t && secondsLeft(t) > 0 ? t : null;
+}
+
+// Without a credential nothing already loaded stays on screen.
+function askToSignIn(message, error = false) {
+  report = null;
+  $("report").hidden = true;
+  $("report").querySelectorAll("#totals, #ratings, #feedback, #visitors, #daily").forEach((e) => e.replaceChildren());
+  $("refresh").hidden = $("signout").hidden = true;
+  $("signin").hidden = false;
+  say(message, error);
+}
+
+async function load() {
+  if (loading) return;
+  const t = token();
+  if (!t) return askToSignIn("Sign in with an admin account to see feedback.");
+  loading = $("refresh").disabled = true;
+  try {
+    const r = await fetch("app/admin/feedback", { headers: { Authorization: `Bearer ${t}` }, cache: "no-store" });
+    if (r.status === 401) {
+      localStorage.removeItem(TOKEN_KEY);
+      return askToSignIn("Your sign-in expired. Sign in again.");
+    }
+    if (r.status === 403) return askToSignIn("This account isn't an admin. Sign in with another one.", true);
+    if (!r.ok) throw new Error(r.status);
+    const data = await r.json();
+    // Signed out, or in as someone else, while this was on its way.
+    if (token() !== t) return askToSignIn("Sign in with an admin account to see feedback.");
+    report = data;
+    loadedAt = Date.now();
+    $("signin").hidden = true;
+    $("refresh").hidden = $("signout").hidden = false;
+    show();
+    say(`Updated ${when(loadedAt)}`);
+  } catch (e) {
+    console.error(e);
+    $("refresh").hidden = false;
+    say(report ? `Couldn't refresh. Showing feedback from ${when(loadedAt)}.` : "Couldn't load feedback. Try again.", true);
+  } finally {
+    loading = $("refresh").disabled = false;
+  }
+}
+
+function setUpGoogle(clientId) {
+  const script = el("script");
+  script.src = "https://accounts.google.com/gsi/client";
+  script.async = true;
+  script.onload = () => {
+    google.accounts.id.initialize({
+      client_id: clientId,
+      callback: (r) => {
+        localStorage.setItem(TOKEN_KEY, r.credential);
+        load();
+      },
+    });
+    google.accounts.id.renderButton($("signin"), { type: "standard", size: "large", text: "signin_with", shape: "pill" });
+  };
+  script.onerror = () => { if (!report) say("Couldn't load Google sign-in. Reload the page to try again.", true); };
+  document.head.append(script);
+}
+
+$("refresh").onclick = load;
+$("down-only").onchange = showRatings;
+$("signout").onclick = () => {
+  window.google?.accounts.id.disableAutoSelect();
+  localStorage.removeItem(TOKEN_KEY);
+  askToSignIn("Signed out.");
+};
+const reloadIfOld = () => {
+  if (report && !document.hidden && Date.now() - loadedAt >= RELOAD_MS) load();
+};
+setInterval(reloadIfOld, 30_000);
+document.addEventListener("visibilitychange", reloadIfOld);
+
+fetch("auth/config").then((r) => r.json()).then((c) => {
+  if (c.google_client_id) setUpGoogle(c.google_client_id);
+}).catch(() => say("Couldn't reach the server. Reload the page to try again.", true));
+load();
+</script>
+</body>
+</html>
