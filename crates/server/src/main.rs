@@ -74,6 +74,9 @@ each user's chats on the server, under /app/*, with their ratings of replies, an
 completion's token counts are recorded with who asked. DB_MAX_CONNECTIONS caps the connections
 (default 5). `rli-server migrate` creates or updates the tables, from DATABASE_URL_DIRECT or else
 DATABASE_URL, and exits.
+
+With RLI_ADMIN_EMAILS too (addresses separated by commas; needs Google sign-in and DATABASE_URL),
+GET /admin shows those accounts every user's ratings and feedback.
 ";
 
 /// For the whole request, not each read: a client sending a byte every few seconds would
@@ -394,7 +397,11 @@ fn run(a: Args) -> Result<(), String> {
         store: env("DATABASE_URL").map(open_store).transpose()?,
         repeat_penalty: a.repeat_penalty,
         search,
+        admins: env("RLI_ADMIN_EMAILS").map_or_else(Vec::new, |l| api::admins(&l)),
     });
+    if !app.admins.is_empty() && (app.store.is_none() || app.auth.google.is_none()) {
+        return Err("RLI_ADMIN_EMAILS needs DATABASE_URL and RLI_GOOGLE_CLIENT_ID".into());
+    }
     let store_note = if app.store.is_some() {
         ", chats kept in Postgres"
     } else {

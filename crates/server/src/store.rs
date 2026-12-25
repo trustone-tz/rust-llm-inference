@@ -73,7 +73,7 @@ pub struct Usage {
     pub finish: &'static str,
 }
 
-/// Every method acts on the given user's rows only.
+/// Every method but `report` acts on the given user's rows only.
 pub trait Store: Send + Sync {
     fn chats(&self, user: &str) -> Result<Vec<ChatSummary>, String>;
     fn chat(&self, user: &str, id: &str) -> Result<Option<Value>, String>;
@@ -87,4 +87,7 @@ pub trait Store: Send + Sync {
     /// and today's `signed_in` count.
     fn signed_in(&self, user: &User) -> Result<(), String>;
     fn record(&self, user: &User, usage: &Usage) -> Result<(), String>;
+    /// Every user's ratings and feedback, with who came and how much they used it, as the JSON
+    /// `admin.html` shows. For admins only: the caller checks.
+    fn report(&self) -> Result<Value, String>;
 }

@@ -31,6 +31,9 @@ pub struct App {
     pub repeat_penalty: f32,
     /// News searched before each chat reply (`--search`), unless the request says `"search": false`.
     pub search: Option<Search>,
+    /// Who may read every user's feedback at `/admin`: email addresses in lower case, compared
+    /// with a verified Google sign-in's. Empty turns the page off.
+    pub admins: Vec<String>,
 }
 
 /// What `/v1/*` and `/app/*` accept as `Authorization: Bearer <credential>`; with nothing set the
@@ -64,6 +67,11 @@ impl Auth {
 }
 
 impl App {
+    /// Whether this server has an admin page.
+    fn reports(&self) -> bool {
+        self.store.is_some() && !self.admins.is_empty()
+    }
+
     /// Waits for the session. A poisoned lock only means an earlier request panicked
     /// mid-generation; the session's prefix check re-validates the cache, so it is safe to keep
     /// using. Hold it only around generation: nothing else may stall other clients.
@@ -86,6 +94,16 @@ impl App {
     }
 }
 
+/// The addresses in `RLI_ADMIN_EMAILS`, separated by commas.
+pub fn admins(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(|e| e.trim().to_lowercase())
+        .filter(|e| !e.is_empty())
+        .collect()
+}
+
+/// Holds no data itself: it fetches `/app/admin/feedback` with the chat page's sign-in.
+const ADMIN_PAGE: &str = include_str!("admin.html");
 const CHAT_PAGE: &str = include_str!("chat.html");
 
 /// The chat page under its own name, or under the brand in `dir`: `name.txt`, `logo.svg` and
@@ -543,6 +561,10 @@ pub fn handle(
         }
         ("POST", "/v1/chat/completions") => complete(app, &user, &req.body, true, w, gone),
         ("POST", "/v1/completions") => complete(app, &user, &req.body, false, w, gone),
+        ("GET", "/admin") if app.reports() => {
+            http::respond(w, 200, "text/html; charset=utf-8", ADMIN_PAGE.as_bytes())
+        }
+        (method, "/app/admin/feedback") if app.reports() => report(app, &user, method, w),
         (method, path) if path.starts_with("/app/") => {
             history(app, &user, method, path, &req.body, w)
         }
@@ -627,6 +649,31 @@ fn chat_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// `/app/admin/feedback`: every user's ratings and feedback, for the accounts in `App::admins`.
+fn report(app: &App, user: &User, method: &str, w: &mut impl Write) -> std::io::Result<()> {
+    let respond =
+        |w: &mut _, status, msg| http::respond(w, status, "application/json", &error_body(msg));
+    // Only a Google sign-in has an email, and the token check takes verified ones only.
+    let admin = user
+        .email
+        .as_ref()
+        .is_some_and(|e| app.admins.contains(&e.to_lowercase()));
+    if !admin {
+        return respond(w, 403, "this account isn't an admin");
+    }
+    if method != "GET" {
+        return respond(w, 405, "method not allowed");
+    }
+    match app.store.as_ref().map(|s| s.report()) {
+        Some(Ok(v)) => http::respond(w, 200, "application/json", v.to_string().as_bytes()),
+        Some(Err(e)) => {
+            eprintln!("chat store: {e}");
+            respond(w, 503, "the chat store is unavailable; try again")
+        }
+        None => respond(w, 404, "this server keeps no chats"),
+    }
 }
 
 /// `/app/chats` (the user's chats), `/app/chats/<id>` (one, to read, save or delete) and
@@ -1360,6 +1407,7 @@ mod tests {
             store: None,
             repeat_penalty: 1.0,
             search: None,
+            admins: Vec::new(),
         }
     }
 
@@ -1538,6 +1586,10 @@ mod tests {
                 .push(format!("signed_in {}", user.id));
             Ok(())
         }
+        fn report(&self) -> Result<Value, String> {
+            self.events.lock().unwrap().push("report".into());
+            Ok(json!({"ratings": []}))
+        }
         fn record(&self, user: &User, u: &Usage) -> Result<(), String> {
             self.usage
                 .lock()
@@ -1584,6 +1636,50 @@ mod tests {
         let (head, body) = out.split_once("\r\n\r\n").unwrap();
         let status = head.split(' ').nth(1).unwrap().parse().unwrap();
         (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    }
+
+    const REPORT: &str = "/app/admin/feedback";
+
+    #[test]
+    fn admin_report_goes_to_listed_emails_only() {
+        let (mut app, store) = app_with_store();
+        app.auth.api_key = Some("k1".into());
+        app.admins = admins("A@Example.com, c@example.com");
+        for (token, expected) in [(None, 401), (Some("k1"), 403), (Some("token-b"), 403)] {
+            assert_eq!(
+                call(&app, "GET", REPORT, token, "").0,
+                expected,
+                "{token:?}"
+            );
+        }
+        assert!(
+            store.events.lock().unwrap().is_empty(),
+            "the store was asked for someone who isn't an admin"
+        );
+        let (s, body) = call(&app, "GET", REPORT, Some("token-a"), "");
+        assert_eq!((s, body), (200, json!({"ratings": []})));
+        assert_eq!(call(&app, "POST", REPORT, Some("token-a"), "").0, 405);
+        assert_eq!(call(&app, "GET", "/admin", None, "").0, 200);
+    }
+
+    #[test]
+    fn admin_page_is_off_without_admins() {
+        let (app, _) = app_with_store();
+        assert_eq!(call(&app, "GET", REPORT, Some("token-a"), "").0, 404);
+        assert_eq!(call(&app, "GET", "/admin", None, "").0, 404);
+    }
+
+    #[test]
+    fn admin_report_is_refused_on_an_open_server() {
+        let (mut app, _) = app_with_store();
+        app.auth = Auth::default();
+        app.admins = admins("a@example.com");
+        assert_eq!(call(&app, "GET", REPORT, None, "").0, 403);
+    }
+
+    #[test]
+    fn admins_are_split_and_lowercased() {
+        assert_eq!(admins(" A@x.com,,b@x.com ,"), ["a@x.com", "b@x.com"]);
     }
 
     #[test]

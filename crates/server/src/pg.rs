@@ -83,6 +83,59 @@ CREATE TABLE daily_counts (
 ",
 ];
 
+/// What `report` returns, in one statement so that its lists and totals agree. The lists hold
+/// the newest 200 rows and texts are cut, since a tester can store megabytes; the totals count
+/// everything. API-key use is left out: visitors and replies are people's.
+const REPORT: &str = r"
+WITH people AS (
+    SELECT user_id, max(email) AS email FROM (
+        SELECT user_id, email FROM visitors
+        UNION ALL SELECT user_id, email FROM usage
+    ) seen WHERE email IS NOT NULL GROUP BY user_id
+), rated AS (
+    SELECT r.created_at, p.email, r.model, r.rating, r.reasons, r.comment, r.better,
+           left(r.messages -> -2 ->> 'content', 10000) AS question,
+           left(r.messages -> -1 ->> 'content', 10000) AS reply
+    FROM ratings r LEFT JOIN people p USING (user_id)
+    ORDER BY r.created_at DESC LIMIT 200
+), notes AS (
+    SELECT f.created_at, p.email, f.model, f.kind, f.text, f.score, f.again,
+           f.chat IS NOT NULL AS has_chat
+    FROM feedback f LEFT JOIN people p USING (user_id)
+    ORDER BY f.created_at DESC LIMIT 200
+), came AS (
+    SELECT v.email, v.first_seen, v.last_seen, v.sign_ins,
+           (SELECT count(*) FROM usage u WHERE u.user_id = v.user_id) AS replies,
+           (SELECT count(*) FROM ratings r WHERE r.user_id = v.user_id) AS ratings
+    FROM visitors v ORDER BY v.last_seen DESC LIMIT 200
+), daily AS (
+    SELECT d::date AS day,
+           coalesce((SELECT count FROM daily_counts
+                     WHERE day = d::date AND event = 'page'), 0) AS pages,
+           coalesce((SELECT count FROM daily_counts
+                     WHERE day = d::date AND event = 'signed_in'), 0) AS sign_ins,
+           (SELECT count(*) FROM usage WHERE email IS NOT NULL
+            AND created_at >= d AND created_at < d + interval '1 day') AS replies,
+           (SELECT count(DISTINCT user_id) FROM usage WHERE email IS NOT NULL
+            AND created_at >= d AND created_at < d + interval '1 day') AS people
+    FROM generate_series(current_date - 13, current_date, interval '1 day') d
+)
+SELECT jsonb_build_object(
+    'generated_at', now(),
+    'totals', jsonb_build_object(
+        'up', (SELECT count(*) FROM ratings WHERE rating = 1),
+        'down', (SELECT count(*) FROM ratings WHERE rating = -1),
+        'notes', (SELECT count(*) FROM feedback WHERE kind <> 'survey'),
+        'surveys', (SELECT count(*) FROM feedback WHERE kind = 'survey'),
+        'mean_score', (SELECT round(avg(score), 1) FROM feedback WHERE kind = 'survey'),
+        'people', (SELECT count(*) FROM people),
+        'replies', (SELECT count(*) FROM usage WHERE email IS NOT NULL)),
+    'ratings', (SELECT coalesce(jsonb_agg(to_jsonb(rated) ORDER BY created_at DESC), '[]') FROM rated),
+    'feedback', (SELECT coalesce(jsonb_agg(to_jsonb(notes) ORDER BY created_at DESC), '[]') FROM notes),
+    'visitors', (SELECT coalesce(jsonb_agg(to_jsonb(came) ORDER BY last_seen DESC), '[]') FROM came),
+    'daily', (SELECT coalesce(jsonb_agg(to_jsonb(daily) ORDER BY day DESC), '[]') FROM daily))
+";
+
 fn connect(url: &str) -> Result<Client, String> {
     let mut config = Config::from_str(url).map_err(|e| format!("database URL: {e}"))?;
     config.connect_timeout(CONNECT_TIMEOUT);
@@ -322,6 +375,13 @@ impl Store for Pg {
         })
     }
 
+    fn report(&self) -> Result<Value, String> {
+        self.with(|t| {
+            t.batch_execute("SET TRANSACTION READ ONLY")?;
+            Ok(t.query_one(REPORT, &[])?.get(0))
+        })
+    }
+
     fn record(&self, user: &User, u: &Usage) -> Result<(), String> {
         self.with(|t| {
             t.execute(
@@ -530,6 +590,62 @@ mod tests {
             .unwrap()
             .get(0);
         assert_eq!(n, 6);
+
+        let two = json!([{"role": "user", "content": "Mji mkuu?"},
+            {"role": "assistant", "content": "Dar"}]);
+        pg.rate(
+            "u1",
+            &Rating {
+                rating: -1,
+                messages: &two,
+                reasons: &["wrong_facts"],
+                better: Some("Dodoma"),
+                ..rating(0)
+            },
+        )
+        .unwrap();
+        // An API key's use has no email, and is nobody's.
+        let key = User {
+            id: "api-key".into(),
+            email: None,
+        };
+        let usage = Usage {
+            model: "m".into(),
+            prompt_tokens: 1,
+            cached_tokens: 0,
+            completion_tokens: 1,
+            prompt_ms: 1.0,
+            completion_ms: 1.0,
+            finish: "stop",
+        };
+        pg.record(&key, &usage).unwrap();
+        let r = pg.report().unwrap();
+        assert_eq!(
+            r["totals"],
+            json!({"up": 0, "down": 1, "notes": 1, "surveys": 1, "mean_score": 4.0,
+                "people": 1, "replies": 6})
+        );
+        let rated = &r["ratings"][0];
+        assert_eq!(rated["question"], "Mji mkuu?");
+        assert_eq!(rated["reply"], "Dar");
+        assert_eq!(rated["better"], "Dodoma");
+        assert_eq!(rated["reasons"], json!(["wrong_facts"]));
+        assert_eq!(rated["email"], "u1@example.com");
+        assert_eq!(r["feedback"][0]["kind"], "survey", "newest first");
+        assert_eq!(r["feedback"][1]["has_chat"], true);
+        assert_eq!(r["visitors"][0]["replies"], 6);
+        assert_eq!(r["visitors"][0]["ratings"], 1);
+        assert_eq!(r["daily"].as_array().unwrap().len(), 14);
+        let today = &r["daily"][0];
+        assert_eq!(
+            [
+                &today["pages"],
+                &today["sign_ins"],
+                &today["replies"],
+                &today["people"]
+            ],
+            [2, 2, 6, 1]
+        );
 
         pg.delete_chat("u1", "c1").unwrap();
         assert!(pg.chats("u1").unwrap().is_empty());
