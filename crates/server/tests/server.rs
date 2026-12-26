@@ -1023,6 +1023,41 @@ fn search_puts_the_headlines_before_the_question_and_returns_them() {
 
 #[cfg(feature = "search")]
 #[test]
+fn news_tool_never_searches_for_a_message_only_when_asked() {
+    let (url, requests) = serve_feed(FEED);
+    let srv = start_args(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../models/tests/fixtures/tiny_mixtral.gguf"
+        ),
+        256,
+        &["--news-tool", "--search-url", &url],
+    );
+    let a = srv.addr.as_str();
+    let chat = |search: Value| {
+        let body = json!({"messages": [{"role": "user", "content": "rates?"}], "max_tokens": 1, "search": search});
+        request(a, "POST", "/v1/chat/completions", Some(&body))
+    };
+    let (st, body) = chat(Value::Null);
+    assert_eq!(st, 200, "{body}");
+    assert!(!body.contains("sources"), "{body}");
+    assert_eq!(chat(json!(true)).0, 400);
+    assert!(requests.try_recv().is_err(), "a message was searched for");
+
+    let news = request(a, "POST", "/v1/news", Some(&json!({"query": "rates"})));
+    assert_eq!(news.0, 200, "{}", news.1);
+    assert!(requests.recv().unwrap().contains("q=rates%20when"));
+
+    let (_, config) = request(a, "GET", "/auth/config", None);
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(
+        (&config["search"], &config["news"]),
+        (&json!(false), &json!(true))
+    );
+}
+
+#[cfg(feature = "search")]
+#[test]
 fn a_failed_search_leaves_the_reply_without_news() {
     // Nothing listens there once the listener is dropped.
     let port = std::net::TcpListener::bind("127.0.0.1:0")

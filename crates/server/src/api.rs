@@ -30,8 +30,11 @@ pub struct App {
     pub store: Option<Arc<dyn Store>>,
     /// The repetition penalty of a request that doesn't give one (`--repeat-penalty`; 1 is none).
     pub repeat_penalty: f32,
-    /// News searched before each chat reply (`--search`), unless the request says `"search": false`.
+    /// News search, for `/v1/news` and, with `search_first`, before each chat reply.
     pub search: Option<Search>,
+    /// `--search`: search for the user's last message before each chat reply, unless the request says
+    /// `"search": false`. Off with `--news-tool`, where only the model's own calls search.
+    pub search_first: bool,
     /// Who may read every user's feedback at `/admin`: email addresses in lower case, compared
     /// with a verified Google sign-in's. Empty turns the page off.
     pub admins: Vec<String>,
@@ -573,7 +576,7 @@ pub fn handle(
         ("GET", "/auth/config") => {
             let id = app.auth.google.as_ref().map(|(id, _)| id);
             let body = json!({"google_client_id": id, "api_key": app.auth.api_key.is_some(),
-                "history": app.store.is_some(), "search": app.search.is_some()});
+                "history": app.store.is_some(), "search": app.search_first, "news": app.search.is_some()});
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
         ("GET", "/v1/models") => {
@@ -961,7 +964,8 @@ fn search_first(s: &Search, messages: &mut [Message]) -> Value {
     Value::Array(articles.iter().map(search::Article::to_json).collect())
 }
 
-/// `/v1/news`: the headlines for `query`, for the chat page's `search_news` tool (`--search`).
+/// `/v1/news`: the headlines for `query`, for the chat page's `search_news` tool (`--search` or
+/// `--news-tool`).
 fn news(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
     let respond =
         |w: &mut _, status, msg| http::respond(w, status, "application/json", &error_body(msg));
@@ -1028,14 +1032,15 @@ fn complete(
     };
     // Off for tools requests unless asked for: it costs a reply's worth of tokens.
     let think = thinking.unwrap_or(tool_req.is_none());
+    let first = app.search.as_ref().filter(|_| app.search_first);
     let search = match req.get("search") {
-        None | Some(Value::Null) => app.search.as_ref().filter(|_| chat && tool_req.is_none()),
+        None | Some(Value::Null) => first.filter(|_| chat && tool_req.is_none()),
         Some(Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => match &app.search {
+        Some(Value::Bool(true)) => match first {
             None => return bad(w, "`search` is off on this server: start it with --search"),
             Some(_) if !chat => return bad(w, "`search` needs /v1/chat/completions"),
             Some(_) if tool_req.is_some() => return bad(w, "`search` can't be used with `tools`"),
-            s => s.as_ref(),
+            s => s,
         },
         Some(_) => return bad(w, "`search` must be a boolean"),
     };
@@ -1515,6 +1520,7 @@ mod tests {
             store: None,
             repeat_penalty: 1.0,
             search: None,
+            search_first: false,
             admins: Vec::new(),
         }
     }
@@ -1609,7 +1615,7 @@ mod tests {
         let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(
             body,
-            json!({"google_client_id": "cid", "api_key": false, "history": false, "search": false})
+            json!({"google_client_id": "cid", "api_key": false, "history": false, "search": false, "news": false})
         );
     }
 

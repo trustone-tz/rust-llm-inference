@@ -26,7 +26,7 @@ usage: rli-server migrate
                   [--threads N] [--repack] [--coarse-acts] [--fp4-acts] [--draft <small.gguf>]
                   [--draft-tokens 4] [--lookup N] [--prompt-cache <dir>] [--prompt-cache-gb 4]
                   [--expert-cache-gb N] [--repeat-penalty 1.0]
-                  [--search] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
+                  [--search | --news-tool] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
                   [--search-days 7]
 
 --gpu-layers defaults to all layers when built with a GPU backend; 0 = CPU only.
@@ -58,6 +58,8 @@ prompts say, readable by their owner only.
 headlines found, with today's date, ahead of it, asking for an answer from them only (needs a build
 with --features search). Every question then goes to Google. A request with `\"search\": false`
 skips it; a request with tools never searches. Replies carry the headlines in a `sources` field.
+--news-tool searches only when the model asks: the chat page offers it news search as a tool where
+the reader has let it use tools, and Google gets the model's search words, never a message by itself.
 --search-lang and --search-country choose the Google News edition (Google's hl and gl; sw for
 Swahili), --search-results how many headlines go in, --search-days how recent they must be.
 
@@ -106,6 +108,7 @@ struct Args {
     prompt_cache_gb: u64,
     repeat_penalty: f32,
     search: bool,
+    news_tool: bool,
     search_url: String,
     search_lang: String,
     search_country: String,
@@ -132,6 +135,7 @@ fn parse_args() -> Result<Args, String> {
         prompt_cache_gb: 4,
         repeat_penalty: 1.0,
         search: false,
+        news_tool: false,
         search_url: search::GOOGLE_NEWS.into(),
         search_lang: "en-TZ".into(),
         search_country: "TZ".into(),
@@ -184,6 +188,7 @@ fn parse_args() -> Result<Args, String> {
                 rli_models::set_threads(n)?
             }
             "--search" => a.search = true,
+            "--news-tool" => a.news_tool = true,
             // Not in the usage: for the tests, which serve a feed of their own.
             "--search-url" => a.search_url = val()?,
             "--search-lang" => a.search_lang = val()?,
@@ -317,8 +322,13 @@ fn migrate() -> Result<(), String> {
 
 fn run(a: Args) -> Result<(), String> {
     // Before the model, which can take minutes to load, so a build without search says so at once.
-    let search = a
-        .search
+    if a.search && a.news_tool {
+        return Err(
+            "--search searches before every reply, --news-tool only when the model asks: give one"
+                .into(),
+        );
+    }
+    let search = (a.search || a.news_tool)
         .then(|| {
             search::Search::new(
                 a.search_url.clone(),
@@ -397,6 +407,7 @@ fn run(a: Args) -> Result<(), String> {
         store: env("DATABASE_URL").map(open_store).transpose()?,
         repeat_penalty: a.repeat_penalty,
         search,
+        search_first: a.search,
         admins: env("RLI_ADMIN_EMAILS").map_or_else(Vec::new, |l| api::admins(&l)),
     });
     if !app.admins.is_empty() && (app.store.is_none() || app.auth.google.is_none()) {
@@ -408,7 +419,16 @@ fn run(a: Args) -> Result<(), String> {
         ""
     };
     let search_note = match &app.search {
-        Some(s) => format!(", news search on (Google News {}, {})", s.lang, s.country),
+        Some(s) => format!(
+            ", news search {} (Google News {}, {})",
+            if app.search_first {
+                "before each reply"
+            } else {
+                "when the model asks"
+            },
+            s.lang,
+            s.country
+        ),
         None => String::new(),
     };
     let listener = TcpListener::bind((a.host.as_str(), a.port))

@@ -10,7 +10,7 @@ WORKDIR /src
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked -p rli-server --no-default-features --features google-auth,history \
+    cargo build --release --locked -p rli-server --no-default-features --features google-auth,history,search \
  && cp target/release/rli-server /rli-server
 
 FROM scratch

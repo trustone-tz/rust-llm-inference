@@ -415,7 +415,7 @@
     </label>
     <label class="check" id="search-setting" hidden><input id="search" type="checkbox">Search the news before answering</label>
     <label class="check" id="tools-setting" hidden><input id="tools" type="checkbox">Let the model use tools (experimental)</label>
-    <small id="tools-note" hidden>It can call a calculator, today's date and, where the server has it, news search. It may pick the wrong tool or ignore the result. Each reply shows the tools used.</small>
+    <small id="tools-note" hidden>It can call a calculator, today's date and, where the server has it, news search. It may pick the wrong tool or ignore the result. Each reply shows the tools used.<span id="news-note" hidden> When it searches the news, its search words go to Google.</span></small>
     <details id="advanced"><summary>Advanced</summary><div>
     <label>Max tokens
       <input id="max-tokens" type="number" min="1" step="1">
@@ -507,7 +507,8 @@ let signInNeeded = false;
 // browser's storage.
 let serverHistory = false;
 // The server searches the news before replies (`--search`); the page can turn it off per request.
-let serverSearch = false;
+let serverSearch = false; // Searches the news before each reply.
+let serverNews = false; // Has news search for the model to call.
 // The model's chat format takes tool results, so the page can run the calls it makes.
 let modelTools = false;
 const input = $("input");
@@ -1113,7 +1114,7 @@ function toolList() {
     tool("get_date", "Get today's date, the day of the week and the time.", {}),
   ];
   // Not offered to a reader who has turned news search off: the query goes to Google.
-  if (serverSearch && $("search").checked) {
+  if (serverNews && (!serverSearch || $("search").checked)) {
     list.push(tool("search_news", "Search recent news for a query.", { query: { type: "string" } }));
   }
   return list;
@@ -2418,6 +2419,8 @@ fetch("auth/config")
   .then((c) => {
     serverHistory = c.history === true;
     serverSearch = c.search === true;
+    serverNews = c.news === true;
+    $("news-note").hidden = !serverNews;
     $("search-setting").hidden = !serverSearch;
     countEvent("page");
     $("side-feedback").hidden = !serverHistory;
