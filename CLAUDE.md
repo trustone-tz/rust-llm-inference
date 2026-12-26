@@ -120,7 +120,8 @@ Workspace crates (dependencies flow downward only):
   (`GenParams::trace`, `Model::set_trace`; CPU layers only), which the chat page draws: `docs/expert-map.md`.
   The chat page can offer the model tools (`toolList`, `runTool` in `chat.html`; off by default, only where
   `/v1/models` says `tools`): it runs the calls itself and sends the results back, news through `/v1/news`
-  (`--news-tool` has news for these calls only, where `--search` also searches before every reply). The
+  (`--news-tool` has news for these calls only, where `--search` also searches before every reply).
+  For Novaki it first asks whether a tool is needed, with examples the reply's own request leaves out (`decisionBody`). The
   server never answers in the model's place. Scores: `scripts/novaki_tools_eval.py`, `docs/novaki-tool-training.md`.
 
 Design points that span files:

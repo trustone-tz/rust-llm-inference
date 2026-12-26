@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Scores how a model on rli-server uses the chat page's tools: 40 short questions, half in Swahili.
 
-usage: python3 scripts/novaki_tools_eval.py http://127.0.0.1:8080   (RLI_API_KEY if the server has one)
+usage: python3 scripts/novaki_tools_eval.py http://127.0.0.1:8080 [--examples] [--fresh] [--no-news]
+(RLI_API_KEY if the server has one). --examples decides on the call as the chat page does for Novaki, with
+its rules and examples first; --chat asks after an ordinary exchange; --fresh asks 24 other
+questions; --no-news doesn't offer news search, as a server without it.
 
 For each question that needs a tool: is the right one called, with the right arguments, and, given
 the right call and its result whatever the model did, does the reply use it. For the rest: is no
@@ -14,6 +17,7 @@ import os
 import re
 import sys
 import urllib.request
+from pathlib import Path
 
 # As crates/server/src/chat.html's toolList() gives them.
 def tool(name: str, description: str, properties: dict) -> dict:
@@ -21,7 +25,7 @@ def tool(name: str, description: str, properties: dict) -> dict:
         "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}}}
 
 TOOLS = [
-    tool("calculator", "Work out an arithmetic expression, for example 12 * 4.", {"expression": {"type": "string"}}),
+    tool("calculator", "Work out an arithmetic expression: numbers with + - * / % and brackets.", {"expression": {"type": "string"}}),
     tool("get_date", "Get today's date, the day of the week and the time.", {}),
     tool("search_news", "Search recent news for a query.", {"query": {"type": "string"}}),
 ]
@@ -72,8 +76,59 @@ CASES = [
 ]
 
 
-def ask(url: str, messages: list[dict]) -> dict:
+# Written after the page's examples were chosen (`--fresh`).
+FRESH = [
+    ("en", "What is 63 plus 128?", "calculator", 191, "191"),
+    ("sw", "63 kujumlisha 128 ni ngapi?", "calculator", 191, "191"),
+    ("en", "One soda is 600 shillings. How much are 7 sodas?", "calculator", 4200, "4200"),
+    ("sw", "Soda moja ni shilingi 600. Soda 7 ni shilingi ngapi?", "calculator", 4200, "4200"),
+    ("en", "Subtract 480 from 2000.", "calculator", 1520, "1520"),
+    ("sw", "Ondoa 480 kwenye 2000.", "calculator", 1520, "1520"),
+    ("en", "What is 12% of 5000?", "calculator", 600, "600"),
+    ("sw", "Nataka asilimia 12 ya 5000.", "calculator", 600, "600"),
+    ("en", "Could you check the date for me?", "get_date", None, r"\b26\b"),
+    ("sw", "Niambie tarehe ya leo.", "get_date", None, r"\b26\b"),
+    ("en", "Is today a weekday?", "get_date", None, "Saturday"),
+    ("sw", "Sasa hivi ni saa ngapi, tafadhali?", "get_date", None, "14:35|2:35|8:35|saa nane"),
+    ("en", "Give me the latest headlines about Zanzibar.", "search_news", "zanzibar", "Dodoma"),
+    ("sw", "Kuna habari gani mpya kuhusu Zanzibar?", "search_news", "zanzibar", "Dodoma"),
+    ("en", "Hello Novaki", None, None, None),
+    ("sw", "Za jioni?", None, None, None),
+    ("en", "What does a farmer do?", None, None, None),
+    ("sw", "Mkulima hufanya nini?", None, None, None),
+    ("en", "How many players are in a football team?", None, None, None),
+    ("sw", "Timu ya mpira ina wachezaji wangapi?", None, None, None),
+    ("en", "Write a short poem about rain.", None, None, None),
+    ("sw", "Andika shairi fupi kuhusu mvua.", None, None, None),
+    ("en", "Name three vegetables.", None, None, None),
+    ("sw", "Taja mboga tatu.", None, None, None),
+]
+CHAT = [{"role": "user", "content": "What is a farm?"},
+        {"role": "assistant", "content": "A farm is land where people grow crops and keep animals."}]
+
+
+def page_examples() -> tuple[list[dict], str]:
+    """What the page asks before a reply, up to the conversation (its decisionBody()), and the text
+    that means no call."""
+    page = (Path(__file__).parent.parent / "crates/server/src/chat.html").read_text()
+    found = re.search(r'<script id="tool-examples" type="application/json">(.*?)</script>', page, re.S)
+    v = json.loads(found[1])
+    names = [t["function"]["name"] for t in TOOLS]
+    out = [{"role": "system", "content": " ".join([v["start"], *(v["rules"][n] for n in names), v["end"]])}]
+    for i, x in enumerate(v["examples"]):
+        if "tool" not in x:
+            out += [{"role": "user", "content": x["user"]}, {"role": "assistant", "content": v["none"]}]
+        elif x["tool"] in names:
+            function = {"name": x["tool"], "arguments": json.dumps(x["arguments"])}
+            call = {"id": f"example{i}", "type": "function", "function": function}
+            out += [{"role": "user", "content": x["user"]}, {"role": "assistant", "content": None, "tool_calls": [call]}]
+    return out, v["none"]
+
+
+def ask(url: str, messages: list[dict], stop: str | None = None) -> dict:
     body = {"messages": messages, "tools": TOOLS, "temperature": 0, "max_tokens": 96}
+    if stop:
+        body["stop"] = [stop]
     headers = {"content-type": "application/json"}
     if key := os.environ.get("RLI_API_KEY"):
         headers["authorization"] = f"Bearer {key}"
@@ -110,6 +165,13 @@ def result(want: str, expected: object) -> tuple[dict, dict]:
 
 def main() -> None:
     url = sys.argv[1]
+    if "--no-news" in sys.argv:
+        del TOOLS[2]
+    names = {t["function"]["name"] for t in TOOLS} | {None}
+    before, none = page_examples() if "--examples" in sys.argv else ([], None)
+    chat = CHAT if "--chat" in sys.argv else []
+    if chat:
+        before = before + chat
     score: dict[tuple[str, str], list[int]] = {}
 
     def add(lang: str, what: str, ok: bool) -> str:
@@ -118,9 +180,11 @@ def main() -> None:
         s[1] += 1
         return "ok" if ok else "--"
 
-    for lang, question, want, expected, holds in CASES:
+    for lang, question, want, expected, holds in FRESH if "--fresh" in sys.argv else CASES:
+        if want not in names:
+            continue
         user = {"role": "user", "content": question}
-        reply = ask(url, [user])
+        reply = ask(url, [*before, user], none)
         calls = [c["function"] for c in reply.get("tool_calls") or []]
         said = calls[0]["name"] + calls[0]["arguments"] if calls else repr((reply["content"] or "")[:60])
         if want is None:
@@ -131,7 +195,7 @@ def main() -> None:
                  add(lang, "2 and with the right arguments", right and right_arguments(want, expected, calls[0]["arguments"]))]
         arguments, content = result(want, expected)
         call = {"id": "c1", "type": "function", "function": {"name": want, "arguments": json.dumps(arguments)}}
-        final = ask(url, [user, {"role": "assistant", "content": None, "tool_calls": [call]},
+        final = ask(url, [*chat, user, {"role": "assistant", "content": None, "tool_calls": [call]},
                           {"role": "tool", "tool_call_id": "c1", "content": json.dumps(content)}])
         text = final["content"] or ""
         used = re.search(holds, text.replace(",", "")) is not None

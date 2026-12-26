@@ -593,6 +593,9 @@ pub fn handle(
             // The chat page can offer tools: the model's calls and their results can be sent back.
             if replays_tools(&app.engine) {
                 body["data"][0]["tools"] = json!(true);
+                // Decides on a call only with the chat page's examples before a short question.
+                body["data"][0]["tool_examples"] =
+                    json!(app.engine.template == ChatTemplate::Hybrid);
             }
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }

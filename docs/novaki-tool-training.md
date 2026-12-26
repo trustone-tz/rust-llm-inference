@@ -24,6 +24,30 @@ Asked in the long form ("I need an accurate figure for my report. Please call th
 to calculate 248 times 36 and provide me with the result."), novaki-p5r6g called the calculator in the
 chat page on UAT and gave the right answer.
 
+## What the chat page does until then (2026-12-26)
+
+For Novaki, with tools on, the page first asks only whether the message needs a tool, after a short rule
+for each tool and 25 example questions answered with a call or "No function needed."
+(`decisionBody()` in `chat.html`, for models with `tool_examples` in `/v1/models`). The reply is a second request without the examples. novaki-p5r6g on UAT, news
+offered, with `--examples`; "new" are the 24 questions of `--fresh`, written after the examples were
+chosen, asked alone and after an ordinary exchange (`--chat`):
+
+| | The 40 | New | New, in a chat | All, English | All, Swahili |
+|---|---:|---:|---:|---:|---:|
+| 1. Right tool called | 23/24 | 14/14 | 14/14 | 25/26 | 26/26 |
+| 2. And with the right arguments | 21/24 | 9/14 | 11/14 | 24/26 | 17/26 |
+| 3. Uses the result it is given | 20/24 | 11/14 | 12/14 | 25/26 | 18/26 |
+| 4. No tool when none is needed | 14/16 | 9/10 | 10/10 | 17/18 | 16/18 |
+
+So the model can choose; what a round has to teach most is **Swahili sums** ("Soda moja ni shilingi 600.
+Soda 7 ni shilingi ngapi?" gave `600 + 7`) and Swahili replies that state the result. The step costs
+about 3.5 s a message on UAT, as the server keeps one conversation's cache and the two requests take
+turns in it; a model that calls without the examples needs no such step.
+
+Tried and worse: the examples in the reply's request too (phrases and languages from them turned up in
+ordinary replies); examples with a date in the result (the model gave that date as today's); fewer
+examples without a call (a tool for half the ordinary questions).
+
 ## Why
 
 - **Calls follow only long requests.** In the Hermes data (`hermes-func-calling*.json`) the shortest

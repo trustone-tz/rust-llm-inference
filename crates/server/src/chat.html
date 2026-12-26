@@ -471,6 +471,45 @@
 </dialog>
 
 <script id="brand" type="application/json">@@BRAND@@</script>
+<script id="tool-examples" type="application/json">
+{
+  "start": "You choose functions.",
+  "rules": {
+    "calculator": "For any sum, price or percentage, call calculator.",
+    "get_date": "For today's date, day, month, year or the time now, call get_date.",
+    "search_news": "For recent news, call search_news."
+  },
+  "end": "For greetings, facts, lists, explanations and writing, reply only: No function needed.",
+  "none": "No function needed.",
+  "examples": [
+    {"user": "Habari yako?"},
+    {"user": "Tell me about lions."},
+    {"user": "What is 12 times 4?", "tool": "calculator", "arguments": {"expression": "12 * 4"}},
+    {"user": "Mambo vipi?"},
+    {"user": "What is the date?", "tool": "get_date", "arguments": {}},
+    {"user": "How many centimetres are in a metre?"},
+    {"user": "Eleza kazi ya mwalimu."},
+    {"user": "Nina machungwa 20, nimekula 6. Yamebaki mangapi?", "tool": "calculator", "arguments": {"expression": "20 - 6"}},
+    {"user": "Taja wanyama wawili."},
+    {"user": "What is new in Uganda?", "tool": "search_news", "arguments": {"query": "Uganda"}},
+    {"user": "Write a thank-you note to a neighbour."},
+    {"user": "Asilimia 5 ya 4000 ni ngapi?", "tool": "calculator", "arguments": {"expression": "4000 * 5 / 100"}},
+    {"user": "Dunia ina mabara mangapi?"},
+    {"user": "Leo tarehe ngapi?", "tool": "get_date", "arguments": {}},
+    {"user": "Write a line to greet a friend."},
+    {"user": "What is 10% of 700?", "tool": "calculator", "arguments": {"expression": "700 * 10 / 100"}},
+    {"user": "Name five countries in Africa."},
+    {"user": "Habari mpya za Rwanda ni zipi?", "tool": "search_news", "arguments": {"query": "Rwanda"}},
+    {"user": "Nieleze kuhusu simba."},
+    {"user": "Toa 300 kutoka 900.", "tool": "calculator", "arguments": {"expression": "900 - 300"}},
+    {"user": "Mwaka una miezi mingapi?"},
+    {"user": "Saa ngapi sasa?", "tool": "get_date", "arguments": {}},
+    {"user": "How many weeks are in a month?"},
+    {"user": "Andika barua fupi kwa rafiki."},
+    {"user": "Asante sana!"}
+  ]
+}
+</script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -511,6 +550,7 @@ let serverSearch = false; // Searches the news before each reply.
 let serverNews = false; // Has news search for the model to call.
 // The model's chat format takes tool results, so the page can run the calls it makes.
 let modelTools = false;
+let modelToolExamples = false;
 const input = $("input");
 
 // Model output is untrusted. It reaches the page only through text nodes and textContent; this
@@ -1110,7 +1150,7 @@ const tool = (name, description, properties) => ({ type: "function", function: {
 
 function toolList() {
   const list = [
-    tool("calculator", "Work out an arithmetic expression, for example 12 * 4.", { expression: { type: "string" } }),
+    tool("calculator", "Work out an arithmetic expression: numbers with + - * / % and brackets.", { expression: { type: "string" } }),
     tool("get_date", "Get today's date, the day of the week and the time.", {}),
   ];
   // Not offered to a reader who has turned news search off: the query goes to Google.
@@ -1118,6 +1158,38 @@ function toolList() {
     list.push(tool("search_news", "Search recent news for a query.", { query: { type: "string" } }));
   }
   return list;
+}
+
+// Asks the model only whether the last message needs a tool, with rules and examples before it, for a
+// model that calls none for a short question without them (Novaki; docs/novaki-tool-training.md).
+// The reply is a request of its own without the examples: with them in it, replies took over their
+// phrases and languages. scripts/novaki_tools_eval.py reads the same examples.
+function decisionBody(tools) {
+  const { start, rules, end, none, examples } = JSON.parse($("tool-examples").textContent);
+  const offered = tools.map((t) => t.function.name);
+  const messages = [{ role: "system", content: [start, ...offered.map((n) => rules[n]), end].join(" ") }];
+  examples.forEach((x, i) => {
+    if (x.tool && !offered.includes(x.tool)) return;
+    messages.push({ role: "user", content: x.user });
+    const call = x.tool && { id: `example${i}`, type: "function", function: { name: x.tool, arguments: JSON.stringify(x.arguments) } };
+    messages.push(call ? { role: "assistant", content: null, tool_calls: [call] } : { role: "assistant", content: none });
+  });
+  // The last exchange too, for a question that goes on from it.
+  const recent = turns.slice(Math.max(skip, turns.length - 3));
+  messages.push(...recent.map((t, i) => ({ role: t.role, content: i < recent.length - 1 ? t.text.slice(0, 300) : t.text })));
+  return { messages, tools, temperature: 0, max_tokens: 96, stop: [none] };
+}
+
+// The calls the model decides on, if any. A refused request decides nothing: the reply's own request
+// meets the same refusal and shows it.
+async function decideCalls(tools, measured, signal) {
+  const response = await fetch("v1/chat/completions", {
+    method: "POST", headers: authHeaders(), body: JSON.stringify(decisionBody(tools)), signal,
+  });
+  if (!response.ok) return [];
+  const v = await response.json();
+  measured.push(v);
+  return v.choices[0].message.tool_calls ?? [];
 }
 
 // + - * / % and brackets, read by hand: the expression is the model's text, never run as code.
@@ -1689,8 +1761,9 @@ function updateAction() {
   $("action").disabled = controller === null && (!ready || signInNeeded || !input.value.trim());
 }
 
-// `called`: the calls made so far in this reply and their results, as messages.
-function requestBody(called, round) {
+// `called`: the calls made so far in this reply and their results, as messages. `tools`: those the
+// model may call now, if any.
+function requestBody(called, tools, round) {
   const messages = turns.slice(skip).map((t) => ({ role: t.role, content: t.text }));
   const system = $("system").value;
   if (system.trim()) messages.unshift({ role: "system", content: system });
@@ -1703,8 +1776,8 @@ function requestBody(called, round) {
     top_p: numberSetting("top-p"),
   };
   if (serverSearch && !$("search").checked) body.search = false;
-  if (toolsOn()) {
-    body.tools = toolList();
+  if (tools) {
+    body.tools = tools;
     if (round >= MAX_TOOL_ROUNDS) body.tool_choice = "none";
   } else if (expertsOn()) {
     body.experts = true; // The server traces replies without tools only.
@@ -1814,7 +1887,26 @@ async function generate(fit = true) {
 
   let failure = null;
   let stopped = false;
+  const runCalls = async (calls, said) => {
+    called.push({ role: "assistant", content: said || null, tool_calls: calls });
+    for (const c of calls) {
+      const { content, shown } = await runTool(c.function, turn, abort.signal);
+      if (run !== runId) return;
+      called.push({ role: "tool", tool_call_id: c.id, content });
+      (turn.steps ??= []).push(shown);
+      renderSteps(turn);
+      afterContent();
+    }
+  };
   try {
+    let tools = toolsOn() ? toolList() : null;
+    if (tools && modelToolExamples) {
+      const calls = await decideCalls(tools, measured, abort.signal);
+      if (run !== runId) return;
+      if (calls.length) await runCalls(calls);
+      else tools = null; // An ordinary reply, as with tools off.
+      if (run !== runId) return;
+    }
     for (let round = 0; ; round += 1) {
       const calls = [];
       const before = turn.text.length;
@@ -1823,7 +1915,7 @@ async function generate(fit = true) {
       const response = await fetch("v1/chat/completions", {
         method: "POST",
         headers: authHeaders(),
-        body: JSON.stringify(requestBody(called, round)),
+        body: JSON.stringify(requestBody(called, tools, round)),
         signal: abort.signal,
       });
       if (!response.ok) {
@@ -1858,15 +1950,8 @@ async function generate(fit = true) {
       });
       if (!done) throw new Error("The connection ended before the reply finished.");
       if (run !== runId || !calls.length) break;
-      called.push({ role: "assistant", content: turn.text.slice(before) || null, tool_calls: calls });
-      for (const c of calls) {
-        const { content, shown } = await runTool(c.function, turn, abort.signal);
-        if (run !== runId) return;
-        called.push({ role: "tool", tool_call_id: c.id, content });
-        (turn.steps ??= []).push(shown);
-        renderSteps(turn);
-        afterContent();
-      }
+      await runCalls(calls, turn.text.slice(before));
+      if (run !== runId) return;
     }
   } catch (e) {
     if (e.name === "AbortError") stopped = true;
@@ -2064,6 +2149,7 @@ async function connect() {
     $("status").textContent = "";
     setExpertGrid(model.experts);
     modelTools = model.tools === true;
+    modelToolExamples = model.tool_examples === true;
     $("tools-setting").hidden = $("tools-note").hidden = !modelTools;
     maxCtx = model.max_model_len ?? 0;
     setReady(true);
