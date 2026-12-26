@@ -1,5 +1,6 @@
 //! Finds stop strings in generated text as it arrives, holding back only what could still turn
-//! into a match, so text ahead of a stop string is never delayed by more than that.
+//! into a match, so text ahead of a stop string is never delayed by more than that. Also tells a
+//! reply that goes round in a loop.
 
 use std::borrow::Cow;
 
@@ -56,9 +57,59 @@ impl<'a> StopMatcher<'a> {
     }
 }
 
+/// The longest piece, in tokens, whose repetition counts as a loop: a verse or a few lines.
+const LOOP_PIECE: usize = 64;
+/// How long a loop has to be, and how often its piece has to stand there. Below that a reply may well
+/// mean it: "say it five times", the rows of a small table.
+const LOOP_TOKENS: usize = 96;
+const LOOP_TIMES: usize = 4;
+
+/// Whether `reply` ends in one piece repeated over and over, token for token.
+pub(crate) fn loops(reply: &[u32]) -> bool {
+    (1..=LOOP_PIECE.min(reply.len())).any(|piece| {
+        let need = LOOP_TOKENS.max(LOOP_TIMES * piece);
+        reply.len() >= need && {
+            let tail = &reply[reply.len() - need..];
+            tail[piece..] == tail[..need - piece]
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tokens of a reply that begins like any other.
+    fn after_text(rest: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        (1000..1050).chain(rest).collect()
+    }
+
+    fn repeated(piece: std::ops::Range<u32>, times: usize) -> Vec<u32> {
+        after_text(std::iter::repeat_n(piece, times).flatten())
+    }
+
+    #[test]
+    fn loops_finds_a_repeated_line_and_a_repeated_verse() {
+        assert!(loops(&repeated(0..12, 8)));
+        assert!(loops(&repeated(0..60, 4)));
+        // Cut anywhere in the piece.
+        assert!(loops(&repeated(0..12, 9)[..50 + 101]));
+    }
+
+    #[test]
+    fn loops_lets_a_few_repetitions_and_changing_lines_be() {
+        assert!(!loops(&[]));
+        assert!(!loops(&repeated(0..12, 7)));
+        assert!(!loops(&repeated(0..60, 3)));
+        // "line 1", "line 2", ...: the same but for one token.
+        assert!(!loops(&after_text((0..40).flat_map(|n| [
+            1,
+            2,
+            3,
+            100 + n,
+            4
+        ]))));
+    }
 
     /// Pushes `chunks`, returning the emitted text after each and whether a match was completed.
     fn run(stops: &[&str], chunks: &[&str]) -> (Vec<String>, bool) {

@@ -549,6 +549,28 @@ fn generate_cuts_the_reply_at_a_stop_spanning_tokens() {
 }
 
 #[test]
+fn generate_ends_a_looping_reply_only_when_asked_to() {
+    let mut e = engine(0);
+    let mut params = greedy(400);
+    // Favors the tokens that stand there already, so the reply soon goes round in a loop.
+    params.sampler.repeat_penalty = 0.1;
+    params.sampler.repeat_last_n = 8;
+    let run = |e: &Engine, s: &mut rli_models::Session| {
+        e.generate(s, &[1, 2, 3], &params, || false, |_| true)
+    };
+    let full = run(&e, &mut e.new_session(512));
+    assert_eq!(full.finish, Finish::Length);
+
+    e.set_stop_loops(true);
+    let mut s = e.new_session(512);
+    let out = run(&e, &mut s);
+    assert_eq!(out.finish, Finish::Stop);
+    assert!((96..400).contains(&out.completion_tokens));
+    assert!(full.text.starts_with(&out.text));
+    assert_eq!(s.len(), 3 + out.completion_tokens);
+}
+
+#[test]
 fn generate_session_stays_usable_after_a_stop() {
     let e = engine(0);
     let (full, _) = generate_with_stop(&e, &mut e.new_session(64), &[], 12, || false);

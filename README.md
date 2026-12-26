@@ -132,7 +132,8 @@ limits and constraint, and also takes messages with `tool_calls` and `tool` resu
 For models that take tool results (Novaki, Qwen4), the chat page has a setting, on by default, that
 offers the model a calculator, today's date and, with `--news-tool` or `--search`, news search. The page runs the calls
 and shows them above the reply. `--sessions 2` lets the server keep what these decisions share between messages, and
-`--preload` reads the model into memory before serving.
+`--preload` reads the model into memory before serving. `--stop-loops` ends a reply that has begun to repeat itself
+over and over, as small models do.
 
 Qwen4 takes what coding agents send: parameters of any JSON schema, and messages with
 `tool_calls`, `reasoning_content` and `tool` results. Its calls are constrained to the listed

@@ -6,7 +6,7 @@ use crate::model::qwen4::MAX_MARKS;
 use crate::model::{Model, Session};
 use crate::prompt_cache::PromptCache;
 use crate::sampler::{Dist, Sampler, SamplerConfig};
-use crate::stop::StopMatcher;
+use crate::stop::{StopMatcher, loops};
 use crate::tokenizer::Tokenizer;
 use crate::tools::{Constraint, Grammar, TokenTable, ToolFormat};
 use rli_gguf::{Error, Gguf, Result};
@@ -27,6 +27,8 @@ pub struct Engine {
     token_table: OnceLock<TokenTable>,
     draft: Option<Draft>,
     lookup: usize,
+    /// See [`Engine::set_stop_loops`].
+    stop_loops: bool,
     /// Keeps evaluated prompts on disk, for sessions that start with the same tokens.
     pub prompt_cache: Option<PromptCache>,
 }
@@ -185,6 +187,7 @@ impl Engine {
             token_table: OnceLock::new(),
             draft: None,
             lookup: 0,
+            stop_loops: false,
             prompt_cache: None,
         })
     }
@@ -226,6 +229,12 @@ impl Engine {
         }
         self.lookup = tokens;
         Ok(())
+    }
+
+    /// Ends a reply that has begun to repeat one piece over and over, as with an end-of-turn token. For
+    /// small models: it would also cut a long repetition that was asked for.
+    pub fn set_stop_loops(&mut self, on: bool) {
+        self.stop_loops = on;
     }
 
     /// What to give [`Engine::set_lookup`] unless told otherwise: 12 for Qwen4 with every layer on
@@ -670,6 +679,10 @@ impl Engine {
                     sess.truncate(base + i + 1, kv_dim);
                     break 'tokens;
                 }
+            }
+            if self.stop_loops && loops(&sess.tokens[prompt.len()..]) {
+                out.finish = Finish::Stop;
+                break;
             }
         }
         if draft_sess.is_some() {
