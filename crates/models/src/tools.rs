@@ -5,8 +5,8 @@
 //! Qwen4's ([`ToolFormat::Qwen4`]), whose grammar is in `tools/qwen4.rs`.
 //!
 //! For the first two only a subset of JSON Schema is accepted: an object whose properties are all
-//! required, each a string (optionally limited to an enum), a number or an integer. Anything else
-//! is an error rather than ignored, so a client never believes a constraint holds that the server
+//! required, each a string (optionally limited to an enum), a number, an integer or a boolean.
+//! Anything else is an error rather than ignored, so a client never believes a constraint holds that the server
 //! doesn't know about. Qwen4 takes any schema ([`parse_any_tools`]), as coding agents need: the
 //! model is held to the functions and parameters it names, and it says which type a value is read
 //! as, but values are free text.
@@ -45,6 +45,7 @@ pub enum Kind {
     String,
     Number,
     Integer,
+    Boolean,
 }
 
 impl Kind {
@@ -53,6 +54,7 @@ impl Kind {
             Kind::String => "string",
             Kind::Number => "number",
             Kind::Integer => "integer",
+            Kind::Boolean => "boolean",
         }
     }
 }
@@ -250,9 +252,10 @@ fn parse_property(v: &Value, what: &str) -> Result<(Kind, Option<Vec<String>>), 
         Some("string") => Kind::String,
         Some("number") => Kind::Number,
         Some("integer") => Kind::Integer,
+        Some("boolean") => Kind::Boolean,
         _ => {
             return Err(format!(
-                "{what}.type must be \"string\", \"number\" or \"integer\""
+                "{what}.type must be \"string\", \"number\", \"integer\" or \"boolean\""
             ));
         }
     };
@@ -505,8 +508,8 @@ fn parse_spark(body: &str, tools: &[Tool]) -> Option<ToolCall> {
     })
 }
 
-/// A Spark value as its parameter's type: a number only where one is declared and the text is a
-/// JSON number of that kind.
+/// A Spark value as its parameter's type: a number or a boolean only where one is declared and
+/// the text is JSON of that kind.
 fn spark_value(text: &str, kind: Option<Kind>) -> Value {
     let n = match kind {
         Some(Kind::Number) => serde_json::from_str::<Value>(text.trim())
@@ -515,6 +518,9 @@ fn spark_value(text: &str, kind: Option<Kind>) -> Value {
         Some(Kind::Integer) => serde_json::from_str::<Value>(text.trim())
             .ok()
             .filter(|v| v.is_i64() || v.is_u64()),
+        Some(Kind::Boolean) => serde_json::from_str::<Value>(text.trim())
+            .ok()
+            .filter(Value::is_boolean),
         _ => None,
     };
     n.unwrap_or_else(|| Value::String(text.to_owned()))
@@ -601,7 +607,7 @@ impl Trie {
 #[derive(Debug)]
 struct ToolGrammar {
     keys: Trie,
-    /// Per key: the trie of its enum values, if it has an enum.
+    /// Per key: the trie of its values, if it has an enum or is a boolean.
     values: Vec<Option<Trie>>,
     kinds: Vec<Kind>,
     /// Every key's bit.
@@ -629,10 +635,12 @@ impl Grammar {
                     values: t
                         .params
                         .iter()
-                        .map(|p| {
-                            p.values.as_ref().map(|v| {
-                                Trie::new(&v.iter().map(|v| quoted(v)).collect::<Vec<_>>())
-                            })
+                        .map(|p| match (p.kind, &p.values) {
+                            (Kind::Boolean, _) => Some(Trie::new(&["true".into(), "false".into()])),
+                            (_, Some(v)) => {
+                                Some(Trie::new(&v.iter().map(|v| quoted(v)).collect::<Vec<_>>()))
+                            }
+                            _ => None,
                         })
                         .collect(),
                     kinds: t.params.iter().map(|p| p.kind).collect(),
@@ -746,6 +754,12 @@ enum St {
     /// The call is complete: an optional newline, then `</tool_call>`.
     End,
     EndNl,
+    /// In a `</tool_call>` spelled out as text, `pos` bytes of it written.
+    Closing {
+        pos: u8,
+    },
+    /// Past a spelled out `</tool_call>`, in the token that ended it.
+    Out,
     Qwen4(qwen4::St),
 }
 
@@ -935,7 +949,8 @@ impl Grammar {
                 }
             }
             St::End if b == b'\n' => St::EndNl,
-            St::End | St::EndNl => return None,
+            // Only `Constraint::step` goes on from here, where the vocabulary spells tags out.
+            St::End | St::EndNl | St::Closing { .. } | St::Out => return None,
             St::Qwen4(s) => St::Qwen4(self.qwen4.as_ref()?.step(s, b)?),
         })
     }
@@ -1031,11 +1046,15 @@ impl TokenTable {
 }
 
 /// Masks the logits inside `<tool_call>` blocks to what [`Grammar`] allows, one generation's
-/// worth. Outside a block nothing changes.
+/// worth. Outside a block nothing changes, but where the vocabulary has no tokens for the tags and
+/// the model spells them out (minimal-llm's), a token can't end the opening tag and go on as no
+/// call does.
 pub struct Constraint<'a> {
     g: &'a Grammar,
     t: &'a TokenTable,
     state: Option<St>,
+    /// The end of the text outside a call, where a spelled out tag may have begun.
+    tail: Vec<u8>,
     /// The tokens allowed in each state seen, as a bit per token.
     allowed: HashMap<St, Vec<u64>>,
 }
@@ -1046,13 +1065,37 @@ impl<'a> Constraint<'a> {
             g,
             t,
             state: None,
+            tail: Vec::new(),
             allowed: HashMap::new(),
         }
     }
 
+    /// Whether this vocabulary's calls have their tags spelled out as text.
+    fn spelled(&self) -> bool {
+        !self.t.has_call_tokens() && self.g.qwen4.is_none()
+    }
+
+    fn step(&self, s: St, b: u8) -> Option<St> {
+        if !self.spelled() {
+            return self.g.step(s, b);
+        }
+        let pos = match s {
+            St::Out => return Some(St::Out),
+            St::End | St::EndNl if b == b'<' => 0,
+            St::Closing { pos } => pos as usize,
+            _ => return self.g.step(s, b),
+        };
+        let tag = CALL_CLOSE.as_bytes();
+        (tag[pos] == b).then_some(if pos + 1 == tag.len() {
+            St::Out
+        } else {
+            St::Closing { pos: pos as u8 + 1 }
+        })
+    }
+
     fn walk(&self, mut s: St, bytes: &[u8]) -> Option<St> {
         for &b in bytes {
-            s = self.g.step(s, b)?;
+            s = self.step(s, b)?;
         }
         Some(s)
     }
@@ -1062,7 +1105,7 @@ impl<'a> Constraint<'a> {
             bits[id as usize / 64] |= 1 << (id % 64);
         }
         let mut bits = vec![0u64; self.t.in_string.len()];
-        let first: Vec<bool> = (0..=255u8).map(|b| self.g.step(s, b).is_some()).collect();
+        let first: Vec<bool> = (0..=255u8).map(|b| self.step(s, b).is_some()).collect();
         let ok = |id: &u32| {
             let b = &self.t.bytes[*id as usize];
             first[b[0] as usize] && self.walk(s, b).is_some()
@@ -1102,7 +1145,7 @@ impl<'a> Constraint<'a> {
 
     /// The one byte the grammar allows in `s`, if there is only one.
     fn only_byte(&self, s: St) -> Option<u8> {
-        let mut ok = (0..=255u8).filter(|&b| self.g.step(s, b).is_some());
+        let mut ok = (0..=255u8).filter(|&b| self.step(s, b).is_some());
         let b = ok.next()?;
         ok.next().is_none().then_some(b)
     }
@@ -1122,7 +1165,7 @@ impl<'a> Constraint<'a> {
         }
         loop {
             let b = match s {
-                St::EndNl => break,
+                St::EndNl if !self.spelled() => break,
                 St::Start | St::End => b'\n',
                 St::Lit { lit, pos, .. } if LITS[lit as usize][pos as usize] == 0 => b' ',
                 _ => match self.only_byte(s) {
@@ -1130,7 +1173,7 @@ impl<'a> Constraint<'a> {
                     None => break,
                 },
             };
-            s = self.g.step(s, b).expect("a forced byte is allowed");
+            s = self.step(s, b).expect("a forced byte is allowed");
             out.push(b);
         }
         // Stop short of a character the model still has a choice inside.
@@ -1177,6 +1220,7 @@ impl<'a> Constraint<'a> {
     /// Takes up where `other` is (another model's constraint for the same request).
     pub fn follow(&mut self, other: &Constraint) {
         self.state = other.state;
+        self.tail.clone_from(&other.tail);
     }
 
     /// Whether a call is being written.
@@ -1184,9 +1228,37 @@ impl<'a> Constraint<'a> {
         self.state.is_some()
     }
 
+    /// Where a call that `b` opens is after it, `b` following the text so far and ending a
+    /// spelled out `<tool_call>`: `None` if it ends none, `Some(None)` if no call goes on so.
+    fn opened(&self, b: &[u8]) -> Option<Option<St>> {
+        let text = [&self.tail, b].concat();
+        let tag = CALL_OPEN.as_bytes();
+        let at = text.windows(tag.len()).position(|w| w == tag)?;
+        Some(self.walk(self.g.start(), &text[at + tag.len()..]))
+    }
+
+    /// Outside a call: rejects the tokens that end a spelled out `<tool_call>` and go on as no
+    /// call does.
+    fn mask_opening(&self, logits: &mut [f32]) {
+        let tag = CALL_OPEN.as_bytes();
+        let begun = (1..tag.len()).rfind(|&n| self.tail.ends_with(&tag[..n]));
+        let Some(n) = begun.filter(|_| self.spelled()) else {
+            return;
+        };
+        for &id in &self.t.by_first[tag[n] as usize] {
+            if self.opened(&self.t.bytes[id as usize]) == Some(None)
+                && let Some(l) = logits.get_mut(id as usize)
+            {
+                *l = f32::NEG_INFINITY;
+            }
+        }
+    }
+
     /// Sets every token the grammar rejects to -inf, inside a call.
     pub fn mask(&mut self, logits: &mut [f32]) {
-        let Some(s) = self.state else { return };
+        let Some(s) = self.state else {
+            return self.mask_opening(logits);
+        };
         if !self.allowed.contains_key(&s) {
             let bits = self.compute(s);
             self.allowed.insert(s, bits);
@@ -1206,6 +1278,9 @@ impl<'a> Constraint<'a> {
 
     /// Moves past the token chosen.
     pub fn advance(&mut self, id: u32) {
+        if self.spelled() {
+            return self.advance_spelled(id);
+        }
         self.state = match self.state {
             None => (Some(id) == self.t.open).then(|| self.g.start()),
             Some(s) if Some(id) == self.t.close && !s.takes_tags() => None,
@@ -1215,6 +1290,21 @@ impl<'a> Constraint<'a> {
                 b => self.walk(s, b),
             },
         };
+    }
+
+    fn advance_spelled(&mut self, id: u32) {
+        let b = self.t.bytes_of(id);
+        self.state = match self.state {
+            None => self.opened(b).flatten(),
+            Some(_) if b.is_empty() => None,
+            Some(s) => self.walk(s, b).filter(|&s| s != St::Out),
+        };
+        self.tail.extend_from_slice(b);
+        let old = self.tail.len().saturating_sub(CALL_OPEN.len() - 1);
+        self.tail.drain(..old);
+        if self.in_call() {
+            self.tail.clear();
+        }
     }
 }
 
@@ -1285,7 +1375,7 @@ mod tests {
             ),
             (
                 "/0/function/parameters/properties/value",
-                json!({"type": "boolean"}),
+                json!({"type": "array"}),
             ),
             (
                 "/0/function/parameters/properties/value",
@@ -1733,6 +1823,7 @@ mod tests {
             match p.kind {
                 Kind::Number => assert!(a.is_number(), "{text}"),
                 Kind::Integer => assert!(a.is_i64() || a.is_u64(), "{text}"),
+                Kind::Boolean => assert!(a.is_boolean(), "{text}"),
                 Kind::String => {
                     let a = a.as_str().unwrap_or_else(|| panic!("{text}"));
                     if let Some(values) = &p.values {
@@ -1824,6 +1915,132 @@ mod tests {
             "{allowed:?}"
         );
         assert!(!allowed.is_empty());
+    }
+
+    #[test]
+    fn a_boolean_is_true_or_false_unquoted() {
+        let tools = parse_tools(&json!([{"type": "function", "function": {
+            "name": "list", "parameters": {"type": "object",
+                "properties": {"all": {"type": "boolean"}}, "required": ["all"],
+                "additionalProperties": false}
+        }}]))
+        .unwrap();
+        assert!(tools[0].to_json().contains(r#""all": {"type": "boolean"}"#));
+        let g = Grammar::new(&tools);
+        let ok = |v: &str| {
+            accepts(
+                &g,
+                &format!(r#"{{"name": "list", "arguments": {{"all": {v}}}}}"#),
+            )
+        };
+        assert!(ok("true") && ok("false"));
+        for v in ["\"true\"", "True", "1", "null", "tru"] {
+            assert!(!ok(v), "{v}");
+        }
+        assert_eq!(spark_value("true", Some(Kind::Boolean)), json!(true));
+        assert_eq!(spark_value("yes", Some(Kind::Boolean)), json!("yes"));
+    }
+
+    /// A vocabulary that writes the call's tags as text, with tokens that run across their ends.
+    fn spelled() -> Vec<Vec<u8>> {
+        let (mut bytes, ..) = vocab();
+        for t in [
+            "<tool",
+            "_call",
+            ">\n",
+            ">{\"",
+            ">oops",
+            "}}\n</",
+            "call>\n",
+            "</tool_call>",
+        ] {
+            bytes.push(t.into());
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_spelled_out_tag_starts_and_ends_the_constraint() {
+        let g = Grammar::new(&tools2());
+        let bytes = spelled();
+        let t = TokenTable::from_bytes(bytes.clone(), None, None);
+        let id = |s: &str| bytes.iter().position(|b| b == s.as_bytes()).unwrap();
+        let mut c = Constraint::new(&g, &t);
+        feed(&mut c, "Sawa. <tool_call");
+        assert!(!c.in_call());
+        // Any token may follow but one that ends the tag and goes on as no call does.
+        let mut l = vec![1.0f32; bytes.len()];
+        c.mask(&mut l);
+        let masked: Vec<usize> = (0..l.len()).filter(|&i| !l[i].is_finite()).collect();
+        assert_eq!(masked, [id(">oops")]);
+        c.advance(id(">{\"") as u32);
+        assert!(c.in_call());
+        assert_eq!(c.forced().0, b"name\": \"");
+        // An unknown name can't be written.
+        feed(&mut c, "name\": \"");
+        let mut l = vec![1.0f32; bytes.len()];
+        c.mask(&mut l);
+        assert!(!l[b'z' as usize].is_finite() && l[b'g' as usize].is_finite());
+        feed(&mut c, "go_back\", \"arguments\": {}");
+        // The end is forced but for its last token, and what follows is free again.
+        let ids = c.jump(|s| greedy(&bytes, s), usize::MAX);
+        assert!(!ids.is_empty() && c.in_call());
+        let mut rest = c.forced().0;
+        while c.in_call() {
+            c.advance(rest.remove(0) as u32);
+        }
+        assert!(rest.is_empty());
+        feed(&mut c, "\n<tool_call>");
+        assert!(c.in_call(), "a second call is held too");
+    }
+
+    #[test]
+    fn random_spelled_out_calls_always_fit_the_tools() {
+        let tools = tools2();
+        let g = Grammar::new(&tools);
+        let bytes = spelled();
+        let t = TokenTable::from_bytes(bytes.clone(), None, None);
+        let (mut seed, mut closed) = (1u64, 0);
+        for round in 0..400 {
+            let mut c = Constraint::new(&g, &t);
+            feed(&mut c, "<tool_call>");
+            let mut out = b"<tool_call>".to_vec();
+            for _ in 0..300 {
+                let mut l = vec![0.0f32; bytes.len()];
+                c.mask(&mut l);
+                // Whole characters only: a lone byte of one isn't text.
+                let ok: Vec<usize> = (0..l.len())
+                    .filter(|&i| l[i].is_finite() && bytes[i].is_ascii())
+                    .collect();
+                assert!(
+                    !ok.is_empty(),
+                    "dead end: {}",
+                    String::from_utf8_lossy(&out)
+                );
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let pick = ok[(seed >> 33) as usize % ok.len()];
+                out.extend(&bytes[pick]);
+                c.advance(pick as u32);
+                if c.in_call() && round % 2 == 0 {
+                    for id in c.jump(|s| greedy(&bytes, s), usize::MAX) {
+                        out.extend(&bytes[id as usize]);
+                    }
+                }
+                if !c.in_call() {
+                    break;
+                }
+            }
+            if !c.in_call() {
+                let text = String::from_utf8(out).unwrap();
+                let body = text.strip_prefix(CALL_OPEN).unwrap();
+                // The last one: a string value may hold the tag too.
+                check_call(&tools, body.rsplit_once(CALL_CLOSE).unwrap().0);
+                closed += 1;
+            }
+        }
+        assert!(closed > 100, "only {closed} calls closed");
     }
 
     #[test]

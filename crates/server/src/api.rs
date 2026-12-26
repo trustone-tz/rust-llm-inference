@@ -8,8 +8,8 @@ use crate::store::{Feedback, Rating, Store, Usage, User};
 use crate::tool_stream::{Delta, ToolStream};
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
 use rli_models::{
-    Engine, Finish, GenOutput, GenParams, Message, PastCall, RenderOpts, Routing, SamplerConfig,
-    Session,
+    ChatTemplate, Engine, Finish, GenOutput, GenParams, Message, PastCall, RenderOpts, Routing,
+    SamplerConfig, Session,
 };
 use serde_json::{Value, json};
 use std::io::Write;
@@ -328,7 +328,7 @@ pub fn parse_tool_request(req: &Value, engine: &Engine) -> Result<Option<Vec<Too
     if engine.chat_defaults.tools.is_none() {
         return Err("this model's chat template has no tool-call format".into());
     }
-    // Qwen4's format takes any schema and replays calls and their results; the others neither.
+    // Qwen4's format takes any schema; it and minimal-llm's replay calls and their results.
     let agent = engine.chat_defaults.tools == Some(ToolFormat::Qwen4);
     let tools = if agent {
         tools::parse_any_tools(v)?
@@ -349,7 +349,8 @@ pub fn parse_tool_request(req: &Value, engine: &Engine) -> Result<Option<Vec<Too
         Some(_) => return Err("`parallel_tool_calls` must be a boolean".into()),
     }
     let msgs = req.get("messages").and_then(Value::as_array);
-    if !agent
+    let replays = agent || engine.template == ChatTemplate::Hybrid;
+    if !replays
         && msgs.is_some_and(|m| {
             m.iter().any(|m| {
                 m.get("role").and_then(Value::as_str) == Some("tool")
@@ -1292,6 +1293,26 @@ mod tests {
             prefill_secs: 0.0,
             decode_secs: 0.0,
         }
+    }
+
+    #[test]
+    fn tool_results_are_taken_where_the_format_replays_them() {
+        let mut engine = app().engine;
+        engine.chat_defaults.tools = Some(ToolFormat::Hermes);
+        let req = json!({
+            "messages": [
+                {"role": "user", "content": "What is the date?"},
+                {"role": "assistant", "content": null, "tool_calls": [{"id": "c1", "type": "function",
+                    "function": {"name": "get_date", "arguments": "{}"}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "2026-12-26"},
+            ],
+            "tools": [{"type": "function", "function": {"name": "get_date", "parameters":
+                {"type": "object", "properties": {}, "required": [], "additionalProperties": false}}}],
+        });
+        engine.template = ChatTemplate::ChatMl;
+        assert!(parse_tool_request(&req, &engine).is_err());
+        engine.template = ChatTemplate::Hybrid;
+        assert_eq!(parse_tool_request(&req, &engine).unwrap().unwrap().len(), 1);
     }
 
     #[test]

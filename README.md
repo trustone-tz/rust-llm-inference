@@ -119,7 +119,7 @@ Build it yourself with `docker build -t rli-server .`, or for both architectures
 
 On models whose chat template has Qwen's tool format (Qwen2.5, Qwen3), `/v1/chat/completions`
 takes OpenAI `tools` and returns `tool_calls`. Function parameters are limited to an object of
-required strings (each optionally an `enum`), numbers and integers; anything else and
+required strings (each optionally an `enum`), numbers, integers and booleans; anything else and
 `tool_choice` other than `"auto"` or `"none"` are rejected with a 400. With `stream`, calls arrive as OpenAI's `delta.tool_calls`
 once each block closes, and Qwen3 reasoning as `delta.reasoning_content`. While the model writes a call, its
 sampling is constrained so the call can only name a listed function, give each of its keys once,
@@ -127,7 +127,8 @@ pick enum values from their lists and write numbers as JSON numbers (an integer 
 an exponent at most 2). Qwen3 answers tools requests without thinking first.
 Spark X2.5/X2.6 templates take tools too, in their own call format
 (`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`), but without that
-constraint: there is no grammar for it.
+constraint: there is no grammar for it. Novaki (`minigpt-hybrid`) uses Qwen's format, with the same
+limits and constraint, and also takes messages with `tool_calls` and `tool` results.
 
 Qwen4 takes what coding agents send: parameters of any JSON schema, and messages with
 `tool_calls`, `reasoning_content` and `tool` results. Its calls are constrained to the listed
