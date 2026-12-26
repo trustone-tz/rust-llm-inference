@@ -5,9 +5,9 @@ and news search (Settings, "Let the model use tools"), run the calls it makes an
 results. The server and page work; the model rarely calls anything. This says what it needs to learn
 and how to measure it.
 
-## Where it stands (2026-12-26, novaki-sw2, Q8_0)
+## Where it stands (2026-12-26, novaki-p5r6g on UAT and novaki-sw2, Q8_0)
 
-`python3 scripts/novaki_tools_eval.py <server url>` asks 40 short questions:
+`python3 scripts/novaki_tools_eval.py <server url>` asks 40 short questions. Both models score the same:
 
 | | English | Swahili | Goal |
 |---|---:|---:|---:|
@@ -17,8 +17,12 @@ and how to measure it.
 | 4. No tool when none is needed | 8/8 | 8/8 | 7/8 each |
 
 Row 4 means nothing while row 1 is 0: a model that never calls passes it. Row 3 counts a reply that
-holds the answer, and several of the Swahili ones are in English. novaki-p5 and novaki-p5r6 called no
-tool either, on 12 questions much like these.
+holds the answer: of novaki-p5r6g's 8 in Swahili, 6 are in English and one of those is about something else.
+novaki-p5 and novaki-p5r6 called no tool either, on 12 questions much like these.
+
+Asked in the long form ("I need an accurate figure for my report. Please call the appropriate function
+to calculate 248 times 36 and provide me with the result."), novaki-p5r6g called the calculator in the
+chat page on UAT and gave the right answer.
 
 ## Why
 
