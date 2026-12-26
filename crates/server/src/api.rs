@@ -300,7 +300,7 @@ fn boolean(req: &Value, k: &str) -> Result<bool, String> {
 
 /// The temperature of a request that doesn't give one, as the chat page's. OpenAI's is 1, where a
 /// small model wanders.
-const TEMPERATURE: f64 = 0.7;
+const TEMPERATURE: f64 = 0.3;
 
 /// Sampling parameters: `TEMPERATURE`, OpenAI's other defaults (top_p 1), and the server's repetition
 /// penalty, `penalty`. `top_k`, `repeat_penalty` and `seed` are accepted as extensions.
@@ -1295,7 +1295,7 @@ mod tests {
                 p.sampler.top_k,
                 p.sampler.seed
             ),
-            (0.7, 1.0, 0, 3)
+            (0.3, 1.0, 0, 3)
         );
         assert!(gen_params(&json!({"temperature": 5}), 10, 1.0).is_err());
     }

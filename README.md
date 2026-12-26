@@ -237,7 +237,7 @@ curl -s localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -
 JSON
 ```
 
-A request without a `temperature` gets 0.7 (OpenAI's default is 1).
+A request without a `temperature` gets 0.3 (OpenAI's default is 1).
 
 With Qwen3-8B Q4_K_M this returns two calls, `fill_field` with `full_name` = `Asha Juma` and with
 `amount` = `500000` (`finish_reason: "tool_calls"`). On an M4 Mac the request takes 2.3 s on

@@ -14,7 +14,7 @@ usage: rli -m <model.gguf> [options]
   -s, --system <text>       system message for chat
   -n, --max-tokens <n>      tokens to generate per reply (default 256)
   -c, --ctx <n>             context size (default 4096, capped at the model's)
-      --temp <f>            temperature, 0 = greedy (default 0.7)
+      --temp <f>            temperature, 0 = greedy (default 0.3)
       --top-k <n>           (default 40, 0 = off)
       --top-p <f>           (default 0.95)
       --repeat-penalty <f>  (default 1.1, 1 = off)

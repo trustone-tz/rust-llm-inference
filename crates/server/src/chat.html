@@ -408,7 +408,7 @@
     </label>
     <label>Temperature
       <input id="temperature" type="number" min="0" max="2" step="0.1">
-      <small>0 to 2; 0 always picks the likeliest token. Empty restores 0.7.</small>
+      <small>0 to 2; 0 always picks the likeliest token. Empty restores 0.3.</small>
     </label>
     <label>Top p
       <input id="top-p" type="number" min="0" max="1" step="0.05">
@@ -591,7 +591,7 @@ function noticeButton(label, onClick) {
 }
 
 // Settings: this viewer's preferences, so a blocked or empty store just means the defaults.
-const DEFAULTS = { theme: "system", system: "", temperature: "0.7", "top-p": "0.9", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
+const DEFAULTS = { theme: "system", system: "", temperature: "0.3", "top-p": "0.9", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
 const FLAGS = { "raw-output": false, details: false, search: true, tools: false };
 const STORE_KEY = "rli-chat-settings";
 
@@ -600,6 +600,9 @@ function loadSettings() {
   try {
     saved = JSON.parse(localStorage.getItem(STORE_KEY)) ?? {};
   } catch { /* unavailable or corrupt: use the defaults */ }
+  // Before 2026-12-26 every setting was saved whenever one changed, so 0.7, the default then, is
+  // seldom a choice.
+  if (!saved.changed && saved.temperature === "0.7") delete saved.temperature;
   for (const [id, value] of Object.entries(DEFAULTS)) $(id).value = saved[id] ?? value;
   // "raw" is what the raw-output switch was saved as when it sat in the header.
   $("raw-output").checked = saved["raw-output"] ?? saved.raw === true;
@@ -616,8 +619,9 @@ function applyTheme() {
 }
 
 function saveSettings() {
-  const values = {};
-  for (const id of Object.keys(DEFAULTS)) values[id] = $(id).value;
+  // Only what differs from the defaults, so that a new default reaches those who left it alone.
+  const values = { changed: true };
+  for (const [id, value] of Object.entries(DEFAULTS)) if ($(id).value !== value) values[id] = $(id).value;
   for (const id of Object.keys(FLAGS)) values[id] = $(id).checked;
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(values));
