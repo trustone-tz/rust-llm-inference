@@ -6,6 +6,7 @@ use crate::http::{self, Request};
 use crate::search::{self, Search};
 use crate::store::{Feedback, Rating, Store, Usage, User};
 use crate::tool_stream::{Delta, ToolStream};
+use crate::weather::Weather;
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
 use rli_models::{
     ChatTemplate, Engine, Finish, GenOutput, GenParams, Message, PastCall, RenderOpts, Routing,
@@ -35,6 +36,8 @@ pub struct App {
     /// `--search`: search for the user's last message before each chat reply, unless the request says
     /// `"search": false`. Off with `--news-tool`, where only the model's own calls search.
     pub search_first: bool,
+    /// `--weather-tool`, for `/v1/weather`.
+    pub weather: Option<Weather>,
     /// Who may read every user's feedback at `/admin`: email addresses in lower case, compared
     /// with a verified Google sign-in's. Empty turns the page off.
     pub admins: Vec<String>,
@@ -604,7 +607,8 @@ pub fn handle(
         ("GET", "/auth/config") => {
             let id = app.auth.google.as_ref().map(|(id, _)| id);
             let body = json!({"google_client_id": id, "api_key": app.auth.api_key.is_some(),
-                "history": app.store.is_some(), "search": app.search_first, "news": app.search.is_some()});
+                "history": app.store.is_some(), "search": app.search_first, "news": app.search.is_some(),
+                "weather": app.weather.is_some()});
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
         ("GET", "/v1/models") => {
@@ -628,6 +632,7 @@ pub fn handle(
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
         ("POST", "/v1/news") => news(app, &req.body, w),
+        ("POST", "/v1/weather") => weather(app, &req.body, w),
         ("POST", "/v1/chat/completions") => complete(app, &user, &req.body, true, w, gone),
         ("POST", "/v1/completions") => complete(app, &user, &req.body, false, w, gone),
         ("GET", "/admin") if app.reports() => {
@@ -665,6 +670,7 @@ pub fn handle(
             | "/auth/config"
             | "/v1/models"
             | "/v1/news"
+            | "/v1/weather"
             | "/v1/chat/completions"
             | "/v1/completions",
         ) => http::respond(w, 405, json_ct, &error_body("method not allowed")),
@@ -1025,6 +1031,31 @@ fn news(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
             http::respond(w, 200, "application/json", body.as_bytes())
         }
         Err(_) => respond(w, 502, "the news search failed; try again"),
+    }
+}
+
+/// `/v1/weather`: the weather in `city`, or in the server's default town without one, for the chat
+/// page's `get_weather` tool (`--weather-tool`).
+fn weather(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
+    let respond =
+        |w: &mut _, status, msg| http::respond(w, status, "application/json", &error_body(msg));
+    let Some(weather) = &app.weather else {
+        return respond(w, 404, "the weather is off on this server");
+    };
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let start = Instant::now();
+    let found = weather.find(body["city"].as_str());
+    // As for the news, never the town. An error can hold the address asked for, so not that either.
+    let ms = start.elapsed().as_millis();
+    let line = match &found {
+        Ok(f) => json!({"severity": "INFO", "message": "weather", "found": f.is_some(), "ms": ms}),
+        Err(_) => json!({"severity": "WARNING", "message": "weather failed", "ms": ms}),
+    };
+    let _ = writeln!(std::io::stderr(), "{line}");
+    match found {
+        Ok(Some(v)) => http::respond(w, 200, "application/json", v.to_string().as_bytes()),
+        Ok(None) => respond(w, 404, "no such town was found"),
+        Err(_) => respond(w, 502, "the weather could not be read; try again"),
     }
 }
 
@@ -1567,6 +1598,7 @@ mod tests {
             repeat_penalty: 1.0,
             search: None,
             search_first: false,
+            weather: None,
             admins: Vec::new(),
         }
     }
@@ -1661,7 +1693,7 @@ mod tests {
         let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(
             body,
-            json!({"google_client_id": "cid", "api_key": false, "history": false, "search": false, "news": false})
+            json!({"google_client_id": "cid", "api_key": false, "history": false, "search": false, "news": false, "weather": false})
         );
     }
 

@@ -1058,6 +1058,52 @@ fn news_tool_never_searches_for_a_message_only_when_asked() {
 
 #[cfg(feature = "search")]
 #[test]
+fn weather_tool_answers_for_a_town_and_without_one_for_the_default() {
+    // One answer for both questions the server asks: where the town is, and its forecast.
+    let (url, requests) = serve_feed(
+        r#"{"results": [{"name": "Dodoma", "country": "Tanzania", "latitude": -6.17, "longitude": 35.74}],
+        "current": {"temperature_2m": 20.9, "weather_code": 3},
+        "daily": {"temperature_2m_min": [19.6, 19.7], "temperature_2m_max": [29.3, 27.2],
+        "precipitation_probability_max": [95, 90]}}"#,
+    );
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../models/tests/fixtures/tiny_mixtral.gguf"
+    );
+    let srv = start_args(
+        model,
+        256,
+        &[
+            "--weather-tool",
+            "--weather-city",
+            "Moshi",
+            "--weather-url",
+            &url,
+        ],
+    );
+    let ask = |body: Value| request(&srv.addr, "POST", "/v1/weather", Some(&body));
+    let (st, body) = ask(json!({"city": "Dodoma"}));
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((&v["city"], &v["now"]), (&json!("Dodoma"), &json!(21)));
+    assert!(requests.recv().unwrap().contains("name=Dodoma"));
+    assert!(requests.recv().unwrap().contains("latitude=-6.17"));
+    assert_eq!(ask(json!({})).0, 200);
+    assert!(requests.recv().unwrap().contains("name=Moshi"));
+
+    let (nowhere, _) = serve_feed("{}");
+    let srv = start_args(model, 256, &["--weather-tool", "--weather-url", &nowhere]);
+    let (st, body) = request(
+        &srv.addr,
+        "POST",
+        "/v1/weather",
+        Some(&json!({"city": "Xyz"})),
+    );
+    assert_eq!(st, 404, "{body}");
+}
+
+#[cfg(feature = "search")]
+#[test]
 fn a_search_that_fails_once_is_tried_again() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/rss", listener.local_addr().unwrap());

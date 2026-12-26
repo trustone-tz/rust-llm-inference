@@ -148,6 +148,12 @@ Conversations in the format below, with the page's three tools and others mixed 
 5. **Short code tasks with a rule of their own** (a discount from some quantity, a fee by band), with one or two
    examples in the request, in both languages. Keep only answers whose code passes when it is run, on
    the examples and on the rule's edges.
+6. **The weather**: `get_weather` with the town the question names, and with no arguments where it names none.
+   Without that tool among those offered, the reply says that it can't check the weather. Asked "Whats weather
+   today", Novaki makes up a temperature (seen 2026-12-26).
+7. **A new question after a repeated reply**: chats where the same reply stands twice before the question, and the
+   answer goes to the question. Novaki copied such a reply, "Jua ni 100,00 fahrenheit", when asked about the
+   weather (UAT, 2026-12-26; the older model does so too). The page now sends only the last of such exchanges.
 
 A first try could be 6,000 to 10,000 conversations, with about one in four of kind 4. These numbers
 are a guess, not a measurement. Results can be computed by code, so every reply can be checked.
@@ -174,12 +180,14 @@ For each function call return a json object ... </tool_call><|end_of_turn|>
 
 The results the page sends: `{"result": 22}`; `{"date": "Saturday, 26 December 2026", "time": "14:35",
 "tarehe": "Jumamosi, 26 Desemba 2026", "saa": "saa nane na dakika thelathini na tano mchana"}`;
-`{"headlines": ["title, outlet, date", ...]}`; or `{"error": "..."}` from any of them. Expressions should
+`{"headlines": ["title, outlet, date", ...]}`; `{"weather": "Dodoma, Tanzania: now 21°C, cloudy. Today 20 to 29°C,
+chance of rain 95%. Tomorrow 20 to 27°C, chance of rain 90%.", "hali_ya_hewa": "Dodoma, Tanzania: sasa nyuzi 21,
+mawingu. Leo nyuzi 20 hadi 29, uwezekano wa mvua 95%. Kesho nyuzi 20 hadi 27, uwezekano wa mvua 90%."}`; or `{"error": "..."}` from any of them. Expressions should
 use `*` and `/` rather than LaTeX's `\times`, which isn't valid inside a JSON string.
 
 ## Measuring a round
 
-Run the script against the round's GGUF on `rli-server`, and keep its 40 questions, and close
+Run the script against the round's GGUF on `rli-server`, and keep its 50 questions, and close
 rewordings, out of the training data. One question moves a row by 8 to 13 points, so read small changes
 as noise. Keep the coding prompts out too: `add`, `is_even`, `reverse_string`, `largest`, `factorial`, `count_vowels`,
 `is_palindrome`, `fizzbuzz`, `is_prime`, `word_count`, `jumla(orodha)`, `average` of an empty list, and

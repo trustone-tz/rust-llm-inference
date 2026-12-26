@@ -9,6 +9,7 @@ mod pg;
 mod search;
 mod store;
 mod tool_stream;
+mod weather;
 
 use api::{App, Auth, IdTokenCheck, Sessions};
 use rli_models::Engine;
@@ -31,7 +32,7 @@ usage: rli-server migrate
                   [--expert-cache-gb N] [--repeat-penalty 1.0] [--stop-loops]
                   [--sessions 1] [--preload]
                   [--search | --news-tool] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
-                  [--search-days 7]
+                  [--search-days 7] [--weather-tool] [--weather-city \"Dar es Salaam\"]
 
 --gpu-layers defaults to all layers when built with a GPU backend; 0 = CPU only.
 --expert-cache-gb is the memory for the experts of an MoE model larger than the GPU's memory
@@ -71,6 +72,8 @@ with --features search). Every question then goes to Google. A request with `\"s
 skips it; a request with tools never searches. Replies carry the headlines in a `sources` field.
 --news-tool searches only when the model asks: the chat page offers it news search as a tool where
 the reader has let it use tools, and Google gets the model's search words, never a message by itself.
+--weather-tool offers the model the weather the same way (needs --features search): Open-Meteo gets the
+town's name, --weather-city where a question names none. Its free API is for non-commercial use.
 --search-lang and --search-country choose the Google News edition (Google's hl and gl; sw for
 Swahili), --search-results how many headlines go in, --search-days how recent they must be.
 
@@ -123,6 +126,9 @@ struct Args {
     repeat_penalty: f32,
     search: bool,
     news_tool: bool,
+    weather_tool: bool,
+    weather_city: String,
+    weather_urls: [String; 2],
     search_url: String,
     search_lang: String,
     search_country: String,
@@ -153,6 +159,9 @@ fn parse_args() -> Result<Args, String> {
         repeat_penalty: 1.0,
         search: false,
         news_tool: false,
+        weather_tool: false,
+        weather_city: "Dar es Salaam".into(),
+        weather_urls: weather::OPEN_METEO.map(String::from),
         search_url: search::GOOGLE_NEWS.into(),
         search_lang: "en-TZ".into(),
         search_country: "TZ".into(),
@@ -215,6 +224,13 @@ fn parse_args() -> Result<Args, String> {
             }
             "--search" => a.search = true,
             "--news-tool" => a.news_tool = true,
+            "--weather-tool" => a.weather_tool = true,
+            "--weather-city" => a.weather_city = val()?,
+            // As --search-url: one address for both questions.
+            "--weather-url" => {
+                let url = val()?;
+                a.weather_urls = [url.clone(), url]
+            }
             // Not in the usage: for the tests, which serve a feed of their own.
             "--search-url" => a.search_url = val()?,
             "--search-lang" => a.search_lang = val()?,
@@ -365,6 +381,10 @@ fn run(a: Args) -> Result<(), String> {
             )
         })
         .transpose()?;
+    let weather = a
+        .weather_tool
+        .then(|| weather::Weather::new(a.weather_urls.clone(), a.weather_city.clone()))
+        .transpose()?;
     let mut engine = Engine::load(&a.model).map_err(|e| format!("{}: {e}", a.model))?;
     if let Some(w) =
         rli_models::backend::attach_default(&mut engine.model, a.gpu_layers, a.expert_cache_gb)
@@ -443,6 +463,7 @@ fn run(a: Args) -> Result<(), String> {
         repeat_penalty: a.repeat_penalty,
         search,
         search_first: a.search,
+        weather,
         admins: env("RLI_ADMIN_EMAILS").map_or_else(Vec::new, |l| api::admins(&l)),
     });
     if !app.admins.is_empty() && (app.store.is_none() || app.auth.google.is_none()) {

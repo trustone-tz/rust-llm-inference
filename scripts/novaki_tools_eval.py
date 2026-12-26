@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Scores how a model on rli-server uses the chat page's tools: 40 short questions, half in Swahili.
+"""Scores how a model on rli-server uses the chat page's tools: 50 short questions, half in Swahili.
 
 usage: python3 scripts/novaki_tools_eval.py http://127.0.0.1:8080 [--examples] [--fresh] [--no-news]
+       [--no-weather]
 (RLI_API_KEY if the server has one). --examples decides on the call as the chat page does for Novaki, with
 its rules and examples first; --chat asks after an ordinary exchange; --fresh asks 24 other
-questions; --no-news doesn't offer news search, as a server without it.
+questions; --no-news and --no-weather don't offer those tools, as a server without them.
 
 For each question that needs a tool: is the right one called, with the right arguments, and, given
 the right call and its result whatever the model did, does the reply use it. For the rest: is no
@@ -20,17 +21,21 @@ import urllib.request
 from pathlib import Path
 
 # As crates/server/src/chat.html's toolList() gives them.
-def tool(name: str, description: str, properties: dict) -> dict:
+def tool(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
     return {"type": "function", "function": {"name": name, "description": description, "parameters": {
-        "type": "object", "properties": properties, "required": list(properties), "additionalProperties": False}}}
+        "type": "object", "properties": properties, "required": list(properties) if required is None else required, "additionalProperties": False}}}
 
 TOOLS = [
     tool("calculator", "Work out an arithmetic expression: numbers with + - * / % and brackets.", {"expression": {"type": "string"}}),
     tool("get_date", "Get today's date, the day of the week and the time.", {}),
     tool("search_news", "Search recent news for a query.", {"query": {"type": "string"}}),
+    tool("get_weather", "Get the weather in a town now, today and tomorrow.", {"city": {"type": "string"}}, []),
 ]
 DATE = {"date": "Saturday, 26 December 2026", "time": "14:35",
         "tarehe": "Jumamosi, 26 Desemba 2026", "saa": "saa nane na dakika thelathini na tano mchana"}
+WEATHER = {"weather": "%s, Tanzania: now 27°C, cloudy. Today 23 to 31°C, chance of rain 80%%. Tomorrow 22 to 30°C, chance of rain 40%%.",
+           "hali_ya_hewa": "%s, Tanzania: sasa nyuzi 27, mawingu. Leo nyuzi 23 hadi 31, uwezekano wa mvua 80%%. "
+                           "Kesho nyuzi 22 hadi 30, uwezekano wa mvua 40%%."}
 
 # language, question, tool, right argument (a number or words of the query), what the reply must hold
 CASES = [
@@ -74,6 +79,16 @@ CASES = [
     ("sw", "Kwa nini watu husoma habari?", None, None, None),
     ("en", "What is the capital city of Tanzania?", None, None, None),
     ("sw", "Mji mkuu wa Tanzania ni upi?", None, None, None),
+    ("en", "Whats weather today", "get_weather", "", "27|31|23"),
+    ("sw", "Hali ya hewa leo ikoje?", "get_weather", "", "27|31|23"),
+    ("en", "What is the weather in Arusha?", "get_weather", "arusha", "27|31|23"),
+    ("sw", "Hali ya hewa ya Mwanza leo ikoje?", "get_weather", "mwanza", "27|31|23"),
+    ("en", "Will it rain in Dodoma today?", "get_weather", "dodoma", "80|rain"),
+    ("sw", "Je, mvua itanyesha Tanga leo?", "get_weather", "tanga", "80|mvua"),
+    ("en", "How hot is it in Moshi now?", "get_weather", "moshi", "27"),
+    ("sw", "Joto la Morogoro sasa ni nyuzi ngapi?", "get_weather", "morogoro", "27"),
+    ("en", "Why does it rain?", None, None, None),
+    ("sw", "Mvua hutokeaje?", None, None, None),
 ]
 
 
@@ -153,6 +168,9 @@ def right_arguments(want: str, expected: object, arguments: str) -> bool:
     if want == "calculator":
         v = value(a["expression"])
         return v is not None and abs(v - expected) < 1e-6
+    if want == "get_weather":
+        city = a.get("city", "").lower()
+        return expected in city if expected else not city
     return want == "get_date" or re.search(expected, a["query"].lower()) is not None
 
 
@@ -161,13 +179,16 @@ def result(want: str, expected: object) -> tuple[dict, dict]:
         return {"expression": str(expected)}, {"result": expected}
     if want == "get_date":
         return {}, DATE
+    if want == "get_weather":
+        town = str(expected).capitalize()
+        return {"city": town} if town else {}, {k: v % (town or "Dar es Salaam") for k, v in WEATHER.items()}
     return {"query": "news"}, {"headlines": ["New stadium opens in Dodoma, Daily News, 25 Dec 2026"]}
 
 
 def main() -> None:
     url = sys.argv[1]
-    if "--no-news" in sys.argv:
-        del TOOLS[2]
+    off = {f"--no-{n}": t for n, t in (("news", "search_news"), ("weather", "get_weather"))}
+    TOOLS[:] = [t for t in TOOLS if t["function"]["name"] not in {off.get(a) for a in sys.argv}]
     names = {t["function"]["name"] for t in TOOLS} | {None}
     before, none = page_examples() if "--examples" in sys.argv else ([], None)
     chat = CHAT if "--chat" in sys.argv else []
