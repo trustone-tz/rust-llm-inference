@@ -4,10 +4,11 @@
 //! same with their own call syntax ([`ToolFormat::Spark`]), which has no grammar yet, and so do
 //! Qwen4's ([`ToolFormat::Qwen4`]), whose grammar is in `tools/qwen4.rs`.
 //!
-//! For the first two only a subset of JSON Schema is accepted: an object whose properties are all
-//! required, each a string (optionally limited to an enum), a number, an integer or a boolean.
+//! For the first two only a subset of JSON Schema is accepted: an object whose properties are each a
+//! string (optionally limited to an enum), a number, an integer or a boolean, required or not.
 //! Anything else is an error rather than ignored, so a client never believes a constraint holds that the server
-//! doesn't know about. Qwen4 takes any schema ([`parse_any_tools`]), as coding agents need: the
+//! doesn't know about. A function that isn't `strict` may also state bounds and the like ([`HINTS`]),
+//! which the model reads but isn't held to. Qwen4 takes any schema ([`parse_any_tools`]), as coding agents need: the
 //! model is held to the functions and parameters it names, and it says which type a value is read
 //! as, but values are free text.
 
@@ -24,8 +25,7 @@ pub struct Tool {
     pub name: String,
     pub description: Option<String>,
     pub strict: Option<bool>,
-    /// In the order of the schema's `required` list: that order survives JSON parsing, where an
-    /// object's keys don't.
+    /// Those of the schema's `required` list, in its order, then the optional ones.
     pub params: Vec<Param>,
     /// The definition as the client sent it, from [`parse_any_tools`]; `params` is empty then.
     pub raw: Option<Value>,
@@ -37,7 +37,24 @@ pub struct Param {
     pub kind: Kind,
     /// `Some` when the value must be one of these strings.
     pub values: Option<Vec<String>>,
+    pub required: bool,
+    /// The description and [`HINTS`], for the model to read.
+    pub notes: Map<String, Value>,
 }
+
+/// What a property of a function that isn't `strict` may say about its values though nothing checks
+/// it, as with OpenAI's API. Coding agents' tools do.
+const HINTS: [&str; 9] = [
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "default",
+];
 
 /// A parameter's JSON Schema type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,7 +165,7 @@ pub fn parse_tools(v: &Value) -> Result<Vec<Tool>, String> {
             Some(_) => return Err(format!("{what}.strict must be a boolean")),
         };
         let what_p = format!("{what}.parameters");
-        let params = parse_parameters(f.get("parameters"), &what_p)?;
+        let params = parse_parameters(f.get("parameters"), strict == Some(true), &what_p)?;
         tools.push(Tool {
             name,
             description: string_field(f, "description", &what)?,
@@ -194,7 +211,7 @@ pub fn parse_any_tools(v: &Value) -> Result<Vec<Tool>, String> {
     Ok(tools)
 }
 
-fn parse_parameters(v: Option<&Value>, what: &str) -> Result<Vec<Param>, String> {
+fn parse_parameters(v: Option<&Value>, strict: bool, what: &str) -> Result<Vec<Param>, String> {
     let p = object(v.ok_or(format!("{what} is required"))?, what)?;
     only_keys(
         p,
@@ -211,11 +228,14 @@ fn parse_parameters(v: Option<&Value>, what: &str) -> Result<Vec<Param>, String>
         p.get("properties").unwrap_or(&Value::Null),
         &format!("{what}.properties"),
     )?;
-    let required = p
-        .get("required")
-        .and_then(Value::as_array)
-        .ok_or(format!("{what}.required must be an array"))?;
-    let mut params: Vec<Param> = Vec::with_capacity(required.len());
+    let none = Vec::new();
+    let required = match p.get("required") {
+        None if !strict => &none,
+        r => r
+            .and_then(Value::as_array)
+            .ok_or(format!("{what}.required must be an array"))?,
+    };
+    let mut params: Vec<Param> = Vec::with_capacity(props.len());
     for r in required {
         let name = r
             .as_str()
@@ -227,27 +247,51 @@ fn parse_parameters(v: Option<&Value>, what: &str) -> Result<Vec<Param>, String>
         let prop = props
             .get(name)
             .ok_or(format!("{what} is required but not defined"))?;
-        let (kind, values) = parse_property(prop, &what)?;
-        params.push(Param {
-            name: name.to_owned(),
-            kind,
-            values,
-        });
+        params.push(parse_property(name, prop, true, strict, &what)?);
+    }
+    for (name, prop) in props {
+        if params.iter().any(|p| &p.name == name) {
+            continue;
+        }
+        if strict {
+            return Err(format!(
+                "{what}.required must list every property of a strict function; {name:?} is missing"
+            ));
+        }
+        let what = format!("{what}.properties.{name}");
+        params.push(parse_property(name, prop, false, strict, &what)?);
     }
     if params.len() > MAX_PARAMS {
         return Err(format!("{what}: at most {MAX_PARAMS} properties"));
     }
-    if let Some(k) = props.keys().find(|k| !params.iter().any(|p| &p.name == *k)) {
-        return Err(format!(
-            "{what}.required must list every property; {k:?} is missing"
-        ));
-    }
     Ok(params)
 }
 
-fn parse_property(v: &Value, what: &str) -> Result<(Kind, Option<Vec<String>>), String> {
+fn parse_property(
+    name: &str,
+    v: &Value,
+    required: bool,
+    strict: bool,
+    what: &str,
+) -> Result<Param, String> {
     let p = object(v, what)?;
-    only_keys(p, &["type", "enum"], what)?;
+    let mut known = vec!["type", "enum", "description"];
+    if !strict {
+        known.extend(HINTS);
+    }
+    only_keys(p, &known, what)?;
+    string_field(p, "description", what)?;
+    let param = |kind, values| Param {
+        name: name.to_owned(),
+        kind,
+        values,
+        required,
+        notes: p
+            .iter()
+            .filter(|(k, _)| !["type", "enum"].contains(&k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    };
     let kind = match p.get("type").and_then(Value::as_str) {
         Some("string") => Kind::String,
         Some("number") => Kind::Number,
@@ -260,7 +304,7 @@ fn parse_property(v: &Value, what: &str) -> Result<(Kind, Option<Vec<String>>), 
         }
     };
     let Some(e) = p.get("enum") else {
-        return Ok((kind, None));
+        return Ok(param(kind, None));
     };
     if kind != Kind::String {
         return Err(format!("{what}.enum is only for strings"));
@@ -277,7 +321,7 @@ fn parse_property(v: &Value, what: &str) -> Result<(Kind, Option<Vec<String>>), 
         }
         values.push(s.to_owned());
     }
-    Ok((kind, Some(values)))
+    Ok(param(kind, Some(values)))
 }
 
 /// A JSON string literal, escaped as Python's `json.dumps(ensure_ascii=False)` escapes it.
@@ -322,19 +366,19 @@ impl Tool {
         }
         format!(
             "{{\"type\": \"function\", \"function\": {}}}",
-            self.function_json(", ", ": ")
+            self.function_json(", ", ": ", to_spaced_json)
         )
     }
 
     /// The function object alone, compact, as Spark's template writes it:
     /// `tool.function | tojson(separators=(',', ':'))`.
     pub fn to_compact_json(&self) -> String {
-        self.function_json(",", ":")
+        self.function_json(",", ":", Value::to_string)
     }
 
     /// `{"name": ..., "description": ..., "parameters": ..., "strict": ...}` with `item` between
-    /// members and `key` after each key.
-    fn function_json(&self, item: &str, key: &str) -> String {
+    /// members and `key` after each key, as `json` writes a value.
+    fn function_json(&self, item: &str, key: &str, json: fn(&Value) -> String) -> String {
         let field = |k: &str, v: &str| format!("\"{k}\"{key}{v}");
         let mut f = vec![field("name", &json_str(&self.name))];
         if let Some(d) = &self.description {
@@ -349,10 +393,12 @@ impl Tool {
                     let v: Vec<String> = values.iter().map(|v| json_str(v)).collect();
                     s.push(field("enum", &format!("[{}]", v.join(item))));
                 }
+                s.extend(p.notes.iter().map(|(k, v)| field(k, &json(v))));
                 format!("{}{key}{{{}}}", json_str(&p.name), s.join(item))
             })
             .collect();
-        let required: Vec<String> = self.params.iter().map(|p| json_str(&p.name)).collect();
+        let required = self.params.iter().filter(|p| p.required);
+        let required: Vec<String> = required.map(|p| json_str(&p.name)).collect();
         let parameters = [
             field("type", "\"object\""),
             field("properties", &format!("{{{}}}", props.join(item))),
@@ -612,6 +658,13 @@ struct ToolGrammar {
     kinds: Vec<Kind>,
     /// Every key's bit.
     all: u64,
+    /// Those of the keys a call can't leave out.
+    required: u64,
+}
+
+/// The bits of the first `n` keys.
+fn bits(n: usize) -> u64 {
+    u64::MAX.checked_shr(64 - n as u32).unwrap_or(0)
 }
 
 /// What a tool call may contain, for one request's tools.
@@ -644,11 +697,9 @@ impl Grammar {
                         })
                         .collect(),
                     kinds: t.params.iter().map(|p| p.kind).collect(),
-                    all: if t.params.len() == 64 {
-                        u64::MAX
-                    } else {
-                        (1u64 << t.params.len()) - 1
-                    },
+                    all: bits(t.params.len()),
+                    // They come first.
+                    required: bits(t.params.iter().filter(|p| p.required).count()),
                 })
                 .collect(),
             qwen4: None,
@@ -852,6 +903,14 @@ impl Grammar {
                     None => St::Name { node: n },
                 }
             }
+            // No arguments at all, where each may be left out.
+            St::Key {
+                tool,
+                used: 0,
+                node: 0,
+            } if b == b'}' && self.tools[tool as usize].required == 0 => {
+                self.lit(CLOSE, 1, tool, 0, 0)
+            }
             St::Key { tool, used, node } => {
                 let keys = &self.tools[tool as usize].keys;
                 let n = keys.step(node, b)?;
@@ -941,10 +1000,10 @@ impl Grammar {
                 St::Str { tool, used, esc }
             }
             St::After { tool, used } => {
-                let done = used == self.tools[tool as usize].all;
+                let t = &self.tools[tool as usize];
                 match b {
-                    b'}' if done => self.lit(CLOSE, 1, tool, used, 0),
-                    b',' if !done => self.lit(COMMA, 1, tool, used, 0),
+                    b'}' if used & t.required == t.required => self.lit(CLOSE, 1, tool, used, 0),
+                    b',' if used != t.all => self.lit(COMMA, 1, tool, used, 0),
                     _ => return None,
                 }
             }
@@ -1353,9 +1412,65 @@ mod tests {
         );
     }
 
+    /// As opencode describes its tools: notes on the parameters, bounds, some optional.
+    fn optional_tools() -> Value {
+        json!([{"type": "function", "function": {
+            "name": "read",
+            "description": "Read a file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 0, "description": "How many lines"},
+                    "path": {"type": "string", "description": "File to read"},
+                    "whole": {"type": "boolean"}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            },
+            "strict": false
+        }}, {"type": "function", "function": {
+            "name": "list",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "hidden": {"type": "boolean"}},
+                "additionalProperties": false
+            }
+        }}])
+    }
+
+    #[test]
+    fn renders_descriptions_hints_and_optional_parameters() {
+        let t = &parse_tools(&optional_tools()).unwrap()[0];
+        assert_eq!(
+            t.to_json(),
+            r#"{"type": "function", "function": {"name": "read", "description": "Read a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "File to read"}, "limit": {"type": "integer", "minimum": 0, "description": "How many lines"}, "whole": {"type": "boolean"}}, "required": ["path"], "additionalProperties": false}, "strict": false}}"#
+        );
+    }
+
+    #[test]
+    fn grammar_lets_only_optional_parameters_out() {
+        let tools = parse_tools(&optional_tools()).unwrap();
+        let g = Grammar::new(&tools);
+        let ok = |args: &str, name: &str| {
+            let call = format!("{{\"name\": \"{name}\", \"arguments\": {args}}}");
+            let end = call.bytes().try_fold(St::Start, |s, b| g.step(s, b));
+            end.is_some_and(St::can_close)
+        };
+        assert!(ok(r#"{"path": "a"}"#, "read"));
+        assert!(ok(r#"{"limit": 5, "path": "a"}"#, "read"));
+        assert!(ok(r#"{"path": "a", "whole": true, "limit": 5}"#, "read"));
+        assert!(!ok("{}", "read"));
+        assert!(!ok(r#"{"limit": 5}"#, "read"));
+        assert!(!ok(r#"{"path": "a",}"#, "read"));
+        assert!(!ok(r#"{"path": "a", "path": "b"}"#, "read"));
+        assert!(ok("{}", "list"));
+        assert!(ok(r#"{"hidden": false}"#, "list"));
+        assert!(!ok(r#"{"hidden": false,}"#, "list"));
+    }
+
     #[test]
     fn rejects_everything_outside_the_subset() {
-        let edits: [(&str, Value); 15] = [
+        let edits: [(&str, Value); 16] = [
             ("/0/type", json!("retrieval")),
             ("/0/function/name", json!("bad name")),
             ("/0/function/strict", json!("yes")),
@@ -1387,7 +1502,11 @@ mod tests {
             ),
             (
                 "/0/function/parameters/properties/value",
-                json!({"type": "string", "description": "d"}),
+                json!({"type": "string", "description": 1}),
+            ),
+            (
+                "/0/function/parameters/properties/value",
+                json!({"type": "string", "minLength": 1}),
             ),
             (
                 "/0/function/parameters/properties/value",
@@ -1407,6 +1526,9 @@ mod tests {
             *t.pointer_mut(path).unwrap() = v.clone();
             assert!(parse_tools(&t).is_err(), "{path} = {v}");
         }
+        let mut nested = optional_tools();
+        nested[0]["function"]["parameters"]["properties"]["path"]["items"] = json!({});
+        assert!(parse_tools(&nested).is_err());
         let mut extra = example();
         extra[0]["function"]["parameters"]["minProperties"] = json!(1);
         assert!(parse_tools(&extra).is_err());
@@ -1817,9 +1939,13 @@ mod tests {
             .find(|t| v["name"] == t.name.as_str())
             .unwrap_or_else(|| panic!("{text}"));
         let args = v["arguments"].as_object().unwrap();
-        assert_eq!(args.len(), tool.params.len(), "{text}");
+        let known = |k: &String| tool.params.iter().any(|p| &p.name == k);
+        assert!(args.keys().all(known), "{text}");
         for p in &tool.params {
-            let a = args.get(&p.name).unwrap_or_else(|| panic!("{text}"));
+            let Some(a) = args.get(&p.name) else {
+                assert!(!p.required, "{text}");
+                continue;
+            };
             match p.kind {
                 Kind::Number => assert!(a.is_number(), "{text}"),
                 Kind::Integer => assert!(a.is_i64() || a.is_u64(), "{text}"),
@@ -1836,8 +1962,12 @@ mod tests {
 
     #[test]
     fn random_and_adversarial_logits_only_produce_valid_calls() {
-        // String parameters, then numbers and integers.
-        for tools in [tools2(), parse_tools(&convert()).unwrap()] {
+        // String parameters, then numbers and integers, then some that may be left out.
+        for tools in [
+            tools2(),
+            parse_tools(&convert()).unwrap(),
+            parse_tools(&optional_tools()).unwrap(),
+        ] {
             random_calls(&tools);
         }
     }

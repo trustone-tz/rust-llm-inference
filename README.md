@@ -119,7 +119,9 @@ Build it yourself with `docker build -t rli-server .`, or for both architectures
 
 On models whose chat template has Qwen's tool format (Qwen2.5, Qwen3), `/v1/chat/completions`
 takes OpenAI `tools` and returns `tool_calls`. Function parameters are limited to an object of
-required strings (each optionally an `enum`), numbers, integers and booleans; anything else and
+strings (each optionally an `enum`), numbers, integers and booleans, required or optional, each with an
+optional `description`. Bounds, patterns and defaults are shown to the model but not enforced, and refused
+for a function with `strict: true`; anything else and
 `tool_choice` other than `"auto"` or `"none"` are rejected with a 400. With `stream`, calls arrive as OpenAI's `delta.tool_calls`
 once each block closes, and Qwen3 reasoning as `delta.reasoning_content`. While the model writes a call, its
 sampling is constrained so the call can only name a listed function, give each of its keys once,
