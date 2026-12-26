@@ -13,6 +13,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 const MAGIC: &[u8; 4] = b"GGUF";
 const DEFAULT_ALIGNMENT: u64 = 32;
@@ -481,6 +483,33 @@ impl Gguf {
             let _ =
                 self.maps[i].advise_range(memmap2::Advice::WillNeed, offset - self.bases[i], len);
         }
+    }
+
+    /// Reads every file into memory (the system's cache), for at most about `limit`: how many bytes
+    /// it got to. For a model that fits; what isn't read is read when it is used.
+    pub fn preload(&self, limit: Duration) -> usize {
+        const BLOCK: usize = 1 << 20;
+        /// Several reads at a time, since a network disk makes each of them wait.
+        const READERS: usize = 8;
+        let start = Instant::now();
+        let blocks: Vec<&[u8]> = self.maps.iter().flat_map(|m| m.chunks(BLOCK)).collect();
+        let (next, read) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        std::thread::scope(|s| {
+            for _ in 0..READERS {
+                s.spawn(|| {
+                    while start.elapsed() < limit
+                        && let Some(b) = blocks.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        // A byte of each page: pages are 4 KB or larger.
+                        b.iter().step_by(4096).for_each(|x| {
+                            std::hint::black_box(*x);
+                        });
+                        read.fetch_add(b.len(), Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        read.into_inner()
     }
 
     /// Tells the system that the `len` bytes at `offset` are read in small pieces far apart: it then

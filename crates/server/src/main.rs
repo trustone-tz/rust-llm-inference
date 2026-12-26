@@ -10,7 +10,7 @@ mod search;
 mod store;
 mod tool_stream;
 
-use api::{App, Auth, IdTokenCheck};
+use api::{App, Auth, IdTokenCheck, Sessions};
 use rli_models::Engine;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
@@ -20,12 +20,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use store::Store;
 
+/// Cloud Run gives a server 30 s to start.
+const PRELOAD_LIMIT: Duration = Duration::from_secs(20);
+
 const USAGE: &str = "\
 usage: rli-server migrate
        rli-server -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--gpu-layers N]
                   [--threads N] [--repack] [--coarse-acts] [--fp4-acts] [--draft <small.gguf>]
                   [--draft-tokens 4] [--lookup N] [--prompt-cache <dir>] [--prompt-cache-gb 4]
                   [--expert-cache-gb N] [--repeat-penalty 1.0]
+                  [--sessions 1] [--preload]
                   [--search | --news-tool] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
                   [--search-days 7]
 
@@ -54,6 +58,11 @@ else 0, none.
 one, as every conversation of a coding agent does, goes on from there, after a restart too. It
 takes at most --prompt-cache-gb, the least recently used going first; the files hold what the
 prompts say, readable by their owner only.
+--sessions keeps the caches of the last N prompts that don't go on from each other, each with
+memory for up to --ctx tokens. 2 suits the chat page's tools, whose decisions all start with the
+same examples: with 1, the replies between them evict those.
+--preload reads the model into memory before serving, for 20 s at most, so that the first request
+doesn't wait for the disk. For a model that fits in memory.
 --search searches Google News for the user's last message before each chat reply and puts the
 headlines found, with today's date, ahead of it, asking for an answer from them only (needs a build
 with --features search). Every question then goes to Google. A request with `\"search\": false`
@@ -104,6 +113,8 @@ struct Args {
     draft: Option<String>,
     draft_tokens: usize,
     lookup: Option<usize>,
+    sessions: usize,
+    preload: bool,
     prompt_cache: Option<String>,
     prompt_cache_gb: u64,
     repeat_penalty: f32,
@@ -131,6 +142,8 @@ fn parse_args() -> Result<Args, String> {
         draft: None,
         draft_tokens: 4,
         lookup: None,
+        sessions: 1,
+        preload: false,
         prompt_cache: None,
         prompt_cache_gb: 4,
         repeat_penalty: 1.0,
@@ -170,6 +183,14 @@ fn parse_args() -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--draft-tokens: invalid value")?
             }
+            "--sessions" => {
+                a.sessions = val()?
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or("--sessions: must be a positive integer")?
+            }
+            "--preload" => a.preload = true,
             "--prompt-cache" => a.prompt_cache = Some(val()?),
             "--prompt-cache-gb" => {
                 a.prompt_cache_gb = val()?
@@ -385,7 +406,15 @@ fn run(a: Args) -> Result<(), String> {
             .map_err(|e| format!("--prompt-cache: {e}"))?;
         engine.prompt_cache = Some(c);
     }
-    let session = engine.new_session(a.ctx);
+    if a.preload {
+        let start = Instant::now();
+        let gguf = engine.model.gguf();
+        let mib = gguf.preload(PRELOAD_LIMIT) >> 20;
+        let secs = start.elapsed().as_secs_f64();
+        eprintln!("preloaded: {mib} MiB of the model in {secs:.1} s");
+    }
+    let max_ctx = a.ctx.min(engine.model.cfg.n_ctx_train);
+    let sessions = Sessions::new(&engine, max_ctx, a.sessions);
     // From the environment, not a flag, so the key isn't in the process list.
     let auth = Auth {
         api_key: env("RLI_API_KEY"),
@@ -398,8 +427,8 @@ fn run(a: Args) -> Result<(), String> {
         (Some(_), Some(_)) => ", Google sign-in or API key required",
     };
     let app = Arc::new(App {
-        max_ctx: session.max_ctx,
-        session: Mutex::new(session),
+        max_ctx,
+        sessions: Mutex::new(sessions),
         engine,
         auth,
         chat_page: api::chat_page(env("RLI_CHAT_BRAND").as_deref())

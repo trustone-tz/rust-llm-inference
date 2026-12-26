@@ -80,7 +80,7 @@ Workspace crates (dependencies flow downward only):
   state goes back only at its next pass, so `Accelerator::checkpoint` is told the position). `metal.rs` / `cuda.rs` implement `Accelerator`, and
   `backend::attach` picks the one compiled in. `model/qwen4.rs` is Qwen4's
   CPU forward; its recurrent state can't be truncated, so `Session::truncate` goes back to a
-  checkpoint of it (taken after each pass of several tokens and every 512 tokens; the last 4 kept)
+  checkpoint of it (taken after each pass of 32 tokens or more and every 512 tokens; the last 4 kept, and one more place that shorter passes, as of a tool call's forced text, take turns in; on the CPU `Engine::generate` also ends a pass where a prompt stops sharing with the one before)
   and the tokens after it run again on the next pass.
   `prompt_cache.rs` (`--prompt-cache`) keeps evaluated prompts on disk in blocks of 1024 tokens, a
   file each named by the hash of all tokens up to its end: the block's own cache rows
@@ -98,7 +98,7 @@ Workspace crates (dependencies flow downward only):
   `Model::touch` has threads read a first pass's rows and the next pass's during this one; Metal gathers them
   only when the layer that reads them comes (layer 1), with layer 0 running meanwhile.
 - **rli** (`crates/cli`) and **rli-server** (`crates/server`): thin binaries. The server is
-  std-only HTTP (one thread per connection, `Connection: close`) with one shared session behind a
+  std-only HTTP (one thread per connection, `Connection: close`) with its sessions (`Sessions`: `--sessions`, 1 by default; 2 keeps the page's tool decisions, which start with the same examples, from being evicted by the replies between them: 1 s to 0.07 a decision on the M4) behind a
   mutex held only during generation. A client disconnect or a 30 s write stall cancels generation;
   `Engine::generate` polls between prompt slices (`Model::prompt_slice`: 256 tokens, 512 with
   every layer on a GPU) and before each token. Responses carry
@@ -120,7 +120,7 @@ Workspace crates (dependencies flow downward only):
   (`GenParams::trace`, `Model::set_trace`; CPU layers only), which the chat page draws: `docs/expert-map.md`.
   The chat page can offer the model tools (`toolList`, `runTool` in `chat.html`; off by default, only where
   `/v1/models` says `tools`): it runs the calls itself and sends the results back, news through `/v1/news`
-  (`--news-tool` has news for these calls only, where `--search` also searches before every reply).
+  (a reply after a call is capped at 320 tokens, `MAX_AFTER_TOOL`; `--news-tool` has news for these calls only, where `--search` also searches before every reply).
   For Novaki it first asks whether a tool is needed, with examples the reply's own request leaves out (`decisionBody`). The
   server never answers in the model's place. Scores: `scripts/novaki_tools_eval.py`, `docs/novaki-tool-training.md`.
 

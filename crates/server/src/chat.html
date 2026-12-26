@@ -1763,6 +1763,7 @@ function updateAction() {
 
 // `called`: the calls made so far in this reply and their results, as messages. `tools`: those the
 // model may call now, if any.
+const MAX_AFTER_TOOL = 320;
 function requestBody(called, tools, round) {
   const messages = turns.slice(skip).map((t) => ({ role: t.role, content: t.text }));
   const system = $("system").value;
@@ -1784,6 +1785,8 @@ function requestBody(called, tools, round) {
   }
   const maxTokens = numberSetting("max-tokens");
   if (maxTokens !== undefined) body.max_tokens = maxTokens;
+  // Novaki can go on to the limit when a call gave it nothing to say: 2048 tokens took 45 s.
+  if (called.length && modelToolExamples) body.max_tokens = Math.min(maxTokens ?? Infinity, MAX_AFTER_TOOL);
   const seed = numberSetting("seed");
   if (seed !== undefined) body.seed = seed;
   const stop = $("stop").value.split("\n").filter((s) => s !== "");

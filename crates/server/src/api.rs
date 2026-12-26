@@ -15,14 +15,14 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub struct App {
     pub engine: Engine,
-    /// One shared KV cache: requests run one at a time (they would only compete for the same
-    /// cores), and a client continuing a conversation reuses its cached prefix.
-    pub session: Mutex<Session>,
-    /// The session's context size, so requests can be validated while another one generates.
+    /// The KV caches: requests run one at a time (they would only compete for the same cores), and
+    /// a client continuing a conversation reuses its cached prefix.
+    pub sessions: Mutex<Sessions>,
+    /// A session's context size, so requests can be validated while another one generates.
     pub max_ctx: usize,
     pub auth: Auth,
     pub chat_page: String,
@@ -38,6 +38,34 @@ pub struct App {
     /// Who may read every user's feedback at `/admin`: email addresses in lower case, compared
     /// with a verified Google sign-in's. Empty turns the page off.
     pub admins: Vec<String>,
+}
+
+/// KV caches of recent prompts, least recently used first. With two, a chat page's tool decisions,
+/// which all start with the same examples, and the replies between them don't evict each other.
+pub struct Sessions(Vec<Session>);
+
+impl Sessions {
+    pub fn new(engine: &Engine, max_ctx: usize, n: usize) -> Self {
+        Self((0..n.max(1)).map(|_| engine.new_session(max_ctx)).collect())
+    }
+
+    /// The cache to run `prompt` in: the one sharing the most with it, if that is at least half of
+    /// what the cache holds, else the least recently used. (A prompt with only its first lines in
+    /// common would throw the rest away.)
+    fn pick(&mut self, prompt: &[u32]) -> &mut Session {
+        let shared = |s: &Session| {
+            s.tokens
+                .iter()
+                .zip(prompt)
+                .take_while(|(a, b)| a == b)
+                .count()
+        };
+        let fits = self.0.iter().map(shared).enumerate();
+        let fits = fits.filter(|&(i, n)| n > 0 && 2 * n >= self.0[i].tokens.len());
+        let i = fits.max_by_key(|&(_, n)| n).map_or(0, |(i, _)| i);
+        self.0[i..].rotate_left(1);
+        self.0.last_mut().expect("at least one session")
+    }
 }
 
 /// What `/v1/*` and `/app/*` accept as `Authorization: Bearer <credential>`; with nothing set the
@@ -90,22 +118,22 @@ impl App {
         self.store.is_some() && !self.admins.is_empty()
     }
 
-    /// Waits for the session. A poisoned lock only means an earlier request panicked
+    /// Waits for the sessions. A poisoned lock only means an earlier request panicked
     /// mid-generation; the session's prefix check re-validates the cache, so it is safe to keep
     /// using. Hold it only around generation: nothing else may stall other clients.
-    fn session(&self) -> MutexGuard<'_, Session> {
-        self.session.lock().unwrap_or_else(|p| p.into_inner())
+    fn sessions(&self) -> MutexGuard<'_, Sessions> {
+        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Fills memory with what requests may need, a little at a time between them: the first
     /// prompt would read it all itself (4 s on a Mac that Qwen4-35B-A3B doesn't fit on).
     pub fn warm(&self) {
         loop {
-            let session = self.session();
+            let sessions = self.sessions();
             if !self.engine.model.warm() {
                 return;
             }
-            drop(session);
+            drop(sessions);
             // Else this thread could take the lock again before a request that waits for it.
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
@@ -979,16 +1007,24 @@ fn news(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
     let Some(query) = body["query"].as_str().filter(|q| !q.trim().is_empty()) else {
         return respond(w, 400, "`query` must be a non-empty string");
     };
-    match search.find(query) {
+    let start = Instant::now();
+    let found = search.find(query);
+    // The time and what went wrong, never the query.
+    let ms = start.elapsed().as_millis();
+    let line = match &found {
+        Ok(f) => json!({"severity": "INFO", "message": "news", "articles": f.len(), "ms": ms}),
+        Err(e) => {
+            json!({"severity": "WARNING", "message": format!("news search failed: {e}"), "ms": ms})
+        }
+    };
+    let _ = writeln!(std::io::stderr(), "{line}");
+    match found {
         Ok(found) => {
             let found: Vec<Value> = found.iter().map(search::Article::to_json).collect();
             let body = json!({"articles": found}).to_string();
             http::respond(w, 200, "application/json", body.as_bytes())
         }
-        Err(e) => {
-            eprintln!("search failed: {e}");
-            respond(w, 502, "the news search failed; try again")
-        }
+        Err(_) => respond(w, 502, "the news search failed; try again"),
     }
 }
 
@@ -1136,7 +1172,9 @@ fn complete(
     };
 
     if !stream {
-        let out = e.generate(&mut app.session(), &tokens, &params, gone, |_| true);
+        let out = e.generate(app.sessions().pick(&tokens), &tokens, &params, gone, |_| {
+            true
+        });
         record(app, user, &out);
         if out.finish == Finish::Cancelled {
             return Ok(());
@@ -1200,11 +1238,17 @@ fn complete(
     };
     // A failed write means the client went away: stop generating.
     let (out, rest) = {
-        let mut session = app.session();
-        let out = e.generate(&mut session, &tokens, &params, gone, |t| match &mut calls {
-            Some(c) => c.push(t).into_iter().all(|d| send(w, d).is_ok()),
-            None => http::sse_event(w, &text_event(t, e.model.take_trace())).is_ok(),
-        });
+        let mut sessions = app.sessions();
+        let out = e.generate(
+            sessions.pick(&tokens),
+            &tokens,
+            &params,
+            gone,
+            |t| match &mut calls {
+                Some(c) => c.push(t).into_iter().all(|d| send(w, d).is_ok()),
+                None => http::sse_event(w, &text_event(t, e.model.take_trace())).is_ok(),
+            },
+        );
         // Before the next request can start a trace of its own.
         let rest = e.model.take_trace();
         e.model.set_trace(false);
@@ -1513,10 +1557,9 @@ mod tests {
             "/../models/tests/fixtures/tiny_mixtral.gguf"
         );
         let engine = Engine::load(path).expect("load fixture model");
-        let session = engine.new_session(128);
         App {
-            max_ctx: session.max_ctx,
-            session: Mutex::new(session),
+            max_ctx: 128,
+            sessions: Mutex::new(Sessions::new(&engine, 128, 1)),
             engine,
             auth: Auth::default(),
             chat_page: String::new(),
@@ -2181,7 +2224,7 @@ mod tests {
 
     impl Write for Stalling<'_> {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.locked_writes += usize::from(self.app.session.try_lock().is_err());
+            self.locked_writes += usize::from(self.app.sessions.try_lock().is_err());
             if b.len() > self.room {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
@@ -2191,6 +2234,23 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn prompts_go_to_the_cache_they_continue_and_others_to_the_oldest() {
+        let mut s = Sessions::new(&app().engine, 128, 2);
+        let mut run = |p: &[u32]| {
+            let s = s.pick(p);
+            std::mem::replace(&mut s.tokens, p.to_vec())
+        };
+        let decision = |q: u32| [&[1; 20][..], &[q; 3]].concat();
+        assert!(run(&decision(5)).is_empty());
+        // A reply that starts as the decision does, but only that, takes the other cache.
+        let reply = [&[1; 4][..], &[6; 9]].concat();
+        assert!(run(&reply).is_empty());
+        assert_eq!(run(&decision(7)), decision(5));
+        assert_eq!(run(&[8, 8]), reply);
+        assert_eq!(run(&decision(9)), decision(7));
     }
 
     #[test]
@@ -2222,7 +2282,7 @@ mod tests {
     #[test]
     fn stream_headers_are_written_without_the_session_lock() {
         let app = app();
-        let held = app.session.lock().unwrap();
+        let held = app.sessions.lock().unwrap();
         // The session is busy, so a client must still get headers before its turn comes: run
         // only up to the failure on the first write, which the held lock must not block.
         let mut w = Stalling {
@@ -2246,7 +2306,8 @@ mod tests {
         };
         let req = post(json!({"prompt": "hello", "stream": true, "seed": 1}));
         handle(&app, req, &mut w, || false).unwrap();
-        let sess = app.session.try_lock().expect("session released");
+        let sessions = app.sessions.try_lock().expect("sessions released");
+        let sess = &sessions.0[0];
         assert!(sess.tokens.len() < sess.max_ctx, "{}", sess.tokens.len());
     }
 
@@ -2257,6 +2318,6 @@ mod tests {
         let req = post(json!({"prompt": "hello", "seed": 1}));
         handle(&app, req, &mut w, || true).unwrap();
         assert!(w.is_empty());
-        assert!(app.session.try_lock().unwrap().tokens.is_empty());
+        assert!(app.sessions.try_lock().unwrap().0[0].tokens.is_empty());
     }
 }

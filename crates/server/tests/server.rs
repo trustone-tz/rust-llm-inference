@@ -1058,6 +1058,31 @@ fn news_tool_never_searches_for_a_message_only_when_asked() {
 
 #[cfg(feature = "search")]
 #[test]
+fn a_search_that_fails_once_is_tried_again() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/rss", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for (i, s) in listener.incoming().enumerate() {
+            let mut s = s.unwrap();
+            let mut line = String::new();
+            BufReader::new(&s).read_line(&mut line).unwrap();
+            let status = if i == 0 { "503 Busy" } else { "200 OK" };
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}", FEED.len());
+            let _ = write!(s, "{head}\r\nConnection: close\r\n\r\n{FEED}");
+        }
+    });
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../models/tests/fixtures/tiny_mixtral.gguf"
+    );
+    let srv = start_args(model, 256, &["--news-tool", "--search-url", &url]);
+    let body = json!({"query": "rates"});
+    let (st, body) = request(&srv.addr, "POST", "/v1/news", Some(&body));
+    assert_eq!(st, 200, "{body}");
+}
+
+#[cfg(feature = "search")]
+#[test]
 fn a_failed_search_leaves_the_reply_without_news() {
     // Nothing listens there once the listener is dropped.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -1109,4 +1134,24 @@ fn tools_requests_never_search() {
         Some(&tools_body(json!({"search": true}))),
     );
     assert_eq!(st, 400);
+}
+
+#[test]
+fn two_sessions_keep_a_beginning_that_another_prompt_would_evict() {
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../models/tests/fixtures/tiny_mixtral.gguf"
+    );
+    let srv = start_args(model, 256, &["--sessions", "2", "--preload"]);
+    let cached = |prompt: &str| {
+        let body = json!({"prompt": prompt, "max_tokens": 1, "temperature": 0});
+        let (st, body) = request(&srv.addr, "POST", "/v1/completions", Some(&body));
+        assert_eq!(st, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["usage"]["prompt_tokens"].as_u64().unwrap() - v["timings"]["prompt_n"].as_u64().unwrap()
+    };
+    let decision = "the quick brown fox jumps over the lazy dog";
+    assert_eq!(cached(decision), 0);
+    cached("a reply");
+    assert!(cached(&format!("{decision} again")) > 5);
 }

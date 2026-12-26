@@ -10,9 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Google News's search feed.
 pub const GOOGLE_NEWS: &str = "https://news.google.com/rss/search";
-/// A slow feed costs the reply this much at most; then it is written without headlines.
+/// A try's time, and how much of it finding the feed's address and connecting may each take. A slow
+/// feed costs the reply two tries at most; then it is written without headlines.
 #[cfg(feature = "search")]
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(4);
+#[cfg(feature = "search")]
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// How much of the user's message is searched for: a pasted page is not a query.
 const MAX_QUERY_CHARS: usize = 300;
 
@@ -58,6 +61,8 @@ impl Search {
     ) -> Result<Self, String> {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
+            .timeout_resolve(Some(CONNECT_TIMEOUT))
+            .timeout_connect(Some(CONNECT_TIMEOUT))
             .build();
         Ok(Search {
             url,
@@ -80,7 +85,7 @@ impl Search {
         format!("{}:{lang}", self.country)
     }
 
-    /// The headlines for `query`, newest as the feed ranks them.
+    /// The headlines for `query`, newest as the feed ranks them. A failed request is tried once more.
     pub fn find(&self, query: &str) -> Result<Vec<Article>, String> {
         let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
         let params = [
@@ -89,7 +94,11 @@ impl Search {
             ("gl", self.country.clone()),
             ("ceid", self.ceid()),
         ];
-        Ok(parse_feed(&self.get(&params)?, self.results))
+        let feed = self.get(&params).or_else(|first| {
+            self.get(&params)
+                .map_err(|second| format!("{first}, then {second}"))
+        })?;
+        Ok(parse_feed(&feed, self.results))
     }
 
     /// The feed's text for these query parameters.
