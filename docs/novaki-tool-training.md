@@ -40,13 +40,52 @@ chosen, asked alone and after an ordinary exchange (`--chat`):
 | 4. No tool when none is needed | 14/16 | 9/10 | 10/10 | 17/18 | 16/18 |
 
 So the model can choose; what a round has to teach most is **Swahili sums** ("Soda moja ni shilingi 600.
-Soda 7 ni shilingi ngapi?" gave `600 + 7`) and Swahili replies that state the result. The step costs
-about 3.5 s a message on UAT, as the server keeps one conversation's cache and the two requests take
-turns in it; a model that calls without the examples needs no such step.
+Soda 7 ni shilingi ngapi?" gave `600 + 7`) and Swahili replies that state the result. The step cost
+about 3.5 s a message on UAT while the server kept one conversation's cache, and 0.75 s since it keeps two
+(`--sessions 2`); a model that calls without the examples needs no such step.
 
 Tried and worse: the examples in the reply's request too (phrases and languages from them turned up in
 ordinary replies); examples with a date in the result (the model gave that date as today's); fewer
 examples without a call (a tool for half the ordinary questions).
+
+## Round 7: novaki-p5r7g (2026-12-26, on UAT, temperature 0)
+
+Without the examples it still calls nothing (0/24). With them, the 40 questions and the 24 new ones:
+
+| | novaki-p5r6g | novaki-p5r7g |
+|---|---:|---:|
+| 1. Right tool called | 37/38 | 37/38 |
+| 2. And with the right arguments | 30/38 | **35/38** |
+| 3. Uses the result it is given | 31/38 | 30/38 |
+| 4. No tool when none is needed | 23/26 | 24/26 |
+| Date and time questions, Swahili (as below) | 8/12 | 6/12 |
+| Date and time questions, English | 10/12 | 10/12 |
+| Right president after a date check (as below) | 7/12 | 9/12 |
+
+Better: Swahili sums (the sodas give `7 * 600`). Still wrong: "Kumi na tano ongeza saba" gave `7 * 5`; "Ondoa 480
+kwenye 2000" gave `2000 / 480`; shillings became dollars ("Soda moja ni $4200."); "Which year are we in?" was
+answered in Swahili with a wrong day; Samia Suluhu Hassan was named as South Africa's president.
+
+**Code.** 12 small Python tasks, the answers run against a test: 10 pass, at temperature 0 and at 0.3. FizzBuzz
+fails, as does the one in Swahili. In 5 prompts tried by hand in opencode at 0.3, 3 answers were right; one of two
+versions of `word_count` removed the spaces before splitting on them; and a task with a rule of its own failed:
+
+> Write a Python function total_price(price, quantity) that returns the price times the quantity. If the quantity
+> is 10 or more, take 10% off. (Examples: 600 and 7 give 4200, 600 and 10 give 5400.)
+
+It returned `price` up to a quantity of 10 and `price * (1 - (price / quantity))` above, with the right results
+written beside the calls as comments. Elsewhere it used a `math.flo` that doesn't exist, and its explanations
+often don't fit its code ("uses recursion" for a loop).
+
+**Coding tools** (`read_file`, `write_file`, `run_command`; 10 requests such as "Read the file main.py"): 0 calls;
+with 6 examples, 6 right tools and 5 right calls. Asked for `src/utils/math.rs` it opened `src/utils.js`. Given
+"3 passed, 1 failed: test_login" it said that the tests had passed.
+
+**Coding questions with the page's tools offered.** 21 of 30 led to a call, most of them code sent to the
+calculator (`n * (n - 1) / 2` for `is_prime(n)`). The error it got back spoiled the reply: of 7 tasks it can do, 3
+still passed. The page now ignores a calculation that has no result, which leaves 4 of 30 ("How do I print the
+date in Python?" calls `get_date`). Four coding examples left 1, but two Swahili percentages went wrong
+(`15 / 60000`), so they were not kept.
 
 ## Replies that go beyond the result (2026-12-26, novaki-p5r6g on UAT)
 
@@ -105,6 +144,10 @@ Conversations in the format below, with the page's three tools and others mixed 
 4. **No call**: chats whose question none of the tools helps with, including ones that mention a tool's
    subject ("What is a calculator used for?"). Remove from the distractors the chats whose question
    one of their tools would answer.
+   Include requests for code, also ones that name a sum, a date or a price.
+5. **Short code tasks with a rule of their own** (a discount from some quantity, a fee by band), with one or two
+   examples in the request, in both languages. Keep only answers whose code passes when it is run, on
+   the examples and on the rule's edges.
 
 A first try could be 6,000 to 10,000 conversations, with about one in four of kind 4. These numbers
 are a guess, not a measurement. Results can be computed by code, so every reply can be checked.
@@ -138,4 +181,6 @@ use `*` and `/` rather than LaTeX's `\times`, which isn't valid inside a JSON st
 
 Run the script against the round's GGUF on `rli-server`, and keep its 40 questions, and close
 rewordings, out of the training data. One question moves a row by 8 to 13 points, so read small changes
-as noise. The Swahili questions were drafted by Claude and still need a speaker's check.
+as noise. Keep the coding prompts out too: `add`, `is_even`, `reverse_string`, `largest`, `factorial`, `count_vowels`,
+`is_palindrome`, `fizzbuzz`, `is_prime`, `word_count`, `jumla(orodha)`, `average` of an empty list, and
+`total_price`. The Swahili questions were drafted by Claude and still need a speaker's check.
