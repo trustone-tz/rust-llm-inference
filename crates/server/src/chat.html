@@ -188,10 +188,6 @@
   #action { display: inline-flex; align-items: center; justify-content: center; flex: none;
     width: var(--target); height: var(--target); border: 0; border-radius: 50%;
     background: var(--accent); color: var(--on-accent); }
-  #use-tools { display: inline-flex; align-items: center; gap: 5px; flex: none; height: var(--target); padding: 0 12px;
-    border: 1px solid var(--line); border-radius: 999px; background: none; color: var(--muted); font-size: 13px; }
-  #use-tools[hidden] { display: none; }
-  #use-tools[aria-pressed="true"] { border-color: var(--accent); background: var(--accent); color: var(--on-accent); }
   #below { display: flex; justify-content: space-between; gap: 12px; max-width: var(--column); margin: 4px auto 0;
     padding: 0 4px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   #hint { margin: 0; }
@@ -293,7 +289,6 @@
   <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></symbol>
   <symbol id="i-message" viewBox="0 0 24 24"><path d="M5 5h14a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10l-4 3v-3H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM8 9h8M8 13h5"/></symbol>
   <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4z"/><path d="M14 14h6v6h-6z" fill="currentColor"/></symbol>
-  <symbol id="i-tools" viewBox="0 0 24 24"><path d="M15 4a5 5 0 0 0-4.6 6.9L4 17.3 6.7 20l6.4-6.4A5 5 0 0 0 20 9l-3 3-3.5-1.5L12 7z"/></symbol>
   <symbol id="i-signout" viewBox="0 0 24 24"><path d="M10 5H5v14h5M14 8l4 4-4 4M18 12H9"/></symbol>
 </svg>
 
@@ -363,7 +358,6 @@
   </form>
   <form id="composer">
     <textarea id="input" rows="1" aria-label="Message" placeholder="Message @@NAME@@"></textarea>
-    <button id="use-tools" type="button" aria-pressed="false" title="Let @@NAME@@ use a calculator, today's date and news search. Replies take longer." hidden><svg class="icon" aria-hidden="true"><use href="#i-tools"/></svg>Tools</button>
     <button id="action" type="submit" aria-label="Send" title="Send" disabled><svg class="icon" aria-hidden="true"><use id="action-icon" href="#i-send"/></svg></button>
   </form>
   <div id="below">
@@ -611,7 +605,6 @@ function loadSettings() {
   $("details").checked = saved.details === true;
   $("search").checked = saved.search !== false;
   $("tools").checked = saved.tools === true;
-  renderTools();
   applyTheme();
 }
 
@@ -619,19 +612,6 @@ function loadSettings() {
 function applyTheme() {
   const theme = $("theme").value;
   document.documentElement.style.colorScheme = theme === "system" ? "" : theme;
-}
-
-// The button by the message box is the setting of the same name, where it can be seen.
-function renderTools() {
-  $("use-tools").hidden = !modelTools;
-  $("use-tools").setAttribute("aria-pressed", String($("tools").checked));
-  renderHint();
-}
-
-function renderHint() {
-  const news = toolsOn() && toolList().some((t) => t.function.name === "search_news");
-  $("hint").textContent = controller && matchMedia("(hover: hover)").matches ? HINT_BUSY
-    : news ? `${HINT} News searches go to Google.` : HINT;
 }
 
 function saveSettings() {
@@ -1771,7 +1751,7 @@ function setBusy(busy, currentController = null) {
   action.title = busy ? "Stop" : "Send (Enter; Shift+Enter for a new line)";
   $("action-icon").setAttribute("href", busy ? "#i-stop" : "#i-send");
   // The busy hint is about the Enter key, which touch keyboards use for new lines anyway.
-  renderHint();
+  $("hint").textContent = busy && matchMedia("(hover: hover)").matches ? HINT_BUSY : HINT;
   log.setAttribute("aria-busy", String(busy));
   updateAction();
   refreshActions();
@@ -2171,7 +2151,6 @@ async function connect() {
     modelTools = model.tools === true;
     modelToolExamples = model.tool_examples === true;
     $("tools-setting").hidden = $("tools-note").hidden = !modelTools;
-    renderTools();
     maxCtx = model.max_model_len ?? 0;
     setReady(true);
     if (serverHistory && !chats.size) loadServerChats();
@@ -2497,22 +2476,12 @@ $("settings").addEventListener("change", (e) => {
   }
   if (id === "theme") applyTheme();
   if (id in FLAGS) applyView();
-  if (id === "tools" || id === "search") renderTools();
 });
-$("use-tools").addEventListener("click", () => {
-  $("tools").checked = !$("tools").checked;
-  saveSettings();
-  renderTools();
-});
-// Keeps the caret, and a phone's keyboard, where they are.
-$("use-tools").addEventListener("pointerdown", (e) => e.preventDefault());
-$("use-tools").addEventListener("mousedown", (e) => e.preventDefault());
 $("settings").addEventListener("submit", (e) => e.preventDefault());
 $("reset").addEventListener("click", () => {
   for (const [id, value] of Object.entries(DEFAULTS)) $(id).value = value;
   for (const [id, value] of Object.entries(FLAGS)) $(id).checked = value;
   saveSettings();
-  renderTools();
   applyTheme();
   applyView();
 });
@@ -2539,7 +2508,6 @@ fetch("auth/config")
     serverNews = c.news === true;
     $("news-note").hidden = !serverNews;
     $("search-setting").hidden = !serverSearch;
-    renderTools();
     countEvent("page");
     $("side-feedback").hidden = !serverHistory;
     showSurveyIfDue();
