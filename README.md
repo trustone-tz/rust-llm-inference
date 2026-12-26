@@ -129,7 +129,7 @@ Spark X2.5/X2.6 templates take tools too, in their own call format
 (`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`), but without that
 constraint: there is no grammar for it. Novaki (`minigpt-hybrid`) uses Qwen's format, with the same
 limits and constraint, and also takes messages with `tool_calls` and `tool` results.
-For models that take tool results (Novaki, Qwen4), the chat page has a setting, off by default, that
+For models that take tool results (Novaki, Qwen4), the chat page has a setting, on by default, that
 offers the model a calculator, today's date and, with `--news-tool` or `--search`, news search. The page runs the calls
 and shows them above the reply. `--sessions 2` lets the server keep what these decisions share between messages, and
 `--preload` reads the model into memory before serving.

@@ -592,7 +592,7 @@ function noticeButton(label, onClick) {
 
 // Settings: this viewer's preferences, so a blocked or empty store just means the defaults.
 const DEFAULTS = { theme: "system", system: "", temperature: "0.3", "top-p": "0.9", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
-const FLAGS = { "raw-output": false, details: false, search: true, tools: false };
+const FLAGS = { "raw-output": false, details: false, search: true, tools: true };
 const STORE_KEY = "rli-chat-settings";
 
 function loadSettings() {
@@ -603,12 +603,12 @@ function loadSettings() {
   // Before 2026-12-26 every setting was saved whenever one changed, so 0.7, the default then, is
   // seldom a choice.
   if (!saved.changed && saved.temperature === "0.7") delete saved.temperature;
+  // Every switch was too, until tools were on by default (`changed` is 2 since).
+  if (saved.changed !== 2) delete saved.tools;
   for (const [id, value] of Object.entries(DEFAULTS)) $(id).value = saved[id] ?? value;
   // "raw" is what the raw-output switch was saved as when it sat in the header.
-  $("raw-output").checked = saved["raw-output"] ?? saved.raw === true;
-  $("details").checked = saved.details === true;
-  $("search").checked = saved.search !== false;
-  $("tools").checked = saved.tools === true;
+  saved["raw-output"] ??= saved.raw;
+  for (const [id, value] of Object.entries(FLAGS)) $(id).checked = saved[id] ?? value;
   applyTheme();
 }
 
@@ -620,9 +620,9 @@ function applyTheme() {
 
 function saveSettings() {
   // Only what differs from the defaults, so that a new default reaches those who left it alone.
-  const values = { changed: true };
+  const values = { changed: 2 };
   for (const [id, value] of Object.entries(DEFAULTS)) if ($(id).value !== value) values[id] = $(id).value;
-  for (const id of Object.keys(FLAGS)) values[id] = $(id).checked;
+  for (const [id, value] of Object.entries(FLAGS)) if ($(id).checked !== value) values[id] = $(id).checked;
   try {
     localStorage.setItem(STORE_KEY, JSON.stringify(values));
   } catch { /* unavailable: settings last until the page closes */ }

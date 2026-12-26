@@ -118,7 +118,7 @@ Workspace crates (dependencies flow downward only):
   chat page has a switch and shows them. Only counts and times are logged, never the query.
   `"experts": true` (admins only, `App::is_admin`) streams which experts each token of the reply ran
   (`GenParams::trace`, `Model::set_trace`; CPU layers only), which the chat page draws: `docs/expert-map.md`.
-  The chat page can offer the model tools (`toolList`, `runTool` in `chat.html`; off by default, only where
+  The chat page can offer the model tools (`toolList`, `runTool` in `chat.html`; on by default, only where
   `/v1/models` says `tools`): it runs the calls itself and sends the results back, news through `/v1/news`
   (a reply after a call is capped at 320 tokens, `MAX_AFTER_TOOL`, or 640 after news, of which Novaki gets the first 4 headlines; `--news-tool` has news for these calls only, where `--search` also searches before every reply).
   For Novaki it first asks whether a tool is needed, with examples the reply's own request leaves out (`decisionBody`). The
