@@ -29,7 +29,8 @@ TOOLS = [
     tool("get_date", "Get today's date, the day of the week and the time.", {}),
     tool("search_news", "Search recent news for a query.", {"query": {"type": "string"}}),
 ]
-DATE = {"date": "Saturday, 26 December 2026", "time": "14:35"}
+DATE = {"date": "Saturday, 26 December 2026", "time": "14:35",
+        "tarehe": "Jumamosi, 26 Desemba 2026", "saa": "saa nane na dakika thelathini na tano mchana"}
 
 # language, question, tool, right argument (a number or words of the query), what the reply must hold
 CASES = [

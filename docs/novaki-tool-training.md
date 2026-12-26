@@ -71,6 +71,12 @@ president of Kenya?"). They were not kept: the replies were no better, and one j
 in South Africa") into "President Emmerson Mnangagwa has been shot dead in South Africa." With a date or headlines
 it also added a swearing-in on that day, and it named Uhuru Kenyatta as Kenya's president.
 
+**Dates in Swahili.** Given "Saturday" and "16:10", it answered "Sasa ni saa ngapi?" with "Siku ni siku ya Jumanne
+Tarehe 26 Desemba 2026". 12 date and time questions in each language, at 6 different times: 4 right in Swahili and 9
+in English; since the result has Swahili too (`tarehe`, `saa`), 8 and 10. Several of the 8 hold the answer in a poor
+sentence. The scores above are from before that. Still to teach: the time when the time is asked for, and yes or
+no to "Leo ni Jumapili?".
+
 ## Why
 
 - **Calls follow only long requests.** In the Hermes data (`hermes-func-calling*.json`) the shortest
@@ -123,7 +129,8 @@ For each function call return a json object ... </tool_call><|end_of_turn|>
 <|assistant|>Kumi na tano ongeza saba ni 22.<|end_of_turn|>
 ```
 
-The results the page sends: `{"result": 22}`; `{"date": "Saturday, 26 December 2026", "time": "14:35"}`;
+The results the page sends: `{"result": 22}`; `{"date": "Saturday, 26 December 2026", "time": "14:35",
+"tarehe": "Jumamosi, 26 Desemba 2026", "saa": "saa nane na dakika thelathini na tano mchana"}`;
 `{"headlines": ["title, outlet, date", ...]}`; or `{"error": "..."}` from any of them. Expressions should
 use `*` and `/` rather than LaTeX's `\times`, which isn't valid inside a JSON string.
 

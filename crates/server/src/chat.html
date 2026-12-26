@@ -1196,6 +1196,23 @@ async function decideCalls(tools, measured, signal) {
   return v.choices[0].message.tool_calls ?? [];
 }
 
+// The date and time in Swahili, for a model that gets them wrong when it has to translate them. Hours
+// count from 6: 07:30 is "saa moja na dakika thelathini asubuhi".
+function swahiliDate(now) {
+  const day = ["Jumapili", "Jumatatu", "Jumanne", "Jumatano", "Alhamisi", "Ijumaa", "Jumamosi"][now.getDay()];
+  const month = ["Januari", "Februari", "Machi", "Aprili", "Mei", "Juni", "Julai", "Agosti", "Septemba", "Oktoba",
+    "Novemba", "Desemba"][now.getMonth()];
+  const ones = ["", "moja", "mbili", "tatu", "nne", "tano", "sita", "saba", "nane", "tisa"];
+  const tens = ["", "kumi", "ishirini", "thelathini", "arobaini", "hamsini"];
+  const number = (n) => [tens[Math.floor(n / 10)], ones[n % 10]].filter(Boolean).join(" na ");
+  const h = now.getHours(), m = now.getMinutes();
+  const part = h < 4 || h >= 19 ? "usiku" : h < 6 ? "alfajiri" : h < 12 ? "asubuhi" : h < 16 ? "mchana" : "jioni";
+  return {
+    tarehe: `${day}, ${now.getDate()} ${month} ${now.getFullYear()}`,
+    saa: `saa ${number((h + 6) % 12 || 12)}${m ? ` na dakika ${number(m)}` : ""} ${part}`,
+  };
+}
+
 // + - * / % and brackets, read by hand: the expression is the model's text, never run as code.
 function calculate(text) {
   // Models write LaTeX's \times unescaped in JSON, where \t is a tab.
@@ -1250,7 +1267,8 @@ async function runTool({ name, arguments: json }, turn, signal) {
       const now = new Date();
       const date = now.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
       const time = now.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-      return { content: JSON.stringify({ date, time }), shown: `Checked the date: ${date}, ${time}` };
+      const swahili = modelToolExamples ? swahiliDate(now) : {};
+      return { content: JSON.stringify({ date, time, ...swahili }), shown: `Checked the date: ${date}, ${time}` };
     }
     if (name === "search_news") {
       shown = `Searched the news: ${args.query}`;
