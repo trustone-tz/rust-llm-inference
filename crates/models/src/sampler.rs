@@ -17,7 +17,7 @@ pub struct SamplerConfig {
 impl Default for SamplerConfig {
     fn default() -> Self {
         Self {
-            temperature: 0.8,
+            temperature: 0.7,
             top_k: 40,
             top_p: 0.95,
             repeat_penalty: 1.1,
