@@ -267,7 +267,11 @@ fn boolean(req: &Value, k: &str) -> Result<bool, String> {
     }
 }
 
-/// Sampling parameters with OpenAI's defaults (temperature 1, top_p 1), and the server's repetition
+/// The temperature of a request that doesn't give one, as the chat page's. OpenAI's is 1, where a
+/// small model wanders.
+const TEMPERATURE: f64 = 0.7;
+
+/// Sampling parameters: `TEMPERATURE`, OpenAI's other defaults (top_p 1), and the server's repetition
 /// penalty, `penalty`. `top_k`, `repeat_penalty` and `seed` are accepted as extensions.
 pub fn gen_params(req: &Value, room: usize, penalty: f32) -> Result<GenParams, String> {
     let max_tokens = match whole(req, "max_completion_tokens")? {
@@ -282,7 +286,7 @@ pub fn gen_params(req: &Value, room: usize, penalty: f32) -> Result<GenParams, S
     if whole(req, "n")?.is_some_and(|n| n != 1) {
         return Err("`n` must be 1".into());
     }
-    let temperature = number(req, "temperature")?.unwrap_or(1.0) as f32;
+    let temperature = number(req, "temperature")?.unwrap_or(TEMPERATURE) as f32;
     if !(0.0..=2.0).contains(&temperature) {
         return Err("temperature must be between 0 and 2".into());
     }
@@ -1229,7 +1233,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gen_params_use_openai_defaults_and_clamp_to_context() {
+    fn gen_params_have_defaults_and_clamp_to_context() {
         let p = gen_params(&json!({"max_tokens": 10_000, "seed": 3}), 100, 1.0).unwrap();
         assert_eq!(p.max_tokens, 100);
         assert_eq!(
@@ -1239,7 +1243,7 @@ mod tests {
                 p.sampler.top_k,
                 p.sampler.seed
             ),
-            (1.0, 1.0, 0, 3)
+            (0.7, 1.0, 0, 3)
         );
         assert!(gen_params(&json!({"temperature": 5}), 10, 1.0).is_err());
     }
