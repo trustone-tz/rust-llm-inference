@@ -1196,9 +1196,13 @@ function decisionBody(tools) {
     const call = x.tool && { id: `example${i}`, type: "function", function: { name: x.tool, arguments: JSON.stringify(x.arguments) } };
     messages.push(call ? { role: "assistant", content: null, tool_calls: [call] } : { role: "assistant", content: none });
   });
-  // The last exchange too, for a question that goes on from it.
+  // The last exchange too, for a question that goes on from it, as the examples have it: with the calls
+  // made or `none`, not the reply. After a reply Novaki called nothing for "And in Dodoma?".
   const recent = turns.slice(Math.max(skip, turns.length - 3));
-  messages.push(...recent.map((t, i) => ({ role: t.role, content: i < recent.length - 1 ? t.text.slice(0, 300) : t.text })));
+  recent.forEach((t, i) => {
+    if (t.role === "user") messages.push({ role: "user", content: i < recent.length - 1 ? t.text.slice(0, 300) : t.text });
+    else messages.push(t.calls?.length ? { role: "assistant", content: null, tool_calls: t.calls } : { role: "assistant", content: none });
+  });
   return { messages, tools, temperature: 0, max_tokens: 96, stop: [none] };
 }
 
@@ -1254,6 +1258,16 @@ function townNamed(city) {
     return text.slice(i, i + wanted.length) + text.slice(i + wanted.length).match(/^\p{L}*/u)[0];
   }
   return undefined;
+}
+
+// The call as it is run and sent back to the model: Novaki's to get_weather with the town asked about.
+function corrected(call) {
+  if (!modelToolExamples || call.function.name !== "get_weather") return call;
+  let city;
+  try {
+    city = townNamed(JSON.parse(call.function.arguments).city);
+  } catch { /* Not JSON: the usual town. */ }
+  return { ...call, function: { name: "get_weather", arguments: JSON.stringify({ city }) } };
 }
 
 // The weather as a sentence in English and one in Swahili, for the model to answer from. `code` is the
@@ -1343,7 +1357,7 @@ async function runTool({ name, arguments: json }, turn, signal) {
       return { content: JSON.stringify({ headlines: read }), shown: `${shown} → ${headlines.length} found` };
     }
     if (name === "get_weather") {
-      const city = modelToolExamples ? townNamed(args.city) : args.city;
+      const { city } = args;
       shown = city ? `Checked the weather: ${city}` : "Checked the weather";
       const response = await fetch("v1/weather", { method: "POST", headers: authHeaders(), body: JSON.stringify({ city }), signal });
       const v = await response.json().catch(() => null);
@@ -1614,7 +1628,7 @@ function saveConversation() {
   chats.set(chatId, {
     title: turns[0].text.trim().replace(/\s+/g, " ").slice(0, 80),
     updated: Date.now(),
-    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback, steps: t.steps })),
+    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback, steps: t.steps, calls: t.calls })),
     session: { ...session },
     skip,
   });
@@ -1726,7 +1740,7 @@ function restore(data) {
       continue;
     }
     const turn = newAssistantTurn();
-    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback, steps: t.steps });
+    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback, steps: t.steps, calls: t.calls });
     renderBody(turn);
     renderSteps(turn);
     addAssistantFooter(turn);
@@ -1870,7 +1884,9 @@ function sentTurns() {
   return sent.filter((t, i) => !again(t, i) && !(t.role === "user" && again(sent[i + 1], i + 1)));
 }
 function requestBody(called, tools, round) {
-  const messages = sentTurns().map((t) => ({ role: t.role, content: t.text }));
+  // After a call Novaki gets the question and the result alone: beside earlier replies it repeats those.
+  const sent = called.length && modelToolExamples ? turns.slice(-1) : sentTurns();
+  const messages = sent.map((t) => ({ role: t.role, content: t.text }));
   const system = $("system").value;
   if (system.trim()) messages.unshift({ role: "system", content: system });
   messages.push(...called);
@@ -1998,7 +2014,9 @@ async function generate(fit = true) {
 
   let failure = null;
   let stopped = false;
-  const runCalls = async (calls, said) => {
+  const runCalls = async (asked, said) => {
+    const calls = asked.map(corrected);
+    (turn.calls ??= []).push(...calls);
     called.push({ role: "assistant", content: said || null, tool_calls: calls });
     for (const c of calls) {
       const { content, shown } = await runTool(c.function, turn, abort.signal);

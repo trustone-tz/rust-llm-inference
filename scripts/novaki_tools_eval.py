@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Scores how a model on rli-server uses the chat page's tools: 50 short questions, half in Swahili.
 
-usage: python3 scripts/novaki_tools_eval.py http://127.0.0.1:8080 [--examples] [--fresh] [--no-news]
-       [--no-weather]
+usage: python3 scripts/novaki_tools_eval.py http://127.0.0.1:8080 [--examples] [--fresh] [--follow]
+       [--no-news] [--no-weather]
 (RLI_API_KEY if the server has one). --examples decides on the call as the chat page does for Novaki, with
 its rules and examples first; --chat asks after an ordinary exchange; --fresh asks 24 other
-questions; --no-news and --no-weather don't offer those tools, as a server without them.
+questions; --follow asks 20 after another exchange, some of which only that one explains; --no-news and --no-weather don't offer those tools, as a server without them.
 
 For each question that needs a tool: is the right one called, with the right arguments, and, given
 the right call and its result whatever the model did, does the reply use it. For the rest: is no
@@ -119,6 +119,34 @@ FRESH = [
     ("en", "Name three vegetables.", None, None, None),
     ("sw", "Taja mboga tatu.", None, None, None),
 ]
+# The exchange before (question, call, reply), then as CASES without what the reply must hold (`--follow`).
+ARUSHA = ("What is the weather in Arusha?", ("get_weather", {"city": "Arusha"}), "The weather in Arusha is 20°C and cloudy.")
+ARUSHA_SW = ("Hali ya hewa ya Arusha ikoje?", ("get_weather", {"city": "Arusha"}), "Arusha ni nyuzi 20 na kuna mawingu.")
+TIMES = ("What is 12 times 9?", ("calculator", {"expression": "12 * 9"}), "12 times 9 is 108.")
+FARM = ("What is a farm?", None, "A farm is land where people grow crops and keep animals.")
+KUKU = ("Kuku ni nini?", None, "Kuku ni ndege wa kufugwa.")
+FOLLOW = [
+    (("Hello", None, "Hi! How can I help you today?"), "en", "What is the weather today?", "get_weather", ""),
+    (("Mambo", None, "Poa! Nikusaidie nini?"), "sw", "Hali ya hewa leo?", "get_weather", ""),
+    (FARM, "en", "What is 14 times 6?", "calculator", 84),
+    (KUKU, "sw", "Nina 500, nikatumia 120. Zimebaki ngapi?", "calculator", 380),
+    (("Tell me a joke.", None, "Why did the chicken cross the road? To get to the other side."), "en", "What is the date today?", "get_date", None),
+    (("Asante", None, "Karibu sana!"), "sw", "Leo ni siku gani?", "get_date", None),
+    (("Who wrote Hamlet?", None, "William Shakespeare wrote Hamlet."), "en", "Any news about Kenya?", "search_news", "kenya"),
+    (("Taja matunda mawili.", None, "Embe na ndizi."), "sw", "Habari mpya za Tanzania?", "search_news", "tanzania"),
+    (ARUSHA, "en", "And in Dodoma?", "get_weather", "dodoma"),
+    (ARUSHA_SW, "sw", "Na Mbeya je?", "get_weather", "mbeya"),
+    (TIMES, "en", "Add 10 to that.", "calculator", 118),
+    (("Habari mpya za Kenya?", ("search_news", {"query": "Kenya"}), "Kenya imefungua uwanja mpya."), "sw", "Na za Uganda?", "search_news", "uganda"),
+    (FARM, "en", "Give me an example.", None, None),
+    (("Tell me about lions.", None, "Lions live in Africa and hunt in groups."), "en", "Ok thanks", None, None),
+    (ARUSHA_SW, "sw", "Asante sana", None, None),
+    (TIMES, "en", "Thank you!", None, None),
+    (KUKU, "sw", "Eleza zaidi.", None, None),
+    (ARUSHA, "en", "Why is that?", None, None),
+    (("What is the date today?", ("get_date", {}), "Today is Saturday, 26 December 2026."), "en", "Write a short poem about that day.", None, None),
+    (("Nipe kitendawili.", None, "Nyumba yangu haina mlango. Jibu: yai."), "sw", "Nipe kingine.", None, None),
+]
 CHAT = [{"role": "user", "content": "What is a farm?"},
         {"role": "assistant", "content": "A farm is land where people grow crops and keep animals."}]
 
@@ -191,10 +219,35 @@ def result(want: str, expected: object) -> tuple[dict, dict]:
     return {"query": "news"}, {"headlines": ["New stadium opens in Dodoma, Daily News, 25 Dec 2026"]}
 
 
+def follow(url: str) -> None:
+    """Only the choice of a tool, after another exchange."""
+    examples, none = page_examples() if "--examples" in sys.argv else ([], None)
+    score: dict[str, list[int]] = {}
+    for (first, call, reply), lang, question, want, expected in FOLLOW:
+        # The page shows what was decided there, not the reply.
+        answer: dict = {"role": "assistant", "content": none or reply}
+        if call and none:
+            function = {"name": call[0], "arguments": json.dumps(call[1])}
+            answer = {"role": "assistant", "content": None, "tool_calls": [{"id": "c0", "type": "function", "function": function}]}
+        said = ask(url, [*examples, {"role": "user", "content": first}, answer, {"role": "user", "content": question}], none)
+        calls = [c["function"] for c in said.get("tool_calls") or []]
+        right = not calls if want is None else bool(calls) and calls[0]["name"] == want and right_arguments(
+            want, expected, calls[0]["arguments"], f"{first} {question}" if want == "get_weather" else question)
+        s = score.setdefault("no tool when none is needed" if want is None else "right tool and arguments", [0, 0])
+        s[0] += right
+        s[1] += 1
+        print(lang, want or "none", "ok" if right else "--", f"{first} / {question}", "=>", calls[0]["name"] + calls[0]["arguments"] if calls else "no call")
+    print()
+    for what, (ok, of) in score.items():
+        print(f"{what:34} {ok}/{of}")
+
+
 def main() -> None:
     url = sys.argv[1]
     off = {f"--no-{n}": t for n, t in (("news", "search_news"), ("weather", "get_weather"))}
     TOOLS[:] = [t for t in TOOLS if t["function"]["name"] not in {off.get(a) for a in sys.argv}]
+    if "--follow" in sys.argv:
+        return follow(url)
     names = {t["function"]["name"] for t in TOOLS} | {None}
     before, none = page_examples() if "--examples" in sys.argv else ([], None)
     chat = CHAT if "--chat" in sys.argv else []

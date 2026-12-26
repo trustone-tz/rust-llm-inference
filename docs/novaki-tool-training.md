@@ -154,9 +154,13 @@ Conversations in the format below, with the page's three tools and others mixed 
    Replies have to say what the result says: given "chance of rain 80%", novaki-p5r7g answered "It will not rain in
    Dodoma today", and for Tanga "hakuna uwezekano wa mvua". Stating it in words ("rain is likely") fixed those two
    and broke others. The page shows the forecast itself above the reply.
-7. **A new question after a repeated reply**: chats where the same reply stands twice before the question, and the
-   answer goes to the question. Novaki copied such a reply, "Jua ni 100,00 fahrenheit", when asked about the
-   weather (UAT, 2026-12-26; the older model does so too). The page now sends only the last of such exchanges.
+7. **A new question after a short wrong reply**: the answer goes to the question, not back to the reply before.
+   Told "Jua ni 100,00 fahrenheit" to "Temp", Novaki said it again to "Whats weather today" (UAT, 2026-12-26), 3
+   times of 3 when replayed. For a question that needs a tool the page works around it: it decides on the call
+   without the earlier replies, and answers from the result alone. Other questions can still get the copy.
+8. **Calls that go on from the last exchange**: "And in Dodoma?" after the weather in Arusha, "Add 10 to that." after a
+   sum. With the last reply before them Novaki called nothing in 4 of 4; with the last call in its place, 3 of
+   4 were right (`--follow` in the script).
 
 A first try could be 6,000 to 10,000 conversations, with about one in four of kind 4. These numbers
 are a guess, not a measurement. Results can be computed by code, so every reply can be checked.
@@ -190,7 +194,7 @@ use `*` and `/` rather than LaTeX's `\times`, which isn't valid inside a JSON st
 
 ## Measuring a round
 
-Run the script against the round's GGUF on `rli-server`, and keep its 50 questions, and close
+Run the script against the round's GGUF on `rli-server`, and keep its questions, and close
 rewordings, out of the training data. One question moves a row by 8 to 13 points, so read small changes
 as noise. Keep the coding prompts out too: `add`, `is_even`, `reverse_string`, `largest`, `factorial`, `count_vowels`,
 `is_palindrome`, `fizzbuzz`, `is_prime`, `word_count`, `jumla(orodha)`, `average` of an empty list, and
