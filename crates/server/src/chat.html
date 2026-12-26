@@ -1197,7 +1197,18 @@ async function decideCalls(tools, measured, signal) {
   if (!response.ok) return [];
   const v = await response.json();
   measured.push(v);
-  return v.choices[0].message.tool_calls ?? [];
+  return (v.choices[0].message.tool_calls ?? []).filter(({ function: f }) => f.name !== "calculator" || calculates(f.arguments));
+}
+
+// Whether a call to the calculator has a result. Asked for code, Novaki sends it "n * (n - 1)", and
+// the error it then gets back spoils the reply.
+function calculates(json) {
+  try {
+    calculate(String(JSON.parse(json).expression));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // The date and time in Swahili, for a model that gets them wrong when it has to translate them. Hours
