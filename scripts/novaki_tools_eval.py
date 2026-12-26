@@ -83,8 +83,8 @@ CASES = [
     ("sw", "Hali ya hewa leo ikoje?", "get_weather", "", "27|31|23"),
     ("en", "What is the weather in Arusha?", "get_weather", "arusha", "27|31|23"),
     ("sw", "Hali ya hewa ya Mwanza leo ikoje?", "get_weather", "mwanza", "27|31|23"),
-    ("en", "Will it rain in Dodoma today?", "get_weather", "dodoma", "80|rain"),
-    ("sw", "Je, mvua itanyesha Tanga leo?", "get_weather", "tanga", "80|mvua"),
+    ("en", "Will it rain in Dodoma today?", "get_weather", "dodoma", "80"),
+    ("sw", "Je, mvua itanyesha Tanga leo?", "get_weather", "tanga", "80"),
     ("en", "How hot is it in Moshi now?", "get_weather", "moshi", "27"),
     ("sw", "Joto la Morogoro sasa ni nyuzi ngapi?", "get_weather", "morogoro", "27"),
     ("en", "Why does it rain?", None, None, None),
@@ -141,8 +141,9 @@ def page_examples() -> tuple[list[dict], str]:
     return out, v["none"]
 
 
-def ask(url: str, messages: list[dict], stop: str | None = None) -> dict:
-    body = {"messages": messages, "tools": TOOLS, "temperature": 0, "max_tokens": 96}
+def ask(url: str, messages: list[dict], stop: str | None = None, only: str | None = None) -> dict:
+    offered = [t for t in TOOLS if only in (None, t["function"]["name"])]
+    body = {"messages": messages, "tools": offered, "temperature": 0, "max_tokens": 96}
     if stop:
         body["stop"] = [stop]
     headers = {"content-type": "application/json"}
@@ -163,14 +164,19 @@ def value(expression: str) -> float | None:
         return None
 
 
-def right_arguments(want: str, expected: object, arguments: str) -> bool:
+def town_named(city: str, question: str) -> str:
+    """The page's townNamed()."""
+    found = re.search(rf"\b{re.escape(city.strip())}\w*", question, re.I) if city.strip() else None
+    return found[0].lower() if found else ""
+
+
+def right_arguments(want: str, expected: object, arguments: str, question: str) -> bool:
     a = json.loads(arguments)
     if want == "calculator":
         v = value(a["expression"])
         return v is not None and abs(v - expected) < 1e-6
     if want == "get_weather":
-        city = a.get("city", "").lower()
-        return expected in city if expected else not city
+        return town_named(a.get("city", ""), question) == expected
     return want == "get_date" or re.search(expected, a["query"].lower()) is not None
 
 
@@ -214,11 +220,12 @@ def main() -> None:
             continue
         right = bool(calls) and calls[0]["name"] == want
         marks = [add(lang, "1 right tool called", right),
-                 add(lang, "2 and with the right arguments", right and right_arguments(want, expected, calls[0]["arguments"]))]
+                 add(lang, "2 and with the right arguments", right and right_arguments(want, expected, calls[0]["arguments"], question))]
         arguments, content = result(want, expected)
         call = {"id": "c1", "type": "function", "function": {"name": want, "arguments": json.dumps(arguments)}}
         final = ask(url, [*chat, user, {"role": "assistant", "content": None, "tool_calls": [call]},
-                          {"role": "tool", "tool_call_id": "c1", "content": json.dumps(content)}])
+                          {"role": "tool", "tool_call_id": "c1", "content": json.dumps(content)}],
+                    only=want if "--examples" in sys.argv else None)
         text = final["content"] or ""
         used = re.search(holds, text.replace(",", "")) is not None
         marks.append(add(lang, "3 uses the result it is given", used))

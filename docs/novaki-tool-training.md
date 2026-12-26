@@ -151,6 +151,9 @@ Conversations in the format below, with the page's three tools and others mixed 
 6. **The weather**: `get_weather` with the town the question names, and with no arguments where it names none.
    Without that tool among those offered, the reply says that it can't check the weather. Asked "Whats weather
    today", Novaki makes up a temperature (seen 2026-12-26).
+   Replies have to say what the result says: given "chance of rain 80%", novaki-p5r7g answered "It will not rain in
+   Dodoma today", and for Tanga "hakuna uwezekano wa mvua". Stating it in words ("rain is likely") fixed those two
+   and broke others. The page shows the forecast itself above the reply.
 7. **A new question after a repeated reply**: chats where the same reply stands twice before the question, and the
    answer goes to the question. Novaki copied such a reply, "Jua ni 100,00 fahrenheit", when asked about the
    weather (UAT, 2026-12-26; the older model does so too). The page now sends only the last of such exchanges.

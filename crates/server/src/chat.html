@@ -508,6 +508,9 @@
     {"user": "Toa 300 kutoka 900.", "tool": "calculator", "arguments": {"expression": "900 - 300"}},
     {"user": "Mwaka una miezi mingapi?"},
     {"user": "How is the weather now?", "tool": "get_weather", "arguments": {}},
+    {"user": "What is a thunderstorm?"},
+    {"user": "Je, kuna baridi leo?", "tool": "get_weather", "arguments": {}},
+    {"user": "Mawingu ni nini?"},
     {"user": "Saa ngapi sasa?", "tool": "get_date", "arguments": {}},
     {"user": "How many weeks are in a month?"},
     {"user": "Andika barua fupi kwa rafiki."},
@@ -1148,6 +1151,9 @@ function addAssistantFooter(turn) {
     turn.node.append(el("p", "news-note", "@@NAME@@ only saw the headlines and may have made up details. Check the links."));
     turn.node.append(sourcesList(turn.sources));
   }
+  if (turn.steps?.some((s) => s.startsWith("Checked the weather") && s.includes("Open-Meteo"))) {
+    turn.node.append(el("p", "news-note", "@@NAME@@ may misread the forecast. The line above the reply is the real one."));
+  }
   turn.node.append(turn.footer);
   renderStats(turn);
 }
@@ -1234,6 +1240,20 @@ function swahiliDate(now) {
     tarehe: `${day}, ${now.getDate()} ${month} ${now.getFullYear()}`,
     saa: `saa ${number((h + 6) % 12 || 12)}${m ? ` na dakika ${number(m)}` : ""} ${part}`,
   };
+}
+
+// The town of a call as the last messages write it, or none if they don't name it: Novaki asks for one of
+// the examples' towns when the question has none, and for "Moro" when it says Morogoro.
+function townNamed(city) {
+  const wanted = String(city ?? "").trim().toLowerCase();
+  if (!wanted) return undefined;
+  const text = turns.slice(Math.max(skip, turns.length - 3)).map((t) => t.text).join("\n");
+  const words = text.toLowerCase();
+  for (let i = words.indexOf(wanted); i >= 0; i = words.indexOf(wanted, i + 1)) {
+    if (/\p{L}/u.test(words[i - 1] ?? "")) continue;
+    return text.slice(i, i + wanted.length) + text.slice(i + wanted.length).match(/^\p{L}*/u)[0];
+  }
+  return undefined;
 }
 
 // The weather as a sentence in English and one in Swahili, for the model to answer from. `code` is the
@@ -1323,12 +1343,13 @@ async function runTool({ name, arguments: json }, turn, signal) {
       return { content: JSON.stringify({ headlines: read }), shown: `${shown} → ${headlines.length} found` };
     }
     if (name === "get_weather") {
-      shown = args.city ? `Checked the weather: ${args.city}` : "Checked the weather";
-      const response = await fetch("v1/weather", { method: "POST", headers: authHeaders(), body: JSON.stringify({ city: args.city }), signal });
+      const city = modelToolExamples ? townNamed(args.city) : args.city;
+      shown = city ? `Checked the weather: ${city}` : "Checked the weather";
+      const response = await fetch("v1/weather", { method: "POST", headers: authHeaders(), body: JSON.stringify({ city }), signal });
       const v = await response.json().catch(() => null);
       if (!response.ok) throw new Error(v?.error?.message ?? `the server answered ${response.status}`);
       const text = weatherText(v);
-      const usual = args.city ? "" : " (the usual town: none was named)";
+      const usual = city ? "" : " (the usual town: none was named)";
       return { content: JSON.stringify(modelToolExamples ? text : { weather: text.weather }),
         shown: `${shown} → ${text.weather}${usual} Source: Open-Meteo.com` };
     }
@@ -1994,7 +2015,9 @@ async function generate(fit = true) {
       const calls = await decideCalls(tools, measured, abort.signal);
       if (run !== runId) return;
       if (calls.length) await runCalls(calls);
-      else tools = null; // An ordinary reply, as with tools off.
+      // An ordinary reply without calls, as with tools off. After one, only the tools it called: with all
+      // of them there Novaki made less of the results.
+      tools = calls.length ? tools.filter((t) => calls.some((c) => c.function.name === t.function.name)) : null;
       if (run !== runId) return;
     }
     for (let round = 0; ; round += 1) {
