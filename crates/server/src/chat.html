@@ -147,6 +147,7 @@
   details.think div { white-space: pre-wrap; padding-left: 12px; border-left: 2px solid var(--line); }
   .steps { margin: 0 0 8px; padding: 0; list-style: none; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
   .steps li { margin: 2px 0; }
+  .news-note { margin: 12px 0 0; color: var(--muted); font-size: 14px; }
   details.sources { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
   details.sources summary { cursor: pointer; min-height: 28px; }
   details.sources ol { margin: 4px 0 0; padding-left: 22px; }
@@ -1134,7 +1135,10 @@ function addAssistantFooter(turn) {
     renderRating(turn);
   }
   turn.footer.append(turn.stats);
-  if (turn.sources?.length) turn.node.append(sourcesList(turn.sources));
+  if (turn.sources?.length) {
+    turn.node.append(el("p", "news-note", "@@NAME@@ only saw the headlines and may have made up details. Check the links."));
+    turn.node.append(sourcesList(turn.sources));
+  }
   turn.node.append(turn.footer);
   renderStats(turn);
 }
@@ -1278,7 +1282,7 @@ function renderSteps(turn) {
 // the news feed's, not the model's.
 function sourcesList(sources) {
   const details = el("details", "sources");
-  details.append(el("summary", "", `News used (${sources.length})`));
+  details.append(el("summary", "", `News found (${sources.length})`));
   const list = el("ol");
   for (const s of sources) {
     const item = el("li");

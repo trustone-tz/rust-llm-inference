@@ -48,6 +48,29 @@ Tried and worse: the examples in the reply's request too (phrases and languages 
 ordinary replies); examples with a date in the result (the model gave that date as today's); fewer
 examples without a call (a tool for half the ordinary questions).
 
+## Replies that go beyond the result (2026-12-26, novaki-p5r6g on UAT)
+
+**News.** Novaki gets each headline's title, outlet and date, never the article, and writes as if it had
+read it. "Join the EU Youth Sounding Board in Tanzania!, EEAS" became a meeting of the "European Union Youth
+(UEFA)" for "young people aged 18-25"; "Mulhat's next move, Unicef" became a UNICEF Youth Forum in Arusha. An
+instruction beside the headlines to add nothing didn't help: novaki-sw2 copied it into its replies. The page now
+says under such replies that details may be made up.
+
+**Who holds an office now.** "Who is the current president of ...?" for Tanzania, Kenya, Uganda, Rwanda, South
+Africa and Zimbabwe, in English and Swahili; replies that hold the right name (nothing else in them is counted):
+
+| Novaki answers from | Right name |
+|---|---:|
+| Memory, no tool offered | 1/12 |
+| A date check, which is what it chooses | 7/12 |
+| 4 real headlines for "<country> president" | 7/12 |
+
+Three examples in the page made it search for 6 of 6 such questions, and for past ones too ("Who was the first
+president of Kenya?"). They were not kept: the replies were no better, and one joined two headlines
+("Zimbabwe: President Mnangagwa Warns Against Tribalism" and "Prominent Zimbabwean anti-sanctions activist shot dead
+in South Africa") into "President Emmerson Mnangagwa has been shot dead in South Africa." With a date or headlines
+it also added a swearing-in on that day, and it named Uhuru Kenyatta as Kenya's president.
+
 ## Why
 
 - **Calls follow only long requests.** In the Hermes data (`hermes-func-calling*.json`) the shortest
@@ -69,6 +92,10 @@ Conversations in the format below, with the page's three tools and others mixed 
 3. **The whole exchange**: call, result, then a short reply that states the result in the language of
    the question. Include dates and days to put into Swahili (Saturday, Jumamosi), and results that are
    errors, where the reply says so and invents nothing.
+   For news, the reply names the headlines with their own outlets and adds no fact, number, link or
+   explanation that isn't in them; include lists where two headlines share a person or a place, which
+   must stay apart. Where the result doesn't hold the answer (a date for "who is the president?",
+   headlines on something else), the reply says that it doesn't.
 4. **No call**: chats whose question none of the tools helps with, including ones that mention a tool's
    subject ("What is a calculator used for?"). Remove from the distractors the chats whose question
    one of their tools would answer.
