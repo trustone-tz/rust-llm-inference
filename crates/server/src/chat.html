@@ -1255,7 +1255,10 @@ async function runTool({ name, arguments: json }, turn, signal) {
       if (!response.ok) throw new Error(v?.error?.message ?? `the server answered ${response.status}`);
       turn.sources = v.articles;
       const headlines = v.articles.map((a) => [a.title, a.source, a.date].filter(Boolean).join(", "));
-      return { content: JSON.stringify({ headlines }), shown: `${shown} → ${headlines.length} found` };
+      // Over 6 headlines Novaki ran on to 640 tokens in 5 of 12 replies, over 4 in none of 24. An
+      // instruction beside them was copied into the reply.
+      const read = modelToolExamples ? headlines.slice(0, 4) : headlines;
+      return { content: JSON.stringify({ headlines: read }), shown: `${shown} → ${headlines.length} found` };
     }
     throw new Error("there is no such tool");
   } catch (e) {
@@ -1764,6 +1767,7 @@ function updateAction() {
 // `called`: the calls made so far in this reply and their results, as messages. `tools`: those the
 // model may call now, if any.
 const MAX_AFTER_TOOL = 320;
+const MAX_AFTER_NEWS = 640;
 function requestBody(called, tools, round) {
   const messages = turns.slice(skip).map((t) => ({ role: t.role, content: t.text }));
   const system = $("system").value;
@@ -1786,7 +1790,10 @@ function requestBody(called, tools, round) {
   const maxTokens = numberSetting("max-tokens");
   if (maxTokens !== undefined) body.max_tokens = maxTokens;
   // Novaki can go on to the limit when a call gave it nothing to say: 2048 tokens took 45 s.
-  if (called.length && modelToolExamples) body.max_tokens = Math.min(maxTokens ?? Infinity, MAX_AFTER_TOOL);
+  if (called.length && modelToolExamples) {
+    const news = called.some((m) => m.content?.startsWith('{"headlines"'));
+    body.max_tokens = Math.min(maxTokens ?? Infinity, news ? MAX_AFTER_NEWS : MAX_AFTER_TOOL);
+  }
   const seed = numberSetting("seed");
   if (seed !== undefined) body.seed = seed;
   const stop = $("stop").value.split("\n").filter((s) => s !== "");
