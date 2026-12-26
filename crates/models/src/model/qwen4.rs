@@ -34,6 +34,8 @@ use std::ops::Range;
 const TOUCH_THREADS: usize = 32;
 /// Forward passes of one token between checkpoints of the recurrent state.
 const CHECKPOINT_EVERY: usize = 512;
+/// Tokens of a pass whose checkpoint is kept beside the others.
+const CHECKPOINT_MIN: usize = 32;
 /// Prompt tokens per pass (and per [`Model::prompt_slice`]) with layers on the CPU. Each of the
 /// 256 experts then gets 16 tokens on average where 128-token chunks gave it 4, under the x86
 /// block kernel's 8 (`qdot::BLOCK_MIN_TOKENS`): CPU-only pp512 on a Core Ultra 9 285 103 -> 128
@@ -681,9 +683,12 @@ impl Model {
         }
         st.done = start + n;
         if !guess && (tokens.len() > 1 || st.due(st.done)) {
-            st.checkpoint(false);
+            // The short passes of a tool call's forced text take turns in one place: each keeping
+            // its own evicted the prompt's.
+            let keep = tokens.len() >= CHECKPOINT_MIN || st.due(st.done);
+            st.checkpoint(!keep);
             if let (Some(a), Some(state)) = (&self.accel, sess.accel.as_mut()) {
-                a.checkpoint(state.as_mut(), st.done, false);
+                a.checkpoint(state.as_mut(), st.done, !keep);
             }
         }
         sess.tokens.extend_from_slice(tokens);

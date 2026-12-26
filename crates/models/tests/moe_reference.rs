@@ -432,3 +432,41 @@ fn a_reply_can_be_traced() {
         assert_eq!(plain.text, traced.text, "{file}");
     }
 }
+
+/// A recurrent state goes back only to a checkpoint. The second prompt with the same beginning
+/// leaves one at that beginning's end, from where the third goes on, writing what a new session does.
+#[test]
+fn prompts_that_share_a_beginning_go_on_from_its_end() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+    let mut e = Engine::load(format!("{dir}/tiny_qwen4.gguf")).expect("load fixture");
+    e.model.precise = true;
+    let encode = |s: &str| e.tokenizer.encode(s, false, false);
+    let shared = encode(&"the quick brown fox jumps over the lazy dog ".repeat(3));
+    assert!(shared.len() >= 32, "{} tokens", shared.len());
+    let params = rli_models::GenParams {
+        max_tokens: 6,
+        sampler: rli_models::SamplerConfig {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let run =
+        |s: &mut rli_models::Session, p: &[u32]| e.generate(s, p, &params, || false, |_| true);
+    let mut sess = e.new_session(256);
+    for (i, end) in [[1, 2, 3], [4, 5, 6], [7, 8, 9]].iter().enumerate() {
+        let p = [&shared[..], end].concat();
+        let out = run(&mut sess, &p);
+        let cached = if i < 2 { 0 } else { shared.len() };
+        assert_eq!(out.prompt_evaluated, p.len() - cached, "prompt {i}");
+        assert_eq!(
+            out.text,
+            run(&mut e.new_session(256), &p).text,
+            "prompt {i}"
+        );
+        // Forced text, as in a tool call: short passes, which must not evict the checkpoint.
+        for _ in 0..5 {
+            e.model.forward_rows(&mut sess, &[3, 4], 1);
+        }
+    }
+}

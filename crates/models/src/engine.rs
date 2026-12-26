@@ -79,6 +79,9 @@ pub struct GenOutput {
     pub decode_secs: f64,
 }
 
+/// Tokens a recurrent state must run again before a pass of their own is worth it.
+const SPLIT_MIN: usize = 32;
+
 /// What is left of a prompt after its last full pass goes into that pass if it is at most this long,
 /// where a pass can keep the state it had on the way ([`Model::marks`]): alone, 46 tokens took 0.7 s
 /// with Qwen4-35B-A3B's experts streamed, and 0.1 that way.
@@ -411,7 +414,11 @@ impl Engine {
         let keep = reusable(sess);
         // A recurrent state may have to start earlier than `keep`.
         let from = sess.resume_at(keep);
-        sess.truncate(keep, kv_dim);
+        // Then a pass ends at `keep` and leaves a checkpoint there: prompts that share a beginning
+        // go on from its very end from the third on.
+        let split = keep - from >= SPLIT_MIN && self.model.accelerator().is_none();
+        let start = if split { from } else { keep };
+        sess.truncate(start, kv_dim);
 
         let mut out = GenOutput {
             text: String::new(),
@@ -424,7 +431,7 @@ impl Engine {
             prefill_secs: 0.0,
             decode_secs: 0.0,
         };
-        let to_eval = &prompt[keep..];
+        let to_eval = &prompt[start..];
         let mut evaluated = 0;
         let mut last = None;
         while evaluated < to_eval.len() {
@@ -433,9 +440,12 @@ impl Engine {
             let rest = if self.model.marks() { PROMPT_REST } else { 0 };
             let slice = self.model.prompt_slice();
             let mut n = if left <= slice + rest { left } else { slice };
+            if start + evaluated < keep {
+                n = n.min(keep - start - evaluated);
+            }
             // The cache gets the state at the end of every block: that of a pass, or on its way.
             let mut marks = Vec::new();
-            if let Some((c, to)) = cache.map(|c| (c, c.to_boundary(keep + evaluated)))
+            if let Some((c, to)) = cache.map(|c| (c, c.to_boundary(start + evaluated)))
                 && to < n
             {
                 if n < left {
@@ -448,7 +458,7 @@ impl Engine {
             }
             let slice = &to_eval[evaluated..evaluated + n];
             if evaluated > 0 && is_cancelled() {
-                out.prompt_evaluated = keep + evaluated - from;
+                out.prompt_evaluated = start + evaluated - from;
                 out.finish = Finish::Cancelled;
                 out.prefill_secs = t0.elapsed().as_secs_f64();
                 return out;
@@ -456,7 +466,7 @@ impl Engine {
             evaluated += slice.len();
             let (at, rows) = (sess.len(), usize::from(evaluated == to_eval.len()));
             // The first pass's own come first: it waits for them.
-            let done = keep + evaluated;
+            let done = start + evaluated;
             let from = if evaluated == n { done - n } else { done };
             let to = done + self.model.prompt_slice() + PROMPT_REST;
             let soon = from..prompt.len().min(to);
