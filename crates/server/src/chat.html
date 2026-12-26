@@ -1805,8 +1805,16 @@ function updateAction() {
 // model may call now, if any.
 const MAX_AFTER_TOOL = 320;
 const MAX_AFTER_NEWS = 640;
+// Novaki copies a reply that stands in the chat twice, whatever it is asked next: of exchanges with the
+// same reply it is sent the last. Other models get them all.
+function sentTurns() {
+  const sent = turns.slice(skip);
+  if (!modelToolExamples) return sent;
+  const again = (t, i) => t?.role === "assistant" && sent.some((u, j) => j > i && u.role === t.role && u.text.trim() === t.text.trim());
+  return sent.filter((t, i) => !again(t, i) && !(t.role === "user" && again(sent[i + 1], i + 1)));
+}
 function requestBody(called, tools, round) {
-  const messages = turns.slice(skip).map((t) => ({ role: t.role, content: t.text }));
+  const messages = sentTurns().map((t) => ({ role: t.role, content: t.text }));
   const system = $("system").value;
   if (system.trim()) messages.unshift({ role: "system", content: system });
   messages.push(...called);
