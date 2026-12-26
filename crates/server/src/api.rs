@@ -312,6 +312,12 @@ pub fn gen_params(req: &Value, room: usize, penalty: f32) -> Result<GenParams, S
     })
 }
 
+/// Whether the model's chat format takes past calls and their results back: Qwen4's and
+/// minimal-llm's do.
+fn replays_tools(engine: &Engine) -> bool {
+    engine.chat_defaults.tools == Some(ToolFormat::Qwen4) || engine.template == ChatTemplate::Hybrid
+}
+
 /// The request's tools, if it has any and `tool_choice` lets the model call them. `None` when it
 /// has none; `Some(empty)` for `tool_choice: "none"`, which keeps the request a tools request
 /// (thinking stays off) but shows the model no tools.
@@ -328,7 +334,7 @@ pub fn parse_tool_request(req: &Value, engine: &Engine) -> Result<Option<Vec<Too
     if engine.chat_defaults.tools.is_none() {
         return Err("this model's chat template has no tool-call format".into());
     }
-    // Qwen4's format takes any schema; it and minimal-llm's replay calls and their results.
+    // Qwen4's format takes any schema; the others a subset.
     let agent = engine.chat_defaults.tools == Some(ToolFormat::Qwen4);
     let tools = if agent {
         tools::parse_any_tools(v)?
@@ -349,8 +355,7 @@ pub fn parse_tool_request(req: &Value, engine: &Engine) -> Result<Option<Vec<Too
         Some(_) => return Err("`parallel_tool_calls` must be a boolean".into()),
     }
     let msgs = req.get("messages").and_then(Value::as_array);
-    let replays = agent || engine.template == ChatTemplate::Hybrid;
-    if !replays
+    if !replays_tools(engine)
         && msgs.is_some_and(|m| {
             m.iter().any(|m| {
                 m.get("role").and_then(Value::as_str) == Some("tool")
@@ -578,8 +583,13 @@ pub fn handle(
             if let Some(grid) = app.expert_grid().filter(|_| app.is_admin(&user)) {
                 body["data"][0]["experts"] = grid;
             }
+            // The chat page can offer tools: the model's calls and their results can be sent back.
+            if replays_tools(&app.engine) {
+                body["data"][0]["tools"] = json!(true);
+            }
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
+        ("POST", "/v1/news") => news(app, &req.body, w),
         ("POST", "/v1/chat/completions") => complete(app, &user, &req.body, true, w, gone),
         ("POST", "/v1/completions") => complete(app, &user, &req.body, false, w, gone),
         ("GET", "/admin") if app.reports() => {
@@ -616,6 +626,7 @@ pub fn handle(
             | "/livez"
             | "/auth/config"
             | "/v1/models"
+            | "/v1/news"
             | "/v1/chat/completions"
             | "/v1/completions",
         ) => http::respond(w, 405, json_ct, &error_body("method not allowed")),
@@ -944,6 +955,30 @@ fn search_first(s: &Search, messages: &mut [Message]) -> Value {
         last.content = search::prompt(&last.content, &articles, s.swahili(), search::today());
     }
     Value::Array(articles.iter().map(search::Article::to_json).collect())
+}
+
+/// `/v1/news`: the headlines for `query`, for the chat page's `search_news` tool (`--search`).
+fn news(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
+    let respond =
+        |w: &mut _, status, msg| http::respond(w, status, "application/json", &error_body(msg));
+    let Some(search) = &app.search else {
+        return respond(w, 404, "news search is off on this server");
+    };
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let Some(query) = body["query"].as_str().filter(|q| !q.trim().is_empty()) else {
+        return respond(w, 400, "`query` must be a non-empty string");
+    };
+    match search.find(query) {
+        Ok(found) => {
+            let found: Vec<Value> = found.iter().map(search::Article::to_json).collect();
+            let body = json!({"articles": found}).to_string();
+            http::respond(w, 200, "application/json", body.as_bytes())
+        }
+        Err(e) => {
+            eprintln!("search failed: {e}");
+            respond(w, 502, "the news search failed; try again")
+        }
+    }
 }
 
 /// A row per token: expert and weight in hundredths, for each layer's experts in turn.

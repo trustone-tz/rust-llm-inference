@@ -1,0 +1,79 @@
+# Teaching Novaki to use the chat page's tools
+
+For the training project (minimal-llm). The chat page can offer Novaki a calculator, today's date
+and news search (Settings, "Let the model use tools"), run the calls it makes and send back the
+results. The server and page work; the model rarely calls anything. This says what it needs to learn
+and how to measure it.
+
+## Where it stands (2026-12-26, novaki-sw2, Q8_0)
+
+`python3 scripts/novaki_tools_eval.py <server url>` asks 40 short questions:
+
+| | English | Swahili | Goal |
+|---|---:|---:|---:|
+| 1. Right tool called | 0/12 | 0/12 | 10/12 each |
+| 2. And with the right arguments | 0/12 | 0/12 | 9/12 each |
+| 3. Uses the result it is given | 12/12 | 8/12 | 11/12 each |
+| 4. No tool when none is needed | 8/8 | 8/8 | 7/8 each |
+
+Row 4 means nothing while row 1 is 0: a model that never calls passes it. Row 3 counts a reply that
+holds the answer, and several of the Swahili ones are in English. novaki-p5 and novaki-p5r6 called no
+tool either, on 12 questions much like these.
+
+## Why
+
+- **Calls follow only long requests.** In the Hermes data (`hermes-func-calling*.json`) the shortest
+  request is 239 characters and the median about 1,700. Six of the English questions, reworded as such
+  requests, got a call 6 times out of 6; short, 0 of 12. The prompt isn't the cause: the training
+  prompt word for word gives the same.
+- **Short questions with tools are probably taught as "answer directly".** `toolcall-distract` gives
+  20,411 ordinary chats a tool list and keeps their plain replies.
+- **The choice between tools is weak.** Of those six calls, three named the right tool.
+
+## What to add
+
+Conversations in the format below, with the page's three tools and others mixed in, half in Swahili:
+
+1. **Short questions that need a tool** (5 to 25 words, everyday wording): sums in digits and in
+   words, percentages, prices and change, today's date, day, time and year, recent news.
+2. **Several tools offered, one right**: 2 to 6 tools in random order, so the choice is learned from
+   the question.
+3. **The whole exchange**: call, result, then a short reply that states the result in the language of
+   the question. Include dates and days to put into Swahili (Saturday, Jumamosi), and results that are
+   errors, where the reply says so and invents nothing.
+4. **No call**: chats whose question none of the tools helps with, including ones that mention a tool's
+   subject ("What is a calculator used for?"). Remove from the distractors the chats whose question
+   one of their tools would answer.
+
+A first try could be 6,000 to 10,000 conversations, with about one in four of kind 4. These numbers
+are a guess, not a measurement. Results can be computed by code, so every reply can be checked.
+
+## Format
+
+What the server renders for the model, and so what `sft::encode_chat` should give (`chat.rs`,
+`render_hybrid`; line breaks between turns added here for reading):
+
+```
+<|system|>You are a function calling AI model. ... <tools>
+[{"type": "function", "function": {"name": "calculator", ...}}, ...]
+</tools>
+For each function call return a json object ... </tool_call><|end_of_turn|>
+<|user|>Kumi na tano ongeza saba ni ngapi?<|end_of_turn|>
+<|assistant|><tool_call>
+{"name": "calculator", "arguments": {"expression": "15 + 7"}}
+</tool_call><|end_of_turn|>
+<|tool_result|><tool_response>
+{"name": "calculator", "content": {"result": 22}}
+</tool_response><|end_of_turn|>
+<|assistant|>Kumi na tano ongeza saba ni 22.<|end_of_turn|>
+```
+
+The results the page sends: `{"result": 22}`; `{"date": "Saturday, 26 December 2026", "time": "14:35"}`;
+`{"headlines": ["title, outlet, date", ...]}`; or `{"error": "..."}` from any of them. Expressions should
+use `*` and `/` rather than LaTeX's `\times`, which isn't valid inside a JSON string.
+
+## Measuring a round
+
+Run the script against the round's GGUF on `rli-server`, and keep its 40 questions, and close
+rewordings, out of the training data. One question moves a row by 8 to 13 points, so read small changes
+as noise. The Swahili questions were drafted by Claude and still need a speaker's check.

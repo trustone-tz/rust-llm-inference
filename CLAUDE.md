@@ -118,6 +118,9 @@ Workspace crates (dependencies flow downward only):
   chat page has a switch and shows them. Only counts and times are logged, never the query.
   `"experts": true` (admins only, `App::is_admin`) streams which experts each token of the reply ran
   (`GenParams::trace`, `Model::set_trace`; CPU layers only), which the chat page draws: `docs/expert-map.md`.
+  The chat page can offer the model tools (`toolList`, `runTool` in `chat.html`; off by default, only where
+  `/v1/models` says `tools`): it runs the calls itself and sends the results back, news through `/v1/news`. The
+  server never answers in the model's place. Scores: `scripts/novaki_tools_eval.py`, `docs/novaki-tool-training.md`.
 
 Design points that span files:
 

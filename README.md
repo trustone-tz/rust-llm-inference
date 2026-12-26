@@ -129,6 +129,9 @@ Spark X2.5/X2.6 templates take tools too, in their own call format
 (`<tool_call>name<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>`), but without that
 constraint: there is no grammar for it. Novaki (`minigpt-hybrid`) uses Qwen's format, with the same
 limits and constraint, and also takes messages with `tool_calls` and `tool` results.
+For models that take tool results (Novaki, Qwen4), the chat page has a setting, off by default, that
+offers the model a calculator, today's date and, with `--search`, news search. The page runs the calls
+and shows them above the reply.
 
 Qwen4 takes what coding agents send: parameters of any JSON schema, and messages with
 `tool_calls`, `reasoning_content` and `tool` results. Its calls are constrained to the listed

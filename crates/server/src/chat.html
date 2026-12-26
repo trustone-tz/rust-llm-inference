@@ -145,6 +145,8 @@
   details.think { margin: 0 0 10px; color: var(--muted); font-size: 14px; }
   details.think summary { cursor: pointer; min-height: 28px; }
   details.think div { white-space: pre-wrap; padding-left: 12px; border-left: 2px solid var(--line); }
+  .steps { margin: 0 0 8px; padding: 0; list-style: none; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
+  .steps li { margin: 2px 0; }
   details.sources { margin: 8px 0 0; color: var(--muted); font-size: 14px; }
   details.sources summary { cursor: pointer; min-height: 28px; }
   details.sources ol { margin: 4px 0 0; padding-left: 22px; }
@@ -412,6 +414,8 @@
       <small>0 to 1; picks only among the likeliest tokens that together make up this share. 1 is all of them. Empty restores 0.9.</small>
     </label>
     <label class="check" id="search-setting" hidden><input id="search" type="checkbox">Search the news before answering</label>
+    <label class="check" id="tools-setting" hidden><input id="tools" type="checkbox">Let the model use tools (experimental)</label>
+    <small id="tools-note" hidden>It can call a calculator, today's date and, where the server has it, news search. It may pick the wrong tool or ignore the result. Each reply shows the tools used.</small>
     <details id="advanced"><summary>Advanced</summary><div>
     <label>Max tokens
       <input id="max-tokens" type="number" min="1" step="1">
@@ -504,6 +508,8 @@ let signInNeeded = false;
 let serverHistory = false;
 // The server searches the news before replies (`--search`); the page can turn it off per request.
 let serverSearch = false;
+// The model's chat format takes tool results, so the page can run the calls it makes.
+let modelTools = false;
 const input = $("input");
 
 // Model output is untrusted. It reaches the page only through text nodes and textContent; this
@@ -544,7 +550,7 @@ function noticeButton(label, onClick) {
 
 // Settings: this viewer's preferences, so a blocked or empty store just means the defaults.
 const DEFAULTS = { theme: "system", system: "", temperature: "0.7", "top-p": "0.9", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
-const FLAGS = { "raw-output": false, details: false, search: true };
+const FLAGS = { "raw-output": false, details: false, search: true, tools: false };
 const STORE_KEY = "rli-chat-settings";
 
 function loadSettings() {
@@ -557,6 +563,7 @@ function loadSettings() {
   $("raw-output").checked = saved["raw-output"] ?? saved.raw === true;
   $("details").checked = saved.details === true;
   $("search").checked = saved.search !== false;
+  $("tools").checked = saved.tools === true;
   applyTheme();
 }
 
@@ -1091,6 +1098,106 @@ function addAssistantFooter(turn) {
   renderStats(turn);
 }
 
+// Tools the page offers the model where the reader has turned them on. The model decides whether
+// to call one; the page runs it and sends back the result, and the model writes the reply.
+const toolsOn = () => modelTools && $("tools").checked;
+// Rounds of calls in one reply; after these the model has to answer.
+const MAX_TOOL_ROUNDS = 3;
+
+const tool = (name, description, properties) => ({ type: "function", function: { name, description,
+  parameters: { type: "object", properties, required: Object.keys(properties), additionalProperties: false } } });
+
+function toolList() {
+  const list = [
+    tool("calculator", "Work out an arithmetic expression, for example 12 * 4.", { expression: { type: "string" } }),
+    tool("get_date", "Get today's date, the day of the week and the time.", {}),
+  ];
+  // Not offered to a reader who has turned news search off: the query goes to Google.
+  if (serverSearch && $("search").checked) {
+    list.push(tool("search_news", "Search recent news for a query.", { query: { type: "string" } }));
+  }
+  return list;
+}
+
+// + - * / % and brackets, read by hand: the expression is the model's text, never run as code.
+function calculate(text) {
+  // Models write LaTeX's \times unescaped in JSON, where \t is a tab.
+  const tokens = text.slice(0, 200).replace(/\\times|\times|[×·]|\bx\b|\bof\b/g, "*").replace(/\\div|÷/g, "/").replace(/−/g, "-")
+    .replace(/(\d),(?=\d{3}(?!\d))/g, "$1").match(/\d+\.?\d*|\.\d+|\S/g) ?? [];
+  let at = 0;
+  const bad = () => { throw new Error("not an arithmetic expression"); };
+  const value = () => {
+    const t = tokens[at++];
+    let v;
+    if (t === "-") return -value();
+    if (t === "(") {
+      v = sum();
+      if (tokens[at++] !== ")") bad();
+    } else {
+      v = /^[\d.]/.test(t ?? "") ? Number(t) : bad();
+    }
+    while (tokens[at] === "%") {
+      at += 1;
+      v /= 100;
+    }
+    return v;
+  };
+  const product = () => {
+    let v = value();
+    while (tokens[at] === "*" || tokens[at] === "/") v = tokens[at++] === "*" ? v * value() : v / value();
+    return v;
+  };
+  const sum = () => {
+    let v = product();
+    while (tokens[at] === "+" || tokens[at] === "-") v = tokens[at++] === "+" ? v + product() : v - product();
+    return v;
+  };
+  const v = sum();
+  if (at < tokens.length) bad();
+  if (!Number.isFinite(v)) throw new Error("no result: division by zero or too large");
+  return Number(v.toPrecision(12)); // 0.1 + 0.2 is 0.3
+}
+
+// Runs one call: `content` is what the model reads, `shown` what the reader does.
+async function runTool({ name, arguments: json }, turn, signal) {
+  let shown = `Used ${name}`;
+  try {
+    const args = JSON.parse(json || "{}");
+    if (name === "calculator") {
+      const expression = String(args.expression).replace(/\\times|\times/g, "×");
+      shown = `Used the calculator: ${expression}`;
+      const result = calculate(expression);
+      return { content: JSON.stringify({ result }), shown: `${shown} → ${result}` };
+    }
+    if (name === "get_date") {
+      const now = new Date();
+      const date = now.toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+      const time = now.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+      return { content: JSON.stringify({ date, time }), shown: `Checked the date: ${date}, ${time}` };
+    }
+    if (name === "search_news") {
+      shown = `Searched the news: ${args.query}`;
+      const response = await fetch("v1/news", { method: "POST", headers: authHeaders(), body: JSON.stringify({ query: args.query }), signal });
+      const v = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(v?.error?.message ?? `the server answered ${response.status}`);
+      turn.sources = v.articles;
+      const headlines = v.articles.map((a) => [a.title, a.source, a.date].filter(Boolean).join(", "));
+      return { content: JSON.stringify({ headlines }), shown: `${shown} → ${headlines.length} found` };
+    }
+    throw new Error("there is no such tool");
+  } catch (e) {
+    if (e.name === "AbortError") throw e;
+    return { content: JSON.stringify({ error: e.message }), shown: `${shown} → failed: ${e.message}` };
+  }
+}
+
+function renderSteps(turn) {
+  if (!turn.steps?.length) return;
+  turn.stepList ??= el("ul", "steps");
+  turn.stepList.replaceChildren(...turn.steps.map((s) => el("li", "", s)));
+  turn.node.insertBefore(turn.stepList, turn.body);
+}
+
 // The headlines the server searched for and put before the question (`--search`). Their links are
 // the news feed's, not the model's.
 function sourcesList(sources) {
@@ -1338,7 +1445,7 @@ function saveConversation() {
   chats.set(chatId, {
     title: turns[0].text.trim().replace(/\s+/g, " ").slice(0, 80),
     updated: Date.now(),
-    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback })),
+    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback, steps: t.steps })),
     session: { ...session },
     skip,
   });
@@ -1450,8 +1557,9 @@ function restore(data) {
       continue;
     }
     const turn = newAssistantTurn();
-    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback });
+    Object.assign(turn, { text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback, steps: t.steps });
     renderBody(turn);
+    renderSteps(turn);
     addAssistantFooter(turn);
     turns.push(turn);
   }
@@ -1580,10 +1688,12 @@ function updateAction() {
   $("action").disabled = controller === null && (!ready || signInNeeded || !input.value.trim());
 }
 
-function requestBody() {
+// `called`: the calls made so far in this reply and their results, as messages.
+function requestBody(called, round) {
   const messages = turns.slice(skip).map((t) => ({ role: t.role, content: t.text }));
   const system = $("system").value;
   if (system.trim()) messages.unshift({ role: "system", content: system });
+  messages.push(...called);
   const body = {
     messages,
     stream: true,
@@ -1592,7 +1702,12 @@ function requestBody() {
     top_p: numberSetting("top-p"),
   };
   if (serverSearch && !$("search").checked) body.search = false;
-  if (expertsOn()) body.experts = true;
+  if (toolsOn()) {
+    body.tools = toolList();
+    if (round >= MAX_TOOL_ROUNDS) body.tool_choice = "none";
+  } else if (expertsOn()) {
+    body.experts = true; // The server traces replies without tools only.
+  }
   const maxTokens = numberSetting("max-tokens");
   if (maxTokens !== undefined) body.max_tokens = maxTokens;
   const seed = numberSetting("seed");
@@ -1686,6 +1801,8 @@ async function generate(fit = true) {
   let usage = null;
   let timings = null;
   let done = false;
+  const called = [];
+  const measured = []; // Each request's usage and timings: a reply that calls tools takes several.
   let frame = 0;
   const paint = () => {
     frame = 0;
@@ -1697,40 +1814,59 @@ async function generate(fit = true) {
   let failure = null;
   let stopped = false;
   try {
-    // Relative, so the page also works behind a proxy that serves it under a prefix.
-    const response = await fetch("v1/chat/completions", {
-      method: "POST",
-      headers: authHeaders(),
-      body: JSON.stringify(requestBody()),
-      signal: abort.signal,
-    });
-    if (!response.ok) {
-      if (response.status === 401) signInAgain();
-      const v = await response.json().catch(() => null);
-      const message = v?.error?.message ?? `The server answered ${response.status}.`;
-      const full = message.match(/^prompt is (\d+) tokens; context size is (\d+)/);
-      throw Object.assign(new Error(message), { tooLong: full && [Number(full[1]), Number(full[2])] });
+    for (let round = 0; ; round += 1) {
+      const calls = [];
+      const before = turn.text.length;
+      done = false;
+      // Relative, so the page also works behind a proxy that serves it under a prefix.
+      const response = await fetch("v1/chat/completions", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify(requestBody(called, round)),
+        signal: abort.signal,
+      });
+      if (!response.ok) {
+        if (response.status === 401) signInAgain();
+        const v = await response.json().catch(() => null);
+        const message = v?.error?.message ?? `The server answered ${response.status}.`;
+        const full = message.match(/^prompt is (\d+) tokens; context size is (\d+)/);
+        throw Object.assign(new Error(message), { tooLong: full && [Number(full[1]), Number(full[2])] });
+      }
+      await readEvents(response, (data) => {
+        if (run !== runId) return;
+        if (data === "[DONE]") { done = true; return; }
+        const event = JSON.parse(data);
+        if (event.usage) { measured.push(event); usage = event.usage; timings = event.timings; }
+        if (event.sources) turn.sources = event.sources;
+        const choice = event.choices[0];
+        if (!choice) return;
+        if (choice.finish_reason) finish = choice.finish_reason;
+        for (const c of choice.delta?.tool_calls ?? []) {
+          calls[c.index] ??= { id: c.id, type: "function", function: { name: c.function.name, arguments: "" } };
+          calls[c.index].function.arguments += c.function.arguments;
+        }
+        const text = choice.delta?.content;
+        if (event.experts && expertGrid) addPiece(text, event.experts);
+        if (!text) return;
+        lastAt = performance.now();
+        firstAt ??= lastAt;
+        turn.chunks += 1;
+        turn.text += text;
+        // Replies can outpace the screen; re-rendering Markdown once a frame is plenty.
+        frame ||= requestAnimationFrame(paint);
+      });
+      if (!done) throw new Error("The connection ended before the reply finished.");
+      if (run !== runId || !calls.length) break;
+      called.push({ role: "assistant", content: turn.text.slice(before) || null, tool_calls: calls });
+      for (const c of calls) {
+        const { content, shown } = await runTool(c.function, turn, abort.signal);
+        if (run !== runId) return;
+        called.push({ role: "tool", tool_call_id: c.id, content });
+        (turn.steps ??= []).push(shown);
+        renderSteps(turn);
+        afterContent();
+      }
     }
-    await readEvents(response, (data) => {
-      if (run !== runId) return;
-      if (data === "[DONE]") { done = true; return; }
-      const event = JSON.parse(data);
-      if (event.usage) { usage = event.usage; timings = event.timings; }
-      if (event.sources) turn.sources = event.sources;
-      const choice = event.choices[0];
-      if (!choice) return;
-      if (choice.finish_reason) finish = choice.finish_reason;
-      const text = choice.delta?.content;
-      if (event.experts && expertGrid) addPiece(text, event.experts);
-      if (!text) return;
-      lastAt = performance.now();
-      firstAt ??= lastAt;
-      turn.chunks += 1;
-      turn.text += text;
-      // Replies can outpace the screen; re-rendering Markdown once a frame is plenty.
-      frame ||= requestAnimationFrame(paint);
-    });
-    if (!done) throw new Error("The connection ended before the reply finished.");
   } catch (e) {
     if (e.name === "AbortError") stopped = true;
     else failure = e;
@@ -1769,11 +1905,13 @@ async function generate(fit = true) {
   } else {
     if (usage && timings) {
       const cached = usage.prompt_tokens_details?.cached_tokens ?? 0;
-      session.evaluated += timings.prompt_n;
-      session.cached += cached;
-      session.promptMs += timings.prompt_ms;
-      session.out += usage.completion_tokens;
-      session.outMs += timings.predicted_ms;
+      for (const m of measured) {
+        session.evaluated += m.timings.prompt_n;
+        session.cached += m.usage.prompt_tokens_details?.cached_tokens ?? 0;
+        session.promptMs += m.timings.prompt_ms;
+        session.out += m.usage.completion_tokens;
+        session.outMs += m.timings.predicted_ms;
+      }
       turn.meta = {
         in: usage.prompt_tokens,
         cached,
@@ -1924,6 +2062,8 @@ async function connect() {
     $("model").textContent = model.id;
     $("status").textContent = "";
     setExpertGrid(model.experts);
+    modelTools = model.tools === true;
+    $("tools-setting").hidden = $("tools-note").hidden = !modelTools;
     maxCtx = model.max_model_len ?? 0;
     setReady(true);
     if (serverHistory && !chats.size) loadServerChats();

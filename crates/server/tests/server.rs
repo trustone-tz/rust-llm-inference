@@ -912,6 +912,8 @@ fn search_requests_are_refused_where_the_server_has_no_search() {
         serde_json::from_str::<Value>(&config).unwrap()["search"],
         false
     );
+    let news = request(&srv.addr, "POST", "/v1/news", Some(&json!({"query": "hi"})));
+    assert_eq!(news.0, 404, "{}", news.1);
 }
 
 #[cfg(not(feature = "search"))]
@@ -998,6 +1000,15 @@ fn search_puts_the_headlines_before_the_question_and_returns_them() {
         "the headlines went in"
     );
     assert!(requests.try_recv().is_err(), "search: false searched");
+
+    // The chat page's news tool asks for headlines alone.
+    let news = |body: Value| request(a, "POST", "/v1/news", Some(&body));
+    let (st, body) = news(json!({"query": "rates"}));
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["articles"][0]["title"], "Rates held");
+    assert!(requests.recv().unwrap().contains("q=rates%20when"));
+    assert_eq!(news(json!({"query": " "})).0, 400);
 
     let first = last_data_chunks(&ask(json!({"stream": true})))[0].clone();
     assert_eq!(first["sources"][0]["title"], "Rates held");
