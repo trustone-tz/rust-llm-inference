@@ -98,8 +98,12 @@ Workspace crates (dependencies flow downward only):
   `Model::touch` has threads read a first pass's rows and the next pass's during this one; Metal gathers them
   only when the layer that reads them comes (layer 1), with layer 0 running meanwhile.
 - **rli** (`crates/cli`) and **rli-server** (`crates/server`): thin binaries. The server is
-  std-only HTTP (one thread per connection, `Connection: close`) with its sessions (`Sessions`: `--sessions`, 1 by default; 2 keeps the page's tool decisions, which start with the same examples, from being evicted by the replies between them: 1 s to 0.07 a decision on the M4) behind a
-  mutex held only during generation. A client disconnect or a 30 s write stall cancels generation;
+  std-only HTTP (one thread per connection, `Connection: close`) with its sessions (`Sessions`: `--sessions`, 1 by default; 2 keeps the page's tool decisions, which start with the same examples, from being evicted by the replies between them: 1 s to 0.07 a decision on the M4), each
+  lent to one request (`Lease`); `--parallel N`, 1 by default, is how many run at once. `Engine::generate` may run on several
+  threads: it holds a `Turn` (`turns.rs`) for each pass and lets go of it while it samples and `on_text` writes, and the next pass
+  is that of the reply that has used the engine least, so anything touching the model between passes needs the turn, and state a pass
+  leaves behind belongs in the session; a traced reply (`GenParams::trace`) keeps the turn, as the trace is the model's. It is
+  turn-taking, not batching). A client disconnect or a 30 s write stall cancels generation;
   `Engine::generate` polls between prompt slices (`Model::prompt_slice`: 256 tokens, 512 with
   every layer on a GPU) and before each token. Responses carry
   OpenAI's `usage` (streams need `stream_options.include_usage`) plus a non-standard `timings`.

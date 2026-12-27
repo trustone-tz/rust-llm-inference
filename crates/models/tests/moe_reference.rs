@@ -422,8 +422,9 @@ fn a_reply_can_be_traced() {
                 ..Default::default()
             };
             let mut sess = e.new_session(128);
-            let out = e.generate(&mut sess, &[5, 9, 7, 6, 5, 9], &params, || false, |_| true);
-            (out, e.model.take_trace())
+            let mut out = e.generate(&mut sess, &[5, 9, 7, 6, 5, 9], &params, || false, |_| true);
+            let trace = std::mem::take(&mut out.trace);
+            (out, trace)
         };
         let (traced, routes) = run(true);
         assert_eq!(routes.len(), traced.completion_tokens * layers, "{file}");

@@ -138,6 +138,11 @@ and shows them above the reply. `--sessions 2` lets the server keep what these d
 `--preload` reads the model into memory before serving. `--stop-loops` ends a reply that has begun to repeat itself
 over and over, as small models do.
 
+`--parallel N` answers up to N requests at once instead of one after another (the default, 1). They take turns at the
+model pass by pass, the next turn going to the one that has used it least, so a short question no longer waits for a long
+reply to end. Together they are no faster: two replies at once are each written at about half the speed. Each request has a
+session of its own, with its memory.
+
 `--tool-examples` lets coding agents such as opencode use Novaki's tool calls: it puts a few example exchanges before a
 request that offers tools named `read` (with a `path`) or `write` (`path` and `content`), without which Novaki rarely calls them. They
 count as prompt tokens, about 430 for both; `"tool_examples": false` in a request leaves them out. The model still often

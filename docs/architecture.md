@@ -64,8 +64,10 @@ Dependencies flow downward only: `rli`/`rli-server` → `rli-models` → `rli-co
   `--features google-auth` and `RLI_GOOGLE_CLIENT_ID` set also accepts Google ID tokens issued to
   that client. The tokens are RS256 JWTs, checked against Google's published keys.
 - **Concurrency.** Each connection is a thread (`Connection: close`, at most 64, after which the
-  server answers 503). There is one model and one shared `Session` behind a mutex, held only while
-  generating. The next request reuses whatever prefix of its tokens the session already holds,
+  server answers 503). There is one model. Each request being answered has a `Session` to itself
+  while it generates, and `--parallel` (1 by default) is how many may at once; the others wait.
+  Those that run take turns at the model, a pass at a time, the one that has used it least going
+  next. A request gets the session that shares the longest beginning with it and reuses that,
   which for an agent's growing conversation is nearly all of it.
 - **Cancellation.** A client that disconnects or stops reading for 30 s cancels generation.
   `Engine::generate` checks between prompt passes and before each token, so the session stays

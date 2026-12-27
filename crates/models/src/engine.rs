@@ -3,12 +3,13 @@
 use crate::chat::{self, ChatDefaults, ChatTemplate, Message, RenderOpts, Rendered};
 use crate::lookup::Lookup;
 use crate::model::qwen4::MAX_MARKS;
-use crate::model::{Model, Session};
+use crate::model::{Model, Routing, Session};
 use crate::prompt_cache::PromptCache;
 use crate::sampler::{Dist, Sampler, SamplerConfig};
 use crate::stop::{StopMatcher, loops};
 use crate::tokenizer::Tokenizer;
 use crate::tools::{Constraint, Grammar, TokenTable, ToolFormat};
+use crate::turns::Turns;
 use rli_gguf::{Error, Gguf, Result};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -31,6 +32,8 @@ pub struct Engine {
     stop_loops: bool,
     /// Keeps evaluated prompts on disk, for sessions that start with the same tokens.
     pub prompt_cache: Option<PromptCache>,
+    /// Whose pass runs next, of the replies [`Engine::generate`] is writing.
+    turns: Turns,
 }
 
 /// A smaller model with the same vocabulary, whose guesses at the next tokens
@@ -50,9 +53,9 @@ pub struct GenParams {
     /// Restricts what `<tool_call>` blocks in the reply can contain to calls of these tools.
     pub tools: Option<Arc<Grammar>>,
     /// Record the experts the reply's tokens are sent to, not the prompt's: `on_text` finds those
-    /// of the text it is given in [`Model::take_trace`], and what is left after the reply is that
-    /// of tokens without text. Turns guessing off, so that every pass is a token of the reply
-    /// (`tools` would still force several).
+    /// of the text it is given in [`Model::take_trace`], and [`GenOutput::trace`] has what is left,
+    /// that of tokens without text. Such a reply lets no other have a pass until it ends. Turns
+    /// guessing off, so that every pass is a token of the reply (`tools` would still force several).
     pub trace: bool,
 }
 
@@ -79,6 +82,8 @@ pub struct GenOutput {
     pub finish: Finish,
     pub prefill_secs: f64,
     pub decode_secs: f64,
+    /// See [`GenParams::trace`].
+    pub trace: Vec<Routing>,
 }
 
 /// Tokens a recurrent state must run again before a pass of their own is worth it.
@@ -189,6 +194,7 @@ impl Engine {
             lookup: 0,
             stop_loops: false,
             prompt_cache: None,
+            turns: Turns::default(),
         })
     }
 
@@ -248,6 +254,12 @@ impl Engine {
         } else {
             0
         }
+    }
+
+    /// [`Model::warm`] while no reply is being written.
+    pub fn warm(&self) -> bool {
+        let _turn = self.turns.when_idle();
+        self.model.warm()
     }
 
     pub fn new_session(&self, max_ctx: usize) -> Session {
@@ -377,6 +389,10 @@ impl Engine {
     /// `is_cancelled` is polled before any work, between prompt slices and before each token, so
     /// a caller that has lost interest doesn't need text to arrive to stop. Cancelling leaves the
     /// session consistent: a retry reuses what was evaluated.
+    ///
+    /// Several threads may each write a reply at once, in a session of their own: they take turns
+    /// at the model, pass by pass, and each writes what it would alone. The times in the output
+    /// include the others' turns; `on_text` holds up no reply but its own.
     pub fn generate(
         &self,
         sess: &mut Session,
@@ -385,6 +401,8 @@ impl Engine {
         is_cancelled: impl Fn() -> bool,
         mut on_text: impl FnMut(&str) -> bool,
     ) -> GenOutput {
+        let mut turn = self.turns.join();
+        turn.take();
         // Before truncating: a request cancelled while queued, or one that can't fit, must not
         // evict the cached prefix.
         let fits = !prompt.is_empty() && prompt.len() <= sess.max_ctx;
@@ -404,6 +422,7 @@ impl Engine {
                 },
                 prefill_secs: 0.0,
                 decode_secs: 0.0,
+                trace: Vec::new(),
             };
         }
         // A traced reply that panicked may have left it on.
@@ -439,6 +458,7 @@ impl Engine {
             finish: Finish::Length,
             prefill_secs: 0.0,
             decode_secs: 0.0,
+            trace: Vec::new(),
         };
         let to_eval = &prompt[start..];
         let mut evaluated = 0;
@@ -466,6 +486,10 @@ impl Engine {
                 }
             }
             let slice = &to_eval[evaluated..evaluated + n];
+            if evaluated > 0 {
+                turn.release();
+                turn.take();
+            }
             if evaluated > 0 && is_cancelled() {
                 out.prompt_evaluated = start + evaluated - from;
                 out.finish = Finish::Cancelled;
@@ -497,6 +521,8 @@ impl Engine {
 
         if params.trace {
             self.model.set_trace(true);
+        } else {
+            turn.release();
         }
         let t1 = Instant::now();
         let mut sampler = Sampler::new(params.sampler.clone());
@@ -568,6 +594,7 @@ impl Engine {
             }
             // And the draft's guesses at what comes next, checked in the same pass.
             let room = room + 1 - batch.len();
+            turn.take();
             let drafting = pause == 0;
             pause = pause.saturating_sub(1);
             let (drafts, dists) = match (draft_sess.as_deref_mut(), &mut lookup) {
@@ -597,6 +624,10 @@ impl Engine {
                 .model
                 .forward_rows(sess, &seq, 1 + evaluated)
                 .expect("logits requested");
+            // The others go on while this one picks its next token and its client takes the text.
+            if !params.trace {
+                turn.release();
+            }
             // A guess stands if the model would have chosen it there (at temperature 0), or
             // if `Sampler::verify` keeps it; the text forced after it stands with it. Row j is
             // the logits after `seq[batch.len() - 1 + j]`.
@@ -703,7 +734,12 @@ impl Engine {
             }
         }
         out.decode_secs = t1.elapsed().as_secs_f64();
+        if params.trace {
+            out.trace = self.model.take_trace();
+            self.model.set_trace(false);
+        }
         if let Some(c) = cache {
+            turn.take();
             c.save_usage(&self.model);
         }
         out

@@ -17,8 +17,8 @@ use rli_models::Engine;
 use std::io::Read;
 use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use store::Store;
 
@@ -31,7 +31,7 @@ usage: rli-server migrate
                   [--threads N] [--repack] [--coarse-acts] [--fp4-acts] [--draft <small.gguf>]
                   [--draft-tokens 4] [--lookup N] [--prompt-cache <dir>] [--prompt-cache-gb 4]
                   [--expert-cache-gb N] [--repeat-penalty 1.0] [--stop-loops]
-                  [--sessions 1] [--preload]
+                  [--sessions 1] [--parallel 1] [--preload]
                   [--search | --news-tool] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
                   [--search-days 7] [--weather-tool] [--weather-city \"Dar es Salaam\"]
                   [--tool-examples]
@@ -66,6 +66,9 @@ prompts say, readable by their owner only.
 --sessions keeps the caches of the last N prompts that don't go on from each other, each with
 memory for up to --ctx tokens. 2 suits the chat page's tools, whose decisions all start with the
 same examples: with 1, the replies between them evict those.
+--parallel answers up to N requests at once instead of one after another. They take turns at the
+model, so a short one no longer waits for a long one to end, but together they are no faster. Each
+has a session of its own (--sessions is raised to N), with its memory.
 --preload reads the model into memory before serving, for 20 s at most, so that the first request
 doesn't wait for the disk. For a model that fits in memory.
 --search searches Google News for the user's last message before each chat reply and puts the
@@ -103,11 +106,11 @@ GET /admin shows those accounts every user's ratings and feedback.
 /// For the whole request, not each read: a client sending a byte every few seconds would
 /// otherwise hold its thread indefinitely.
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Connections served at once, each a thread; those waiting for the session hold their body.
+/// Connections served at once, each a thread; those waiting for a session hold their body.
 /// More are answered 503 at once.
 const MAX_CONNECTIONS: usize = 64;
 /// A client that stops reading fails its next write after this long, which ends its generation
-/// and frees the shared session.
+/// and frees its session.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Args {
@@ -124,6 +127,7 @@ struct Args {
     draft_tokens: usize,
     lookup: Option<usize>,
     sessions: usize,
+    parallel: usize,
     preload: bool,
     stop_loops: bool,
     prompt_cache: Option<String>,
@@ -158,6 +162,7 @@ fn parse_args() -> Result<Args, String> {
         draft_tokens: 4,
         lookup: None,
         sessions: 1,
+        parallel: 1,
         preload: false,
         stop_loops: false,
         prompt_cache: None,
@@ -209,6 +214,13 @@ fn parse_args() -> Result<Args, String> {
                     .ok()
                     .filter(|&n| n > 0)
                     .ok_or("--sessions: must be a positive integer")?
+            }
+            "--parallel" => {
+                a.parallel = val()?
+                    .parse()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or("--parallel: must be a positive integer")?
             }
             "--preload" => a.preload = true,
             "--stop-loops" => a.stop_loops = true,
@@ -451,7 +463,7 @@ fn run(a: Args) -> Result<(), String> {
         eprintln!("preloaded: {mib} MiB of the model in {secs:.1} s");
     }
     let max_ctx = a.ctx.min(engine.model.cfg.n_ctx_train);
-    let sessions = Sessions::new(&engine, max_ctx, a.sessions);
+    let sessions = Sessions::new(&engine, max_ctx, a.sessions, a.parallel);
     // From the environment, not a flag, so the key isn't in the process list.
     let auth = Auth {
         api_key: env("RLI_API_KEY"),
@@ -465,7 +477,7 @@ fn run(a: Args) -> Result<(), String> {
     };
     let app = Arc::new(App {
         max_ctx,
-        sessions: Mutex::new(sessions),
+        sessions,
         engine,
         auth,
         chat_page: api::chat_page(env("RLI_CHAT_BRAND").as_deref())

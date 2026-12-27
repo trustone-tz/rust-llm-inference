@@ -10,6 +10,7 @@ pub mod sampler;
 mod stop;
 pub mod tokenizer;
 pub mod tools;
+mod turns;
 mod unicode_classes;
 
 pub use chat::{ChatDefaults, ChatTemplate, Message, PastCall, RenderOpts, Rendered};

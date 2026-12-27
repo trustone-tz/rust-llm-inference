@@ -16,14 +16,13 @@ use rli_models::{
 use serde_json::{Value, json};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub struct App {
     pub engine: Engine,
-    /// The KV caches: requests run one at a time (they would only compete for the same cores), and
-    /// a client continuing a conversation reuses its cached prefix.
-    pub sessions: Mutex<Sessions>,
+    /// The KV caches: a client continuing a conversation reuses its cached prefix.
+    pub sessions: Sessions,
     /// A session's context size, so requests can be validated while another one generates.
     pub max_ctx: usize,
     pub auth: Auth,
@@ -47,19 +46,71 @@ pub struct App {
     pub admins: Vec<String>,
 }
 
-/// KV caches of recent prompts, least recently used first. With two, a chat page's tool decisions,
-/// which all start with the same examples, and the replies between them don't evict each other.
-pub struct Sessions(Vec<Session>);
+/// KV caches of recent prompts. With two, a chat page's tool decisions, which all start with the
+/// same examples, and the replies between them don't evict each other. Each request being answered
+/// has one to itself ([`Lease`]); at most `parallel` are, and the others wait.
+pub struct Sessions {
+    /// Those not in use, least recently used first.
+    idle: Mutex<Vec<Session>>,
+    returned: Condvar,
+    /// How many are idle while `parallel` requests run.
+    reserve: usize,
+}
+
+/// A request's session, given back when dropped.
+struct Lease<'a> {
+    from: &'a Sessions,
+    session: Option<Session>,
+}
+
+impl Lease<'_> {
+    fn session(&mut self) -> &mut Session {
+        self.session.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        self.from.idle().extend(self.session.take());
+        self.from.returned.notify_one();
+    }
+}
 
 impl Sessions {
-    pub fn new(engine: &Engine, max_ctx: usize, n: usize) -> Self {
-        Self((0..n.max(1)).map(|_| engine.new_session(max_ctx)).collect())
+    /// `n` caches, or `parallel` if that is more.
+    pub fn new(engine: &Engine, max_ctx: usize, n: usize, parallel: usize) -> Self {
+        let parallel = parallel.max(1);
+        let n = n.max(parallel);
+        Self {
+            idle: Mutex::new((0..n).map(|_| engine.new_session(max_ctx)).collect()),
+            returned: Condvar::new(),
+            reserve: n - parallel,
+        }
+    }
+
+    /// A poisoned lock only means a request panicked; `generate` checks a session's prefix, so one
+    /// given back by a panic is safe to keep using.
+    fn idle(&self) -> MutexGuard<'_, Vec<Session>> {
+        self.idle.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Waits until this request may run. Hold the session only around generation.
+    fn lease(&self, prompt: &[u32]) -> Lease<'_> {
+        let mut idle = self.idle();
+        while idle.len() <= self.reserve {
+            idle = (self.returned.wait(idle)).unwrap_or_else(|p| p.into_inner());
+        }
+        let i = Self::pick(&idle, prompt);
+        Lease {
+            from: self,
+            session: Some(idle.remove(i)),
+        }
     }
 
     /// The cache to run `prompt` in: the one sharing the most with it, if that is at least half of
     /// what the cache holds, else the least recently used. (A prompt with only its first lines in
     /// common would throw the rest away.)
-    fn pick(&mut self, prompt: &[u32]) -> &mut Session {
+    fn pick(idle: &[Session], prompt: &[u32]) -> usize {
         let shared = |s: &Session| {
             s.tokens
                 .iter()
@@ -67,11 +118,9 @@ impl Sessions {
                 .take_while(|(a, b)| a == b)
                 .count()
         };
-        let fits = self.0.iter().map(shared).enumerate();
-        let fits = fits.filter(|&(i, n)| n > 0 && 2 * n >= self.0[i].tokens.len());
-        let i = fits.max_by_key(|&(_, n)| n).map_or(0, |(i, _)| i);
-        self.0[i..].rotate_left(1);
-        self.0.last_mut().expect("at least one session")
+        let fits = idle.iter().map(shared).enumerate();
+        let fits = fits.filter(|&(i, n)| n > 0 && 2 * n >= idle[i].tokens.len());
+        fits.max_by_key(|&(_, n)| n).map_or(0, |(i, _)| i)
     }
 }
 
@@ -125,23 +174,11 @@ impl App {
         self.store.is_some() && !self.admins.is_empty()
     }
 
-    /// Waits for the sessions. A poisoned lock only means an earlier request panicked
-    /// mid-generation; the session's prefix check re-validates the cache, so it is safe to keep
-    /// using. Hold it only around generation: nothing else may stall other clients.
-    fn sessions(&self) -> MutexGuard<'_, Sessions> {
-        self.sessions.lock().unwrap_or_else(|p| p.into_inner())
-    }
-
     /// Fills memory with what requests may need, a little at a time between them: the first
     /// prompt would read it all itself (4 s on a Mac that Qwen4-35B-A3B doesn't fit on).
     pub fn warm(&self) {
-        loop {
-            let sessions = self.sessions();
-            if !self.engine.model.warm() {
-                return;
-            }
-            drop(sessions);
-            // Else this thread could take the lock again before a request that waits for it.
+        while self.engine.warm() {
+            // Else this thread could take the engine again before a request that waits for it.
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
@@ -1236,9 +1273,10 @@ fn complete(
     };
 
     if !stream {
-        let out = e.generate(app.sessions().pick(&tokens), &tokens, &params, gone, |_| {
-            true
-        });
+        let out = {
+            let mut lease = app.sessions.lease(&tokens);
+            e.generate(lease.session(), &tokens, &params, gone, |_| true)
+        };
         record(app, user, &out);
         if out.finish == Finish::Cancelled {
             return Ok(());
@@ -1301,27 +1339,29 @@ fn complete(
         v.to_string()
     };
     // A failed write means the client went away: stop generating.
-    let (out, rest) = {
-        let mut sessions = app.sessions();
-        let out = e.generate(
-            sessions.pick(&tokens),
+    let mut out = {
+        let mut lease = app.sessions.lease(&tokens);
+        // The trace is the model's: only a traced reply, which runs alone, may take it.
+        let traced = || match params.trace {
+            true => e.model.take_trace(),
+            false => Vec::new(),
+        };
+        e.generate(
+            lease.session(),
             &tokens,
             &params,
             gone,
             |t| match &mut calls {
                 Some(c) => c.push(t).into_iter().all(|d| send(w, d).is_ok()),
-                None => http::sse_event(w, &text_event(t, e.model.take_trace())).is_ok(),
+                None => http::sse_event(w, &text_event(t, traced())).is_ok(),
             },
-        );
-        // Before the next request can start a trace of its own.
-        let rest = e.model.take_trace();
-        e.model.set_trace(false);
-        (out, rest)
+        )
     };
     record(app, user, &out);
     if out.finish == Finish::Cancelled {
         return Ok(());
     }
+    let rest = std::mem::take(&mut out.trace);
     if !rest.is_empty() {
         http::sse_event(w, &text_event("", rest))?;
     }
@@ -1447,6 +1487,7 @@ mod tests {
             finish,
             prefill_secs: 0.0,
             decode_secs: 0.0,
+            trace: Vec::new(),
         }
     }
 
@@ -1666,7 +1707,7 @@ mod tests {
         let engine = Engine::load(path).expect("load fixture model");
         App {
             max_ctx: 128,
-            sessions: Mutex::new(Sessions::new(&engine, 128, 1)),
+            sessions: Sessions::new(&engine, 128, 1, 1),
             engine,
             auth: Auth::default(),
             chat_page: String::new(),
@@ -2333,7 +2374,7 @@ mod tests {
 
     impl Write for Stalling<'_> {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.locked_writes += usize::from(self.app.sessions.try_lock().is_err());
+            self.locked_writes += usize::from(self.app.sessions.idle().is_empty());
             if b.len() > self.room {
                 return Err(std::io::ErrorKind::TimedOut.into());
             }
@@ -2347,11 +2388,8 @@ mod tests {
 
     #[test]
     fn prompts_go_to_the_cache_they_continue_and_others_to_the_oldest() {
-        let mut s = Sessions::new(&app().engine, 128, 2);
-        let mut run = |p: &[u32]| {
-            let s = s.pick(p);
-            std::mem::replace(&mut s.tokens, p.to_vec())
-        };
+        let s = Sessions::new(&app().engine, 128, 2, 1);
+        let run = |p: &[u32]| std::mem::replace(&mut s.lease(p).session().tokens, p.to_vec());
         let decision = |q: u32| [&[1; 20][..], &[q; 3]].concat();
         assert!(run(&decision(5)).is_empty());
         // A reply that starts as the decision does, but only that, takes the other cache.
@@ -2391,7 +2429,7 @@ mod tests {
     #[test]
     fn stream_headers_are_written_without_the_session_lock() {
         let app = app();
-        let held = app.sessions.lock().unwrap();
+        let held = app.sessions.lease(&[]);
         // The session is busy, so a client must still get headers before its turn comes: run
         // only up to the failure on the first write, which the held lock must not block.
         let mut w = Stalling {
@@ -2415,9 +2453,73 @@ mod tests {
         };
         let req = post(json!({"prompt": "hello", "stream": true, "seed": 1}));
         handle(&app, req, &mut w, || false).unwrap();
-        let sessions = app.sessions.try_lock().expect("sessions released");
-        let sess = &sessions.0[0];
+        let sessions = app.sessions.idle();
+        let sess = sessions.first().expect("session released");
         assert!(sess.tokens.len() < sess.max_ctx, "{}", sess.tokens.len());
+    }
+
+    /// Says when it is first written an event with text, then waits to be let go.
+    struct Paused {
+        reached: Option<std::sync::mpsc::Sender<()>>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Write for Paused {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            let text = String::from_utf8_lossy(b).contains("\"text\"");
+            if let Some(tx) = text.then(|| self.reached.take()).flatten() {
+                tx.send(()).unwrap();
+                let _ = self.go.recv();
+            }
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_second_request_is_answered_while_the_first_is_being_written() {
+        let mut app = app();
+        app.sessions = Sessions::new(&app.engine, 128, 1, 2);
+        let app = &app;
+        let (reached, at_text) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let mut w = Paused {
+                    reached: Some(reached),
+                    go: wait,
+                };
+                let req = post(json!({"prompt": "hello", "stream": true, "seed": 1}));
+                handle(app, req, &mut w, || false).unwrap();
+            });
+            at_text.recv().unwrap();
+            assert_eq!(app.sessions.idle().len(), 1);
+            let mut out = Vec::new();
+            let req = post(json!({"prompt": "other", "max_tokens": 2}));
+            handle(app, req, &mut out, || false).unwrap();
+            assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
+            go.send(()).unwrap();
+        });
+        assert_eq!(app.sessions.idle().len(), 2);
+    }
+
+    #[test]
+    fn a_request_past_the_limit_waits_though_a_cache_is_free() {
+        let s = &Sessions::new(&app().engine, 128, 3, 2);
+        let (a, _b) = (s.lease(&[1]), s.lease(&[2]));
+        let ran = &std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|t| {
+            t.spawn(move || {
+                let _third = s.lease(&[3]);
+                ran.store(true, Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            assert!(!ran.load(Ordering::SeqCst));
+            drop(a);
+        });
+        assert!(ran.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -2427,6 +2529,6 @@ mod tests {
         let req = post(json!({"prompt": "hello", "seed": 1}));
         handle(&app, req, &mut w, || true).unwrap();
         assert!(w.is_empty());
-        assert!(app.sessions.try_lock().unwrap().0[0].tokens.is_empty());
+        assert!(app.sessions.idle()[0].tokens.is_empty());
     }
 }

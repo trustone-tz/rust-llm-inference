@@ -3,6 +3,21 @@
 Measured numbers, newest first. Each section says how to reproduce it. GitHub runners vary in CPU
 from run to run, so compare numbers only within one table.
 
+## 2026-12-27: `--parallel`, requests that take turns (M4, 24 GB)
+
+Llama-3.2-1B Q4_K_M, every layer on Metal, `rli-server --ctx 4096`, temperature 0, Docker and another idle model
+server running. Medians:
+
+| | before | now, `--parallel 1` | `--parallel 2` |
+|---|---|---|---|
+| decode, one request, 300 tokens, 6 runs | 107.2 tok/s | 107.7 | |
+| a 5-token reply asked for 0.5 s after a 500-token one, 3 runs | | 4.36 s | 0.11 s |
+| two 300-token replies at once, together | | | 79-88 tok/s |
+
+Passes of two replies in turn cost about 1 ms a token more than one reply's (alone, on a machine then slower: 81-95 tok/s,
+together 79-80). Where that goes wasn't looked into; of a token of Qwen4-35B-A3B streamed (about 70 ms) it would be 2%.
+The replies are the same text as alone. Not measured yet: Qwen4 itself, whose replies also share the expert slots.
+
 ## 2026-12-22: novaki on a phone: threads, and the Android app (Galaxy A07, CPU)
 
 Samsung SM-A077F: 2 Cortex-A76 at 2.2 GHz (`cpu_capacity` 1024) and 6 Cortex-A55 at 2.0 GHz (348), 3.7 GB.

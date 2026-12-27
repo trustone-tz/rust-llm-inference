@@ -1201,3 +1201,26 @@ fn two_sessions_keep_a_beginning_that_another_prompt_would_evict() {
     cached("a reply");
     assert!(cached(&format!("{decision} again")) > 5);
 }
+
+#[test]
+fn requests_answered_at_once_get_the_replies_they_get_alone() {
+    let model = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../models/tests/fixtures/tiny_mixtral.gguf"
+    );
+    let srv = start_args(model, 128, &["--parallel", "3"]);
+    let reply = |i: usize| {
+        let prompt = ["the quick brown fox", "a reply", "one two three"][i];
+        let body = json!({"prompt": prompt, "max_tokens": 40, "seed": i, "temperature": 0.8});
+        let (st, body) = request(&srv.addr, "POST", "/v1/completions", Some(&body));
+        assert_eq!(st, 200, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        v["choices"][0]["text"].as_str().unwrap().to_owned()
+    };
+    let alone: Vec<String> = (0..3).map(reply).collect();
+    let together: Vec<String> = std::thread::scope(|s| {
+        let threads: Vec<_> = (0..3).map(|i| s.spawn(move || reply(i))).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    assert_eq!(alone, together);
+}
