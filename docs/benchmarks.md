@@ -16,7 +16,22 @@ server running. Medians:
 
 Passes of two replies in turn cost about 1 ms a token more than one reply's (alone, on a machine then slower: 81-95 tok/s,
 together 79-80). Where that goes wasn't looked into; of a token of Qwen4-35B-A3B streamed (about 70 ms) it would be 2%.
-The replies are the same text as alone. Not measured yet: Qwen4 itself, whose replies also share the expert slots.
+The replies are the same text as alone.
+
+Qwen4-35B-A3B Q4_K_M, `--ctx 65536 --expert-cache-gb 7 --parallel 2` (3955 of 10240 experts held), 150-token replies at
+temperature 0, one run: alone 16.7 and 13.2 tok/s; at once 7.9 and 8.3, together 15.8, the same text as alone. "Say
+ready." during a 200-token reply: 2.3 s. At least 3.7 GB of memory stayed available and swap didn't grow.
+
+What batching could give instead: `Model::forward_rows` over N tokens from places far apart in `bench_text.txt`, all
+in one session after 512 tokens, with logits for each, 48 passes a size. It is an upper bound: replies of their own would each need
+their own attention and recurrent state.
+
+| tokens a pass | Qwen4, 3955 experts held | tok/s against one | Llama-3.2-1B | tok/s against one |
+|---|---|---|---|---|
+| 1 | 55.0 ms | 1 | 9.4 ms | 1 |
+| 2 | 83.5 ms | 1.32x | 14.9 ms | 1.27x |
+| 4 | 100.3 ms | 2.19x | 15.3 ms | 2.47x |
+| 8 | 124.9 ms | 3.52x | 16.3 ms | 4.62x |
 
 ## 2026-12-22: novaki on a phone: threads, and the Android app (Galaxy A07, CPU)
 
