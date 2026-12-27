@@ -3,6 +3,20 @@
 Dated notes on how models served by rli behave in use, with screenshots in `progress/`.
 Measurements worth comparing go in `benchmarks.md`.
 
+## 2026-12-27: Novaki creates files in opencode
+
+![opencode showing Novaki creating shopping.txt and test.txt, then asking permission to write area.py with a correct function](progress/2026-12-27-novaki-opencode-creates-files.png)
+
+minimal-llm's P5 chat model (novaki-p5r7g) on UAT, 4 vCPUs, used from opencode through
+`scripts/novaki_opencode_proxy.py`. Asked in plain words, it calls opencode's write tool, and
+opencode asks before each write. `test.txt` holds what was asked, and the function proposed for
+`area.py` is correct. The first request took 13.4 s, later ones 1 to 8 s.
+
+Not visible in the screenshot: `shopping.txt` was asked to say "rice, sugar, tea" and holds
+`rice: 1, sugar: 2, tea:`. Asked what is in it, Novaki answered "rice, sugar, tea" without opening
+the file. So check a file before showing this as a success. In a separate run of 8 requests with
+the same setup, 6 were right: it claimed a bug fix it never wrote, and misnamed a file asked for in Swahili.
+
 ## 2026-12-20: Novaki (minigpt-hybrid) in opencode, with fenced code
 
 ![opencode showing Novaki's Fibonacci function in a highlighted code block](progress/2026-12-20-novaki-opencode-code-block.png)
