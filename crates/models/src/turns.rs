@@ -427,6 +427,8 @@ mod tests {
                     let mut t = turns.join();
                     start.wait();
                     assert!(t.share(job(0), |_| panic!("on purpose")).is_none());
+                    // Else this one's next job may be in the other's failing pass.
+                    start.wait();
                     assert!(t.share(job(0), echo).is_some());
                 });
             }
