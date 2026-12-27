@@ -1,11 +1,12 @@
 //! Fixed-length throughput benchmark, independent of EOS and sampling.
 //!
 //! usage: bench <model.gguf> [--pp 512] [--tg 128] [--depth 0] [--reps 3] [--gpu-layers N] [--expert-slots N]
-//!        [--threads N] [--precise] [--repack] [--coarse-acts] [--fp4-acts]
+//!        [--sessions N] [--threads N] [--precise] [--repack] [--coarse-acts] [--fp4-acts]
 //!
 //! `pp`: prompt processing of N tokens into an empty session (logits for the last one only).
 //! `tg`: N decode steps, after `depth` prompt tokens (prefilled untimed), so decode can be
-//! measured at a long context. Each test runs once as a warm-up (page in the mapping, compile GPU
+//! measured at a long context; with `--sessions N`, that many sessions share each pass
+//! (`Model::forward_many`), and the speed is of all together. Each test runs once as a warm-up (page in the mapping, compile GPU
 //! pipelines), then `reps` timed runs.
 //!
 //! The tokens are those of `bench_text.txt`, prose and code from this repository as it was on
@@ -38,6 +39,7 @@ fn main() {
     };
     let (pp, tg, reps) = (opt("--pp", 512), opt("--tg", 128), opt("--reps", 3));
     let depth = opt("--depth", 0);
+    let sessions = opt("--sessions", 1);
     let gpu_layers = opt("--gpu-layers", 0);
     if a.iter().any(|x| x == "--threads") {
         rli_models::set_threads(opt("--threads", 0)).expect("--threads");
@@ -75,7 +77,28 @@ fn main() {
         m.forward_batch(&mut s, &prompt[..pp], true);
         pp as f64 / t.elapsed().as_secs_f64()
     };
+    let run_shared = || {
+        let tokens: Vec<_> = (0..sessions).map(|_| next(depth + tg)).collect();
+        let mut open: Vec<_> = (0..sessions).map(|_| new_session()).collect();
+        if depth > 0 {
+            for (s, t) in open.iter_mut().zip(&tokens) {
+                m.forward_batch(s, &t[..depth], false);
+            }
+        }
+        let t = Instant::now();
+        for i in depth..depth + tg {
+            let lanes = open.iter_mut().zip(&tokens);
+            let mut lanes: Vec<_> = lanes.map(|(s, t)| (s, &t[i..=i], 1)).collect();
+            for logits in m.forward_many(&mut lanes) {
+                black_box(argmax(&logits));
+            }
+        }
+        (sessions * tg) as f64 / t.elapsed().as_secs_f64()
+    };
     let run_tg = || {
+        if sessions > 1 {
+            return run_shared();
+        }
         let mut s = new_session();
         let tokens = next(depth + tg);
         if depth > 0 {
@@ -100,6 +123,10 @@ fn main() {
         format!("tg@d{depth} ")
     } else {
         "tg".into()
+    };
+    let tg_name = match sessions {
+        1 => tg_name,
+        n => format!("{n} sessions, {tg_name}"),
     };
     for (name, n, f) in [
         ("pp", pp, &run_pp as &dyn Fn() -> f64),

@@ -19,8 +19,8 @@
 //! rows at the first layer of its kind (DeltaNet or attention).
 
 use super::{
-    Ffn, KvCache, Model, Session, TableRows, Weight, check_shape, moe_ffn, opt_vector, vector,
-    weight,
+    Ffn, KvCache, Lane, Model, Session, TableRows, Weight, check_shape, moe_ffn, opt_vector,
+    vector, weight,
 };
 use crate::config::{Arch, Ple as PleConfig, Qwen4 as Config4};
 use crate::prompt_cache::{Reader, put_f32s};
@@ -48,6 +48,10 @@ pub(super) const CPU_CHUNK: usize = 512;
 /// Checkpoints a session keeps, the latest ones (each a copy of every DeltaNet layer's state:
 /// 63 MB for Qwen4-35B-A3B).
 const CHECKPOINTS: usize = 4;
+/// Most tokens of one session in a pass that several share, and most in all: such a pass has the
+/// logits of every row, 0.6 MB each for Qwen4-35B-A3B.
+const LANE_TOKENS: usize = 16;
+const LANES_TOKENS: usize = 32;
 /// Marks of one pass: their checkpoints and the one at its end must all be kept.
 pub(crate) const MAX_MARKS: usize = CHECKPOINTS - 1;
 
@@ -604,23 +608,10 @@ impl Model {
         let (w, q) = self.q4();
         let d = self.cfg.n_embd;
         let wide = q.hc * d;
-        let st = sess.rec.as_deref_mut().expect("a Qwen4 session");
-        let start = st.done;
         let guess = rows > 1;
-        // (Going back to the start needs none.)
-        if guess && start > 0 {
-            let keep = st.due(start);
-            st.checkpoint(!keep);
-            if let (Some(a), Some(state)) = (&self.accel, sess.accel.as_mut()) {
-                a.checkpoint(state.as_mut(), start, !keep);
-            }
-        }
-        let mut ids = sess.tokens[start..].to_vec();
-        ids.extend_from_slice(tokens);
-        // The tokens before `start` that an n-gram at `start` reads.
-        let back = q.ple.as_ref().map_or(0, |p| p.ngram - 1).min(start);
-        let mut hist = sess.tokens[start - back..start].to_vec();
-        hist.extend_from_slice(&ids);
+        let (start, hist, back) = self.before_pass(sess, tokens, guess);
+        let ids = &hist[back..];
+        let st = sess.rec.as_deref_mut().expect("a Qwen4 session");
 
         let n = ids.len();
         let mut last = Vec::new();
@@ -681,17 +672,7 @@ impl Model {
             st.done = start + k;
             st.checkpoint(false);
         }
-        st.done = start + n;
-        if !guess && (tokens.len() > 1 || st.due(st.done)) {
-            // The short passes of a tool call's forced text take turns in one place: each keeping
-            // its own evicted the prompt's.
-            let keep = tokens.len() >= CHECKPOINT_MIN || st.due(st.done);
-            st.checkpoint(!keep);
-            if let (Some(a), Some(state)) = (&self.accel, sess.accel.as_mut()) {
-                a.checkpoint(state.as_mut(), st.done, !keep);
-            }
-        }
-        sess.tokens.extend_from_slice(tokens);
+        self.after_pass(sess, tokens, start + n, guess);
         if rows == 0 {
             return None;
         }
@@ -705,6 +686,127 @@ impl Model {
     }
 
     /// The residual streams of `ids`: each stream starts as the token's embedding.
+    /// Before a pass over `tokens`, whose last are guesses if `guess`: the position it starts at, the
+    /// tokens it runs after those before `start` that an n-gram there reads, and how many those are.
+    fn before_pass(
+        &self,
+        sess: &mut Session,
+        tokens: &[u32],
+        guess: bool,
+    ) -> (usize, Vec<u32>, usize) {
+        let st = sess.rec.as_deref_mut().expect("a Qwen4 session");
+        let start = st.done;
+        // (Going back to the start needs none.)
+        if guess && start > 0 {
+            let keep = st.due(start);
+            st.checkpoint(!keep);
+            if let (Some(a), Some(state)) = (&self.accel, sess.accel.as_mut()) {
+                a.checkpoint(state.as_mut(), start, !keep);
+            }
+        }
+        let ple = self.q4().1.ple.as_ref();
+        let back = ple.map_or(0, |p| p.ngram - 1).min(start);
+        let hist = [&sess.tokens[start - back..], tokens].concat();
+        (start, hist, back)
+    }
+
+    /// After a pass that took `sess` to `done` positions, `tokens` the last of them.
+    fn after_pass(&self, sess: &mut Session, tokens: &[u32], done: usize, guess: bool) {
+        let st = sess.rec.as_deref_mut().expect("a Qwen4 session");
+        st.done = done;
+        if !guess && (tokens.len() > 1 || st.due(st.done)) {
+            // The short passes of a tool call's forced text take turns in one place: each keeping
+            // its own evicted the prompt's.
+            let keep = tokens.len() >= CHECKPOINT_MIN || st.due(st.done);
+            st.checkpoint(!keep);
+            if let (Some(a), Some(state)) = (&self.accel, sess.accel.as_mut()) {
+                a.checkpoint(state.as_mut(), st.done, !keep);
+            }
+        }
+        sess.tokens.extend_from_slice(tokens);
+    }
+
+    /// [`Model::forward_many`] where the accelerator takes several sessions a pass.
+    pub(super) fn qwen4_forward_many(
+        &self,
+        lanes: &mut [(&mut Session, &[u32], usize)],
+    ) -> Vec<Vec<f32>> {
+        let mut out = vec![Vec::new(); lanes.len()];
+        let mut groups: Vec<(usize, Vec<_>)> = Vec::new();
+        for (i, lane) in lanes.iter_mut().enumerate() {
+            let done = lane.0.rec.as_ref().expect("a Qwen4 session").done;
+            let n = lane.0.tokens.len() - done + lane.1.len();
+            // One with much to run again goes alone.
+            let most = if n > LANE_TOKENS { 0 } else { LANES_TOKENS - n };
+            match groups.last_mut().filter(|g| g.0 <= most) {
+                Some(g) => {
+                    g.0 += n;
+                    g.1.push((i, lane));
+                }
+                None => groups.push((n, vec![(i, lane)])),
+            }
+        }
+        for (_, mut group) in groups {
+            if let [(i, (sess, tokens, rows))] = &mut group[..] {
+                let logits = self.forward_rows(sess, tokens, *rows);
+                out[*i] = logits.expect("logits requested");
+                continue;
+            }
+            self.shared_pass(&mut group, &mut out);
+        }
+        out
+    }
+
+    /// One pass over the sessions of `group`; the logits go to each one's place in `out`.
+    #[allow(clippy::type_complexity)]
+    fn shared_pass(
+        &self,
+        group: &mut [(usize, &mut (&mut Session, &[u32], usize))],
+        out: &mut [Vec<f32>],
+    ) {
+        let (w, q) = self.q4();
+        let a = self.accel.as_ref().expect("a backend that batches");
+        let starts: Vec<_> = (group.iter_mut())
+            .map(|(_, (sess, tokens, rows))| self.before_pass(sess, tokens, *rows > 1))
+            .collect();
+        let ids: Vec<u32> = (starts.iter())
+            .flat_map(|(_, hist, back)| &hist[*back..])
+            .copied()
+            .collect();
+        let mut x = self.q4_embed(&ids);
+        let gather = q.ple.as_ref().map(|pc| {
+            let starts = &starts;
+            move || {
+                let emb = |(pos, hist, back): &(usize, Vec<u32>, usize)| {
+                    self.ple_emb(pc, w, hist, *pos, hist.len() - back)
+                };
+                starts.iter().flat_map(emb).collect()
+            }
+        });
+        let ple = gather.as_ref().map(|g| g as TableRows<'_>);
+        let vocab = self.output.rows;
+        let mut logits = vec![0.0; ids.len() * vocab];
+        let mut states: Vec<Lane<'_>> = (group.iter_mut().zip(&starts))
+            .map(|((_, (sess, ..)), (pos, hist, back))| {
+                let max_ctx = sess.max_ctx;
+                let state = sess.accel.get_or_insert_with(|| a.new_state(max_ctx));
+                Lane {
+                    state: state.as_mut(),
+                    pos: *pos,
+                    n: hist.len() - back,
+                }
+            })
+            .collect();
+        a.forward_lanes(self, &mut states, &mut x, ple, &mut logits);
+        let mut end = 0;
+        for ((i, (sess, tokens, rows)), (pos, hist, back)) in group.iter_mut().zip(&starts) {
+            let n = hist.len() - back;
+            end += n;
+            out[*i] = logits[(end - *rows) * vocab..end * vocab].to_vec();
+            self.after_pass(sess, tokens, pos + n, *rows > 1);
+        }
+    }
+
     /// `y = W x` over `n` rows for each job: one token's in one parallel pass.
     fn matmuls(&self, jobs: &mut [(&Weight, &[f32], &mut [f32])], n: usize) {
         if n == 1 {

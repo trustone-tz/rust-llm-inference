@@ -1,9 +1,16 @@
 //! Shares one engine between replies that are written at the same time. A pass uses all of the
 //! machine (and buffers that every session shares), so passes run one at a time; between them the
-//! engine goes to whoever has used it least.
+//! engine goes to whoever has used it least. Where the model takes several sessions a pass, the
+//! replies being written can share one ([`Turn::share`]).
 
+use crate::model::Session;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// How long a pass waits for the replies that were in the one before it to pick their next
+/// tokens. One that takes longer (its client is slow) isn't waited for again until it is back.
+const GATHER: Duration = Duration::from_millis(5);
 
 #[derive(Default)]
 pub(crate) struct Turns {
@@ -25,6 +32,31 @@ struct Seat {
     id: u64,
     used: Duration,
     waiting: bool,
+    share: Share,
+}
+
+/// A reply's part of a pass: its session, the tokens it takes in, and how many rows of logits it
+/// wants.
+pub(crate) struct Job {
+    pub(crate) sess: Session,
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) rows: usize,
+}
+
+/// Its session again and the logits, or `None` if the pass panicked.
+type Shared = Option<(Session, Vec<f32>)>;
+
+/// Where a seat is in [`Turn::share`].
+#[derive(Default)]
+enum Share {
+    /// Not about to share a pass.
+    #[default]
+    No,
+    /// Picking its next token.
+    Soon,
+    Ready(Job),
+    Running,
+    Done(Shared),
 }
 
 /// One reply's place among those that run; dropping it gives the place up.
@@ -46,6 +78,7 @@ impl State {
             id: self.next_id,
             used: self.clock,
             waiting: false,
+            share: Share::No,
         });
         self.next_id
     }
@@ -105,6 +138,7 @@ impl Turn<'_> {
         let seat = st.seat(self.id);
         seat.used = seat.used.max(clock);
         seat.waiting = true;
+        seat.share = Share::No;
         while st.held || st.next() != Some(self.id) {
             st = self.turns.wait(st);
         }
@@ -125,6 +159,83 @@ impl Turn<'_> {
         st.held = false;
         drop(st);
         self.turns.changed.notify_all();
+    }
+
+    /// Has `run` do `job` in one pass with those of the other replies that are ready, each charged
+    /// its part of the time. Whichever's turn it is runs them all; the rest wait here for theirs.
+    pub(crate) fn share(
+        &mut self,
+        job: Job,
+        run: impl FnOnce(&mut [Job]) -> Vec<Vec<f32>>,
+    ) -> Shared {
+        assert!(self.since.is_none(), "sharing while it has the engine");
+        let mut st = self.turns.state();
+        let clock = st.clock;
+        let seat = st.seat(self.id);
+        seat.used = seat.used.max(clock);
+        seat.waiting = true;
+        seat.share = Share::Ready(job);
+        self.turns.changed.notify_all();
+        loop {
+            let seat = st.seat(self.id);
+            if matches!(seat.share, Share::Done(_)) {
+                return seat.shared();
+            }
+            if matches!(seat.share, Share::Ready(_)) && !st.held && st.next() == Some(self.id) {
+                break;
+            }
+            st = self.turns.wait(st);
+        }
+        st.held = true;
+        st.clock = st.seat(self.id).used;
+        let until = Instant::now() + GATHER;
+        while st.seats.iter().any(|s| matches!(s.share, Share::Soon)) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let waited = self.turns.changed.wait_timeout(st, left);
+            st = waited.unwrap_or_else(|p| p.into_inner()).0;
+        }
+        let (mut ids, mut jobs) = (Vec::new(), Vec::new());
+        for s in &mut st.seats {
+            match std::mem::take(&mut s.share) {
+                Share::Ready(job) => {
+                    s.share = Share::Running;
+                    s.waiting = false;
+                    ids.push(s.id);
+                    jobs.push(job);
+                }
+                // Too late for this one.
+                Share::Soon => {}
+                other => s.share = other,
+            }
+        }
+        drop(st);
+        let since = Instant::now();
+        // A panic must reach the others too: they wait for this.
+        let logits = catch_unwind(AssertUnwindSafe(|| run(&mut jobs))).ok();
+        let used = since.elapsed() / ids.len() as u32;
+        let mut logits = logits.map(Vec::into_iter);
+        let mut st = self.turns.state();
+        for (id, job) in ids.into_iter().zip(jobs) {
+            let seat = st.seat(id);
+            seat.used += used;
+            let of = |l: &mut std::vec::IntoIter<Vec<f32>>| l.next().expect("logits per job");
+            seat.share = Share::Done(logits.as_mut().map(of).map(|l| (job.sess, l)));
+        }
+        st.held = false;
+        self.turns.changed.notify_all();
+        st.seat(self.id).shared()
+    }
+}
+
+impl Seat {
+    fn shared(&mut self) -> Shared {
+        match std::mem::replace(&mut self.share, Share::Soon) {
+            Share::Done(shared) => shared,
+            _ => unreachable!("a pass that is done"),
+        }
     }
 }
 
@@ -240,5 +351,115 @@ mod tests {
             drop(reply);
         });
         assert!(ran.load(SeqCst));
+    }
+
+    fn job(n: usize) -> Job {
+        Job {
+            sess: Session::placeholder(n),
+            tokens: vec![n as u32],
+            rows: 1,
+        }
+    }
+
+    /// The logits of a job: its token.
+    fn echo(jobs: &mut [Job]) -> Vec<Vec<f32>> {
+        jobs.iter().map(|j| vec![j.tokens[0] as f32]).collect()
+    }
+
+    #[test]
+    fn replies_share_passes_and_each_gets_its_own_logits() {
+        let (turns, passes, inside) = (Turns::default(), AtomicUsize::new(0), AtomicUsize::new(0));
+        let start = std::sync::Barrier::new(4);
+        scope(|s| {
+            for r in 0..4 {
+                let (turns, passes, inside, start) = (&turns, &passes, &inside, &start);
+                s.spawn(move || {
+                    let mut t = turns.join();
+                    start.wait();
+                    for i in 0..50 {
+                        let n = r * 100 + i;
+                        let (sess, l) = t
+                            .share(job(n), |jobs| {
+                                assert_eq!(inside.fetch_add(1, SeqCst), 0);
+                                passes.fetch_add(1, SeqCst);
+                                sleep(MS);
+                                inside.fetch_sub(1, SeqCst);
+                                echo(jobs)
+                            })
+                            .expect("no panic");
+                        assert_eq!((sess.max_ctx, l), (n, vec![n as f32]));
+                    }
+                });
+            }
+        });
+        // 200 jobs; a few passes go without one that was late.
+        let passes = passes.into_inner();
+        assert!((50..120).contains(&passes), "{passes} passes");
+    }
+
+    #[test]
+    fn one_that_has_left_or_is_slow_is_not_waited_for() {
+        let turns = Turns::default();
+        let (mut a, mut b) = (turns.join(), turns.join());
+        scope(|s| {
+            s.spawn(|| b.share(job(1), echo).expect("no panic"));
+            a.share(job(0), echo).expect("no panic");
+        });
+        // `b` picks its token, slowly: waited for once.
+        a.share(job(0), echo).expect("no panic");
+        assert!(matches!(turns.state().seat(b.id).share, Share::No));
+        b.share(job(1), echo).expect("no panic");
+        drop(b);
+        let one = |jobs: &mut [Job]| {
+            assert_eq!(jobs.len(), 1);
+            echo(jobs)
+        };
+        a.share(job(0), one).expect("no panic");
+    }
+
+    #[test]
+    fn a_pass_that_panics_fails_for_all_in_it_and_the_next_one_runs() {
+        let turns = Turns::default();
+        let start = std::sync::Barrier::new(2);
+        scope(|s| {
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let mut t = turns.join();
+                    start.wait();
+                    assert!(t.share(job(0), |_| panic!("on purpose")).is_none());
+                    assert!(t.share(job(0), echo).is_some());
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn a_shared_pass_and_a_turn_never_overlap() {
+        let (turns, inside) = (Turns::default(), AtomicUsize::new(0));
+        let alone = || {
+            assert_eq!(inside.fetch_add(1, SeqCst), 0);
+            inside.fetch_sub(1, SeqCst);
+        };
+        scope(|s| {
+            for r in 0..4 {
+                let (turns, alone) = (&turns, &alone);
+                s.spawn(move || {
+                    let mut t = turns.join();
+                    for _ in 0..100 {
+                        if r < 2 {
+                            t.take();
+                            alone();
+                            t.release();
+                        } else {
+                            let run = |jobs: &mut [Job]| {
+                                alone();
+                                echo(jobs)
+                            };
+                            t.share(job(r), run).expect("no panic");
+                        }
+                    }
+                });
+            }
+        });
     }
 }

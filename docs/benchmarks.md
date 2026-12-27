@@ -33,10 +33,10 @@ their own attention and recurrent state.
 | 4 | 100.3 ms | 2.19x | 15.3 ms | 2.47x |
 | 8 | 124.9 ms | 3.52x | 16.3 ms | 4.62x |
 
-### Batching, tried and not merged
+### Batching (`--batch`), off by default
 
 Replies written at the same time sharing each decode pass (one lane per session; prompts still in turn), to be kept if four
-Qwen4 requests ran 1.5x as fast as in turns. They didn't, so it isn't on main. Qwen4-35B-A3B as above but
+Qwen4 requests ran 1.5x as fast as in turns. They didn't; it was added for Novaki, which fits in memory. Qwen4-35B-A3B as above but
 `--parallel 4`, no prompt cache, 120-token replies to different questions at temperature 0, nothing else using the GPU, one run each; tokens a second
 of all replies together, prompts included:
 

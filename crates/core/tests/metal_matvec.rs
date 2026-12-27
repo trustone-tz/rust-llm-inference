@@ -791,7 +791,7 @@ fn metal_sparse_attention_matches_cpu() {
             b.store_kv(At(&kb, 0), &kc, 0, rows * kv_dim);
             b.store_kv(At(&vb, 0), &vc, 0, rows * kv_dim);
             b.index_scores(At(&qib, 0), &bb, &scores, blk, ih, di);
-            b.index_topk(&scores, &sel, blk);
+            b.index_topk(&scores, At(&sel, 0), blk);
             let p = AttnParams {
                 n_head: nh as u32,
                 n_kv: nkv as u32,
@@ -800,7 +800,16 @@ fn metal_sparse_attention_matches_cpu() {
                 kv_dim: kv_dim as u32,
                 scale,
             };
-            b.attention_sparse(At(&qb, 0), &kc, &vc, At(&out, 0), &part, &sel, &p, blk);
+            b.attention_sparse(
+                At(&qb, 0),
+                &kc,
+                &vc,
+                At(&out, 0),
+                &part,
+                At(&sel, 0),
+                &p,
+                blk,
+            );
             b.finish();
             // SAFETY: the batch has completed.
             let got = unsafe { out.as_slice() };

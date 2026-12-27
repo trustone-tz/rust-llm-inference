@@ -11,7 +11,7 @@
 use crate::backend::BackendError;
 use crate::config::{Config, Gating};
 use crate::model::{
-    Accelerator, Expert, Ffn, Layer, MlaLayer, Model, TableRows, Weight, expert_strides,
+    Accelerator, Expert, Ffn, Lane, Layer, MlaLayer, Model, TableRows, Weight, expert_strides,
     forward_each, route, rows_in,
 };
 use crate::prompt_cache::{Reader, put};
@@ -1255,7 +1255,25 @@ impl Accelerator for Metal {
         logits: Option<&mut [f32]>,
         marks: &[usize],
     ) -> bool {
-        qwen4::forward(self, model, state, xs, ple, pos, logits, marks)
+        let n = xs.len() / model.cfg.n_embd;
+        let mut lane = [Lane { state, pos, n }];
+        qwen4::forward(self, model, &mut lane, xs, ple, logits, marks)
+    }
+
+    fn batches(&self) -> bool {
+        self.q4.is_some() && self.covers_all
+    }
+
+    fn forward_lanes(
+        &self,
+        model: &Model,
+        lanes: &mut [Lane<'_>],
+        xs: &mut Vec<f32>,
+        ple: Option<TableRows<'_>>,
+        logits: &mut [f32],
+    ) {
+        assert!(self.batches());
+        qwen4::forward(self, model, lanes, xs, ple, Some(logits), &[]);
     }
 
     fn checkpoint(&self, state: &mut (dyn Any + Send), pos: usize, guess: bool) {

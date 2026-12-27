@@ -59,6 +59,13 @@ impl Weight {
 /// Gathers the rows of Qwen4's n-gram table that a pass's tokens hash to.
 pub type TableRows<'a> = &'a dyn Fn() -> Vec<f32>;
 
+/// One session's part of a pass that several share: `n` tokens at `pos..`.
+pub struct Lane<'a> {
+    pub state: &'a mut (dyn Any + Send),
+    pub pos: usize,
+    pub n: usize,
+}
+
 /// A backend that runs the first [`Accelerator::layers`] decoder layers of a token's forward
 /// pass (and the output head when it covers every layer); the CPU runs the rest.
 pub trait Accelerator: Send + Sync {
@@ -129,6 +136,22 @@ pub trait Accelerator: Send + Sync {
         _marks: &[usize],
     ) -> bool {
         unreachable!("{} does not run Qwen4", self.name())
+    }
+    /// Whether [`Accelerator::forward_lanes`] works.
+    fn batches(&self) -> bool {
+        false
+    }
+    /// [`Accelerator::forward_streams`] for the tokens of several sessions in one pass, lane after
+    /// lane in `xs` and `ple`, with the logits of every token.
+    fn forward_lanes(
+        &self,
+        _model: &Model,
+        _lanes: &mut [Lane<'_>],
+        _xs: &mut Vec<f32>,
+        _ple: Option<TableRows<'_>>,
+        _logits: &mut [f32],
+    ) {
+        unreachable!("{} takes one session a pass", self.name())
     }
     /// Qwen4: keeps a copy of the recurrent state it has taken in, as the CPU's state does
     /// (`qwen4::State`). A later [`Accelerator::forward_streams`] that starts before what the
@@ -437,6 +460,19 @@ pub struct Session {
 }
 
 impl Session {
+    /// Stands in for one that a shared pass has.
+    pub(crate) fn placeholder(max_ctx: usize) -> Self {
+        Session {
+            k: Vec::new(),
+            v: Vec::new(),
+            tokens: Vec::new(),
+            max_ctx,
+            accel: None,
+            draft: None,
+            rec: None,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.tokens.len()
     }
@@ -1223,6 +1259,24 @@ impl Model {
     /// Whether a pass can have marks: an accelerator runs all of a Qwen4 and saves its state.
     pub(crate) fn marks(&self) -> bool {
         self.qwen4.is_some() && self.all_accelerated() && self.saves_state()
+    }
+
+    /// Whether [`Model::forward_many`] takes several sessions in one pass.
+    pub fn batches(&self) -> bool {
+        self.qwen4.is_some() && self.accel.as_ref().is_some_and(|a| a.batches())
+    }
+
+    /// [`Model::forward_rows`] for several sessions, each with its tokens and the number of
+    /// rows of logits it wants: together where [`Model::batches`], else one after another.
+    pub fn forward_many(&self, lanes: &mut [(&mut Session, &[u32], usize)]) -> Vec<Vec<f32>> {
+        if self.batches() {
+            return self.qwen4_forward_many(lanes);
+        }
+        let one = |(sess, tokens, rows): &mut (&mut Session, &[u32], usize)| {
+            let logits = self.forward_rows(sess, tokens, *rows);
+            logits.expect("logits requested")
+        };
+        lanes.iter_mut().map(one).collect()
     }
 
     /// [`Model::forward_rows`], after which the state can also go back to, or be saved as it was

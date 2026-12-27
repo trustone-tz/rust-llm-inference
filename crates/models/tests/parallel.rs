@@ -115,3 +115,60 @@ fn a_reply_in_no_hurry_holds_up_no_other() {
     conversation(e, 1);
     assert!(start.elapsed() < Duration::from_secs(4));
 }
+
+/// With `Engine::set_batch`, replies share passes: each is still whole, whatever the others do, and
+/// (with f32 activations, on this small model) the one it is alone.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn replies_that_share_passes_are_those_written_alone() {
+    for (lookup, slots) in [(0, None), (4, None), (4, Some(()))] {
+        let mut e = load("tiny_qwen4");
+        e.model.precise = true;
+        let n_expert = e.model.cfg.n_expert;
+        match slots {
+            Some(()) => rli_models::backend::attach_experts(&mut e.model, n_expert),
+            None => rli_models::backend::attach(&mut e.model, usize::MAX),
+        }
+        .expect("attach");
+        e.set_lookup(lookup).expect("several rows");
+        e.set_batch(true).expect("Qwen4 on Metal");
+        check(
+            &e,
+            &format!("batched, guessing {lookup}, streamed {slots:?}"),
+        );
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn a_cancelled_reply_leaves_those_it_shares_passes_with_alone() {
+    let mut e = load("tiny_qwen4");
+    e.model.precise = true;
+    rli_models::backend::attach(&mut e.model, usize::MAX).expect("attach");
+    e.set_batch(true).expect("Qwen4 on Metal");
+    let e = &e;
+    let alone = conversation(e, 0);
+    std::thread::scope(|s| {
+        let whole = s.spawn(|| conversation(e, 0));
+        for (i, prompt) in PROMPTS.iter().enumerate().skip(1) {
+            s.spawn(move || {
+                let mut sess = e.new_session(128);
+                let prompt = e.tokenizer.encode(prompt, e.tokenizer.add_bos, true);
+                let left = AtomicUsize::new(3 * i);
+                let gone = || left.fetch_sub(1, SeqCst) == 1;
+                let out = e.generate(&mut sess, &prompt, &params(40, 0), gone, |_| true);
+                assert_eq!(out.finish, rli_models::Finish::Cancelled);
+                // Its session is still good.
+                assert_eq!(sess.len(), prompt.len() + out.completion_tokens);
+            });
+        }
+        assert_eq!(whole.join().unwrap(), alone);
+    });
+}
+
+#[test]
+fn only_a_model_that_batches_shares_passes() {
+    let mut e = load("tiny_qwen4");
+    assert!(e.set_batch(true).is_err(), "on the CPU");
+    e.set_batch(false).expect("off is always fine");
+}

@@ -2542,11 +2542,11 @@ impl Batch<'_> {
     /// Each query's best `b.keep` key blocks by `scores` (from [`Batch::index_scores`]), the
     /// lower block first among equal scores, as block numbers (u32) in order at `sel`, `b.keep`
     /// a query; every complete block where there are no more.
-    pub fn index_topk(&mut self, scores: &GpuBuf, sel: &GpuBuf, b: Blocks) {
+    pub fn index_topk(&mut self, scores: &GpuBuf, sel: At<'_>, b: Blocks) {
         assert!(b.n >= 1 && b.keep >= 1 && b.n * b.stride() <= scores.len);
-        assert!(b.n * b.keep <= sel.len);
+        assert!(sel.1 + b.n * b.keep <= sel.0.len);
         self.bind(0, scores.into());
-        self.bind(1, sel.into());
+        self.bind(1, sel);
         let u = |v: usize| u32::try_from(v).expect("fits u32");
         self.params(
             2,
@@ -2573,7 +2573,7 @@ impl Batch<'_> {
         v: &KvBuf,
         out: At<'_>,
         part: &GpuBuf,
-        sel: &GpuBuf,
+        sel: At<'_>,
         p: &AttnParams,
         b: Blocks,
     ) {
@@ -2582,7 +2582,7 @@ impl Batch<'_> {
             hd.is_multiple_of(4) && hd / 4 <= ATTN_THREADS,
             "unsupported head_dim {hd}"
         );
-        assert!(b.n >= 1 && b.keep >= 1 && b.n * b.keep <= sel.len);
+        assert!(b.n >= 1 && b.keep >= 1 && sel.1 + b.n * b.keep <= sel.0.len);
         assert!(k.half == v.half && (b.pos + b.n) * p.kv_dim as usize <= k.len.min(v.len));
         assert!(q.1 + b.n * n_head * hd <= q.0.len && out.1 + b.n * n_head * hd <= out.0.len);
         let rows = (b.pos + b.n).next_multiple_of(8) * p.kv_dim as usize;
@@ -2592,7 +2592,7 @@ impl Batch<'_> {
             self.bind_kv(1, k);
             self.bind_kv(2, v);
             self.bind(3, out);
-            self.bind(5, sel.into());
+            self.bind(5, sel);
             let p = BatchAttnParams {
                 n_head: p.n_head,
                 n_kv: p.n_kv,
@@ -2632,7 +2632,7 @@ impl Batch<'_> {
             },
         );
         self.bind(5, out);
-        self.bind(6, sel.into());
+        self.bind(6, sel);
         let kernel = if k.half {
             "attention_sparse_f16"
         } else {
@@ -2655,7 +2655,9 @@ impl Batch<'_> {
                 n_chunks: n_parts as u32,
             },
         );
-        self.dispatch(self.gpu.other("attention_merge"), n_head, ATTN_THREADS);
+        self.after_parts(|b| {
+            b.dispatch(b.gpu.other("attention_merge"), n_head, ATTN_THREADS);
+        });
     }
 
     /// `a += b`
@@ -2861,7 +2863,9 @@ impl Batch<'_> {
                 n_chunks: n_chunks as u32,
             },
         );
-        self.dispatch(self.gpu.other("attention_merge"), n_head, ATTN_THREADS);
+        self.after_parts(|b| {
+            b.dispatch(b.gpu.other("attention_merge"), n_head, ATTN_THREADS);
+        });
     }
 
     /// Causal attention for `n` query rows at positions `p.pos..p.pos + n`; `k`/`v` are the
@@ -2912,6 +2916,13 @@ impl Batch<'_> {
             "attention_batch_f32"
         };
         self.dispatch2(self.gpu.other(kernel), (p.n_head as usize, tiles), 32);
+    }
+
+    /// Queues what reads the dispatch just queued, though `free` may hold for the two together.
+    fn after_parts(&mut self, queue: impl FnOnce(&mut Self)) {
+        let free = std::mem::replace(&mut self.free, false);
+        queue(self);
+        self.free = free;
     }
 
     /// The kernel of both batched attentions for heads of [`ATTN_WIDE_DIM`] over an f16 cache, their

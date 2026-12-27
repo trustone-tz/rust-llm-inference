@@ -103,7 +103,11 @@ Workspace crates (dependencies flow downward only):
   threads: it holds a `Turn` (`turns.rs`) for each pass and lets go of it while it samples and `on_text` writes, and the next pass
   is that of the reply that has used the engine least, so anything touching the model between passes needs the turn, and state a pass
   leaves behind belongs in the session; a traced reply (`GenParams::trace`) keeps the turn, as the trace is the model's. It is
-  turn-taking, not batching). A client disconnect or a 30 s write stall cancels generation;
+  turn-taking; `--batch` (`Engine::set_batch`, off by default, models run by Qwen4's code wholly on Metal) has replies past their prompt
+  share decode passes: each posts a `Job` with its session (`Turn::share`), whoever's turn it is waits up to 5 ms for the others and runs all
+  (`Model::forward_many`, `Accelerator::forward_lanes`). In `metal/qwen4.rs` a pass is a list of `Part`s, one per session: matmuls, norms and the MoE run
+  over all rows, what depends on a session's state or position (convs, DeltaNet, RoPE, cache stores, indexer, attention) per part, so a new kernel there
+  needs its row offsets. 2.5x for four sessions of Novaki, 1.3x turns for four of Qwen4-35B-A3B streamed, nothing for two). A client disconnect or a 30 s write stall cancels generation;
   `Engine::generate` polls between prompt slices (`Model::prompt_slice`: 256 tokens, 512 with
   every layer on a GPU) and before each token. Responses carry
   OpenAI's `usage` (streams need `stream_options.include_usage`) plus a non-standard `timings`.

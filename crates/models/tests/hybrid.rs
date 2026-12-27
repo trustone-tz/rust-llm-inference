@@ -934,6 +934,39 @@ fn metal_matches_the_reference() {
     assert!(err < 1e-4, "decoding: relative error {err:e}");
 }
 
+/// Sessions at different positions in one pass on Metal.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+fn metal_sessions_in_one_pass_match_the_reference() {
+    let r = random();
+    let mut m = load(&write(&r, "metal_lanes", ""));
+    rli_models::backend::attach(&mut m, LAYERS).expect("attach Metal");
+    let ids = prompt();
+    let want = reference(&r, &ids);
+    let starts = [3, 12, 7];
+    let mut open: Vec<_> = (starts.iter())
+        .map(|&n| {
+            let mut s = m.new_session(256);
+            m.forward_batch(&mut s, &ids[..n], false);
+            s
+        })
+        .collect();
+    let mut at = starts;
+    let takes = [1, 2, 5];
+    while (0..3).all(|i| at[i] + takes[i] <= ids.len()) {
+        let mut lanes: Vec<_> = (open.iter_mut().enumerate())
+            .map(|(i, s)| (s, &ids[at[i]..at[i] + takes[i]], takes[i]))
+            .collect();
+        let got = m.forward_many(&mut lanes);
+        for i in 0..3 {
+            let want = &want[at[i] * V..(at[i] + takes[i]) * V];
+            let err = rel_err(&got[i], want);
+            assert!(err < 1e-4, "session {i} at {}: {err:e}", at[i]);
+            at[i] += takes[i];
+        }
+    }
+}
+
 /// Expert streaming and partial offload have no hybrid kernels; they refuse rather than run.
 #[cfg(all(feature = "metal", target_os = "macos"))]
 #[test]

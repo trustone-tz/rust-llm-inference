@@ -31,7 +31,7 @@ usage: rli-server migrate
                   [--threads N] [--repack] [--coarse-acts] [--fp4-acts] [--draft <small.gguf>]
                   [--draft-tokens 4] [--lookup N] [--prompt-cache <dir>] [--prompt-cache-gb 4]
                   [--expert-cache-gb N] [--repeat-penalty 1.0] [--stop-loops]
-                  [--sessions 1] [--parallel 1] [--preload]
+                  [--sessions 1] [--parallel 1] [--batch] [--preload]
                   [--search | --news-tool] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
                   [--search-days 7] [--weather-tool] [--weather-city \"Dar es Salaam\"]
                   [--tool-examples]
@@ -69,6 +69,10 @@ same examples: with 1, the replies between them evict those.
 --parallel answers up to N requests at once instead of one after another. They take turns at the
 model, so a short one no longer waits for a long one to end, but together they are no faster. Each
 has a session of its own (--sessions is raised to N), with its memory.
+--batch has the replies that --parallel runs share the model's passes instead of taking turns while
+they are written (prompts still do). Qwen4 and Novaki with every layer on Metal only. Worth it for a
+model that fits in memory (Novaki: four at once 2.5x one's speed); Qwen4-35B-A3B on a 24 GB Mac gained
+1.3x with four and nothing with two. A reply may be worded differently from the same one written alone.
 --preload reads the model into memory before serving, for 20 s at most, so that the first request
 doesn't wait for the disk. For a model that fits in memory.
 --search searches Google News for the user's last message before each chat reply and puts the
@@ -128,6 +132,7 @@ struct Args {
     lookup: Option<usize>,
     sessions: usize,
     parallel: usize,
+    batch: bool,
     preload: bool,
     stop_loops: bool,
     prompt_cache: Option<String>,
@@ -163,6 +168,7 @@ fn parse_args() -> Result<Args, String> {
         lookup: None,
         sessions: 1,
         parallel: 1,
+        batch: false,
         preload: false,
         stop_loops: false,
         prompt_cache: None,
@@ -222,6 +228,7 @@ fn parse_args() -> Result<Args, String> {
                     .filter(|&n| n > 0)
                     .ok_or("--parallel: must be a positive integer")?
             }
+            "--batch" => a.batch = true,
             "--preload" => a.preload = true,
             "--stop-loops" => a.stop_loops = true,
             "--prompt-cache" => a.prompt_cache = Some(val()?),
@@ -442,6 +449,12 @@ fn run(a: Args) -> Result<(), String> {
             .map_err(|e| format!("--draft: {e}"))?;
     }
     engine.set_stop_loops(a.stop_loops);
+    if a.batch && a.parallel < 2 {
+        return Err("--batch: needs --parallel 2 or more".into());
+    }
+    engine
+        .set_batch(a.batch)
+        .map_err(|e| format!("--batch: {e}"))?;
     let lookup = a.lookup.unwrap_or_else(|| engine.default_lookup());
     engine
         .set_lookup(lookup)

@@ -143,6 +143,11 @@ model pass by pass, the next turn going to the one that has used it least, so a 
 reply to end. Together they are no faster: two replies at once are each written at about half the speed. Each request has a
 session of its own, with its memory.
 
+`--batch`, with `--parallel`, has replies that are being written share the model's passes instead (prompts still take turns).
+It is for Qwen4 and Novaki with every layer on Metal, off by default, and pays where the model fits in memory: four Novaki
+replies at once are written about 2.5 times as fast as one, but four of Qwen4-35B-A3B on a 24 GB Mac only 1.3 times as fast as in
+turns, and two no faster. A reply may be worded differently from the same one written alone.
+
 `--tool-examples` lets coding agents such as opencode use Novaki's tool calls: it puts a few example exchanges before a
 request that offers tools named `read` (with a `path`) or `write` (`path` and `content`), without which Novaki rarely calls them. They
 count as prompt tokens, about 430 for both; `"tool_examples": false` in a request leaves them out. The model still often

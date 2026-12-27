@@ -14,12 +14,11 @@ use super::{KV_INITIAL, Kv, Metal, Scratch, ffn, gpu_expert_strides, gpu_routes,
 use crate::config::Arch;
 use crate::config::Qwen4 as Config4;
 use crate::model::qwen4::{HcMix, Mixer, Residual, Weights, replaced};
-use crate::model::{Ffn, Model, TableRows, Weight};
+use crate::model::{Ffn, Lane, Model, TableRows, Weight};
 use crate::prompt_cache::{Reader, put_f32s};
 use rli_core::metal::{
     At, AttnParams, Batch, BatchAttnParams, Blocks, DeltaShape, Gpu, GpuBuf, Heads, RopeArgs,
 };
-use std::any::Any;
 use std::ops::Range;
 use std::sync::Mutex;
 
@@ -444,32 +443,68 @@ pub(super) fn attach(gpu: &Gpu, model: &Model, n: usize) -> Q4Gpu {
 
 /// [`crate::model::Accelerator::forward_streams`].
 #[allow(clippy::too_many_arguments)]
+/// A session's tokens in a pass: rows `first..first + n`, at positions `pos..`.
+struct Part<'a> {
+    st: &'a State4,
+    first: usize,
+    n: usize,
+    pos: usize,
+}
+
+impl Part<'_> {
+    /// Where the indexer's block scores go, in a layer that picks blocks.
+    fn scores(&self) -> &GpuBuf {
+        self.st.scores.as_ref().expect("reserved for the pass")
+    }
+}
+
+/// A pass over the tokens of each of `lanes`, one after another in `xs`. With several lanes,
+/// `logits` are for every token and there are no `marks`.
 pub(super) fn forward(
     m: &Metal,
     model: &Model,
-    state: &mut (dyn Any + Send),
+    lanes: &mut [Lane<'_>],
     xs: &mut Vec<f32>,
     ple: Option<TableRows<'_>>,
-    pos: usize,
     logits: Option<&mut [f32]>,
     marks: &[usize],
 ) -> bool {
     let q4 = m.q4.as_ref().expect("Qwen4 offload");
-    let st: &mut State4 = state
-        .downcast_mut()
-        .expect("state created by this accelerator");
-    if pos != st.done {
-        st.rewind(pos);
-    }
     let c = &model.cfg;
     let q = c.qwen4.as_ref().expect("Qwen4 config");
     let (d, wide) = (c.n_embd, q.hc * c.n_embd);
     let n = xs.len() / d;
-    st.kv.reserve(m, pos + n);
-    st.reserve(m, q, pos + n, n);
+    let mut states: Vec<(&mut State4, usize, usize)> = (lanes.iter_mut())
+        .map(|l| {
+            let st = l.state.downcast_mut::<State4>();
+            (st.expect("state created by this accelerator"), l.pos, l.n)
+        })
+        .collect();
+    for (st, pos, n) in &mut states {
+        if *pos != st.done {
+            st.rewind(*pos);
+        }
+        st.kv.reserve(m, *pos + *n);
+        st.reserve(m, q, *pos + *n, *n);
+    }
+    let mut first = 0;
+    let parts: Vec<Part<'_>> = (states.iter())
+        .map(|(st, pos, n)| {
+            let part = Part {
+                st,
+                first,
+                n: *n,
+                pos: *pos,
+            };
+            first += n;
+            part
+        })
+        .collect();
+    assert_eq!(first, n);
     let vocab = model.output.rows;
     let logits = logits.filter(|_| m.covers_all);
     let rows = logits.as_ref().map_or(0, |l| l.len() / vocab);
+    assert!(parts.len() == 1 || rows == n && marks.is_empty());
     let mut guard = q4.scratch.lock().unwrap_or_else(|p| p.into_inner());
     // With layers left to the CPU the model doesn't fit in memory, and what a prompt's buffers
     // hold is taken from the weights a reply reads.
@@ -501,15 +536,27 @@ pub(super) fn forward(
     }
     // The recurrent state as it is at each mark, for as long as it isn't copied.
     let mid: Vec<(usize, Vec<GpuBuf>)> = (marks.iter())
-        .map(|&k| (k, st.recurrent().map(|b| m.gpu.alloc(b.len())).collect()))
+        .map(|&k| {
+            (
+                k,
+                parts[0]
+                    .st
+                    .recurrent()
+                    .map(|b| m.gpu.alloc(b.len()))
+                    .collect(),
+            )
+        })
         .collect();
     m.reading_ahead(model, n, || {
-        run(m, q4, model, st, s, bf, n, pos, rows, ple, &mid);
+        run(m, q4, model, &parts, s, bf, n, rows, ple, &mid);
     });
     for (k, mid) in &mid {
-        add_checkpoint(&mut st.checkpoints, pos + k, false, mid.iter());
+        let (st, pos, _) = &mut states[0];
+        add_checkpoint(&mut st.checkpoints, *pos + k, false, mid.iter());
     }
-    st.done = pos + n;
+    for (st, pos, n) in &mut states {
+        st.done = *pos + *n;
+    }
     // With every layer here nothing reads the streams of rows without logits.
     if m.covers_all && rows == 0 {
         return true;
@@ -598,11 +645,10 @@ fn run(
     m: &Metal,
     q4: &Q4Gpu,
     model: &Model,
-    st: &State4,
+    lanes: &[Part<'_>],
     s: &Scratch,
     bf: &Bufs,
     n: usize,
-    pos: usize,
     rows: usize,
     mut ple: Option<TableRows<'_>>,
     mid: &[(usize, Vec<GpuBuf>)],
@@ -615,10 +661,21 @@ fn run(
     let (x, xb, out) = (At(&bf.x, 0), At(&s.xb, 0), At(&bf.out, 0));
     let mut b = m.gpu.batch();
     b.half = m.kv_half;
-    // A recurrent kernel's tokens, as (first, count): in parts where the state between is kept.
-    let ends = || mid.iter().map(|m| m.0).chain([n]);
-    let starts = [0].into_iter().chain(ends());
-    let parts: Vec<(usize, usize)> = starts.zip(ends()).map(|(a, z)| (a, z - a)).collect();
+    // A recurrent kernel's tokens, as (state, first, count): each session's, and one's alone in
+    // parts where the state between is kept.
+    let parts: Vec<(&State4, usize, usize)> = if let [lane] = lanes {
+        let ends = || mid.iter().map(|m| m.0).chain([n]);
+        let starts = [0].into_iter().chain(ends());
+        starts
+            .zip(ends())
+            .map(|(a, z)| (lane.st, a, z - a))
+            .collect()
+    } else {
+        lanes.iter().map(|l| (l.st, l.first, l.n)).collect()
+    };
+    // Sessions' kernels of one kind run side by side: they share no state. (With one, the first of
+    // `lanes` and any of `parts` waits.)
+    let beside = |i: usize| i > 0 && lanes.len() > 1;
     // Keeps the state `from`, the `i`th of `State4::recurrent`, after the part that starts at `first`.
     let keep = |b: &mut Batch<'_>, from: &GpuBuf, i: usize, first: usize| {
         if let Some((_, mid)) = mid.iter().find(|m| m.0 > first) {
@@ -655,10 +712,12 @@ fn run(
             b.rmsnorm_periodic(key, key, &gp.norm_key, n * q.hc, d, q.hc, eps);
             b.ple_gate(key, xn, val, gated, n * q.hc, d, q.hc);
             b.rmsnorm_periodic(gated, normed, &gp.norm_conv, n * q.hc, d, q.hc, eps);
-            let tail = st.ple_tail.as_ref().expect("n-gram conv tail");
-            for &(at, n) in &parts {
+            for (i, &(st, at, n)) in parts.iter().enumerate() {
+                let tail = st.ple_tail.as_ref().expect("n-gram conv tail");
                 let (x, y) = (At(&bf.b, at * wide), At(&bf.a, at * wide));
+                b.free = beside(i);
                 b.conv_silu(x, wide, y, tail, &gp.conv, n, wide, pc.conv, pc.ngram);
+                b.free = false;
                 keep(&mut b, tail, 2 * st.delta.iter().flatten().count(), at);
             }
             b.add(x, gated, n * wide);
@@ -680,17 +739,23 @@ fn run(
                 let vd = dk * n_v;
                 let ch = 2 * dk * n_k + vd;
                 let (qkvz, o, ba) = (At(&bf.a, 0), At(&bf.c, 0), At(&bf.ba, 0));
-                let (sm, tail) = st.delta[l].as_ref().expect("DeltaNet state");
                 mm(&mut b, &dl.qkvz, xb, qkvz, n);
                 b.free = true;
                 mm(&mut b, &dl.ba, xb, ba, n);
                 b.free = false;
                 let shape = DeltaShape { dk, n_k, n_v, eps };
                 let row = ch + vd;
-                for &(at, n) in &parts {
+                for (i, &(st, at, n)) in parts.iter().enumerate() {
+                    let (_, tail) = st.delta[l].as_ref().expect("DeltaNet state");
                     let (x, qkv) = (At(&bf.a, at * row), At(&bf.b, at * ch));
+                    b.free = beside(i);
                     b.conv_silu(x, row, qkv, tail, conv, n, ch, q.conv, 1);
+                    b.free = false;
                     keep(&mut b, tail, recurrent + 1, at);
+                }
+                for (i, &(st, at, n)) in parts.iter().enumerate() {
+                    let (sm, _) = st.delta[l].as_ref().expect("DeltaNet state");
+                    let qkv = At(&bf.b, at * ch);
                     if hybrid {
                         let in_row = Heads {
                             row: ch,
@@ -719,7 +784,9 @@ fn run(
                     }
                     let (z, ba) = (At(&bf.a, at * row + ch), At(&bf.ba, at * 2 * n_v));
                     let o = At(&bf.c, at * vd);
+                    b.free = beside(i) && !hybrid;
                     b.delta_net(qkv, z, row, ba, dt_bias, a, norm, sm, o, n, shape);
+                    b.free = false;
                     keep(&mut b, sm, recurrent, at);
                 }
                 recurrent += 2;
@@ -737,25 +804,31 @@ fn run(
                 let (q_dim, kv_dim) = (nh * hd, nkv * hd);
                 let (di, ih) = (q.idx_dim, q.idx_heads);
                 let ratio = q.ratio[l];
-                let indexer = (a.indexer.as_ref().zip(index.as_ref())).zip(st.index[l].as_ref());
-                let blk = Blocks {
-                    n,
-                    pos,
-                    ratio,
-                    keep: q.top_k / ratio,
-                };
+                let indexer = a.indexer.as_ref().zip(index.as_ref());
+                let blks: Vec<Blocks> = (lanes.iter())
+                    .map(|lane| Blocks {
+                        n: lane.n,
+                        pos: lane.pos,
+                        ratio,
+                        keep: q.top_k / ratio,
+                    })
+                    .collect();
                 // Past `top_k` positions, each query attends to the blocks the indexer picks.
-                let sparse = indexer.is_some() && blk.stride() > blk.keep;
-                let qi = At(&bf.qi, 0);
+                let sparse = |blk: &Blocks| indexer.is_some() && blk.stride() > blk.keep;
+                let any_sparse = blks.iter().any(sparse);
                 let (qg, qs, k, v) = (At(&bf.a, 0), At(&s.q, 0), At(&s.k, 0), At(&s.v, 0));
                 mm(&mut b, &a.wq, xb, qg, n);
                 b.free = true;
                 mm(&mut b, &a.wk, xb, k, n);
                 mm(&mut b, &a.wv, xb, v, n);
-                if let Some(((ix, _), (raw, _))) = indexer {
-                    mm(&mut b, &ix.k, xb, At(raw, pos * di), n);
-                    if sparse {
-                        mm(&mut b, &ix.q, xb, qi, n);
+                if let Some((ix, _)) = indexer {
+                    for lane in lanes {
+                        let (raw, _) = lane.st.index[l].as_ref().expect("the indexer's keys");
+                        let x = At(&s.xb, lane.first * d);
+                        mm(&mut b, &ix.k, x, At(raw, lane.pos * di), lane.n);
+                    }
+                    if any_sparse {
+                        mm(&mut b, &ix.q, xb, At(&bf.qi, 0), n);
                     }
                 }
                 b.free = false;
@@ -783,82 +856,106 @@ fn run(
                 b.rmsnorm(k, k, k_norm, n * nkv, hd, eps);
                 b.free = false;
                 b.rmsnorm(qs, qs, q_norm, n * nh, hd, eps);
-                let rope = |heads| RopeArgs {
-                    n_tokens: n,
-                    n_heads: heads,
-                    head_dim: hd,
+                let rope = |lane: &Part<'_>, n_heads, head_dim| RopeArgs {
+                    n_tokens: lane.n,
+                    n_heads,
+                    head_dim,
                     rope_dim: c.rope_dim,
-                    pos,
+                    pos: lane.pos,
                     theta: c.rope_theta,
                     neox: true,
                     freq_factors: None,
                 };
-                b.rope(qs, &rope(nh));
-                b.free = true;
-                b.rope(k, &rope(nkv));
-                b.store_kv(v, &st.kv.v[l], pos * kv_dim, n * kv_dim);
+                for (i, lane) in lanes.iter().enumerate() {
+                    let (at, len) = (lane.first * kv_dim, lane.n * kv_dim);
+                    b.free = i > 0;
+                    b.rope(At(&s.q, lane.first * q_dim), &rope(lane, nh, hd));
+                    b.free = true;
+                    b.rope(At(&s.k, at), &rope(lane, nkv, hd));
+                    b.store_kv(At(&s.v, at), &lane.st.kv.v[l], lane.pos * kv_dim, len);
+                }
+                for (i, lane) in lanes.iter().enumerate() {
+                    let (at, len) = (lane.first * kv_dim, lane.n * kv_dim);
+                    b.free = i > 0;
+                    b.store_kv(At(&s.k, at), &lane.st.kv.k[l], lane.pos * kv_dim, len);
+                }
                 b.free = false;
-                b.store_kv(k, &st.kv.k[l], pos * kv_dim, n * kv_dim);
-                if let Some(((_, (iq_norm, ik_norm)), (raw, blocks))) = indexer {
+                if let Some((_, (iq_norm, ik_norm))) = indexer {
                     // The blocks this pass completes; they are kept while every one is attended to.
-                    let first = pos / ratio;
-                    if blk.stride() > first {
-                        let count = blk.stride() - first;
-                        let rope = (c.rope_dim, c.rope_theta);
-                        b.index_pool(raw, ik_norm, blocks, first, count, ratio, di, rope, eps);
+                    for (lane, blk) in lanes.iter().zip(&blks) {
+                        let (raw, blocks) = lane.st.index[l].as_ref().expect("the indexer's keys");
+                        let first = lane.pos / ratio;
+                        if blk.stride() > first {
+                            let count = blk.stride() - first;
+                            let rope = (c.rope_dim, c.rope_theta);
+                            b.index_pool(raw, ik_norm, blocks, first, count, ratio, di, rope, eps);
+                            b.free = true;
+                        }
                     }
-                    if sparse {
+                    b.free = false;
+                    if any_sparse {
+                        let qi = At(&bf.qi, 0);
                         b.rmsnorm(qi, qi, iq_norm, n * ih, di, eps);
-                        let r = RopeArgs {
-                            n_tokens: n,
-                            n_heads: ih,
-                            head_dim: di,
-                            rope_dim: c.rope_dim,
-                            pos,
-                            theta: c.rope_theta,
-                            neox: true,
-                            freq_factors: None,
-                        };
-                        b.rope(qi, &r);
-                        let scores = st.scores.as_ref().expect("reserved for the pass");
-                        b.index_scores(qi, blocks, scores, blk, ih, di);
-                        b.index_topk(scores, &bf.sel, blk);
+                        let picking = || (lanes.iter().zip(&blks)).filter(|(_, blk)| sparse(blk));
+                        let qi = |lane: &Part<'_>| At(&bf.qi, lane.first * ih * di);
+                        for (i, (lane, _)) in picking().enumerate() {
+                            b.free = i > 0;
+                            b.rope(qi(lane), &rope(lane, ih, di));
+                        }
+                        for (i, (lane, blk)) in picking().enumerate() {
+                            let (_, blocks) =
+                                lane.st.index[l].as_ref().expect("the indexer's keys");
+                            b.free = i > 0;
+                            b.index_scores(qi(lane), blocks, lane.scores(), *blk, ih, di);
+                        }
+                        for (i, (lane, blk)) in picking().enumerate() {
+                            b.free = i > 0;
+                            b.index_topk(lane.scores(), At(&bf.sel, lane.first * blk.keep), *blk);
+                        }
+                        b.free = false;
                     }
                 }
                 let scale = 1.0 / (hd as f32).sqrt();
                 let att = At(&s.att, 0);
-                let (kc, vc) = (&st.kv.k[l], &st.kv.v[l]);
-                if sparse {
-                    let p = AttnParams {
-                        n_head: nh as u32,
-                        n_kv: nkv as u32,
-                        head_dim: hd as u32,
-                        n_pos: 0,
-                        kv_dim: kv_dim as u32,
-                        scale,
-                    };
-                    b.attention_sparse(qs, kc, vc, att, &st.kv.part, &bf.sel, &p, blk);
-                } else if n == 1 {
-                    let p = AttnParams {
-                        n_head: nh as u32,
-                        n_kv: nkv as u32,
-                        head_dim: hd as u32,
-                        n_pos: (pos + 1) as u32,
-                        kv_dim: kv_dim as u32,
-                        scale,
-                    };
-                    b.attention(qs, kc, vc, att, &st.kv.part, &p);
-                } else {
-                    let p = BatchAttnParams {
-                        n_head: nh as u32,
-                        n_kv: nkv as u32,
-                        head_dim: hd as u32,
-                        pos: pos as u32,
-                        kv_dim: kv_dim as u32,
-                        scale,
-                    };
-                    b.attention_batch(qs, kc, vc, att, n, &p);
+                for (i, (lane, blk)) in lanes.iter().zip(&blks).enumerate() {
+                    let (st, n, pos) = (lane.st, lane.n, lane.pos);
+                    let (qs, att) = (At(&s.q, lane.first * q_dim), At(&s.att, lane.first * q_dim));
+                    let (kc, vc) = (&st.kv.k[l], &st.kv.v[l]);
+                    b.free = i > 0;
+                    if sparse(blk) {
+                        let p = AttnParams {
+                            n_head: nh as u32,
+                            n_kv: nkv as u32,
+                            head_dim: hd as u32,
+                            n_pos: 0,
+                            kv_dim: kv_dim as u32,
+                            scale,
+                        };
+                        let sel = At(&bf.sel, lane.first * blk.keep);
+                        b.attention_sparse(qs, kc, vc, att, &st.kv.part, sel, &p, *blk);
+                    } else if n == 1 {
+                        let p = AttnParams {
+                            n_head: nh as u32,
+                            n_kv: nkv as u32,
+                            head_dim: hd as u32,
+                            n_pos: (pos + 1) as u32,
+                            kv_dim: kv_dim as u32,
+                            scale,
+                        };
+                        b.attention(qs, kc, vc, att, &st.kv.part, &p);
+                    } else {
+                        let p = BatchAttnParams {
+                            n_head: nh as u32,
+                            n_kv: nkv as u32,
+                            head_dim: hd as u32,
+                            pos: pos as u32,
+                            kv_dim: kv_dim as u32,
+                            scale,
+                        };
+                        b.attention_batch(qs, kc, vc, att, n, &p);
+                    }
                 }
+                b.free = false;
                 let gate = Heads { off: hd, ..gated };
                 b.mul_sigmoid_heads(att, qg, gate, n, nh, hd);
                 mm(&mut b, &a.wo, att, out, n);

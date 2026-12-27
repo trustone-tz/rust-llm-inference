@@ -9,7 +9,7 @@ use crate::sampler::{Dist, Sampler, SamplerConfig};
 use crate::stop::{StopMatcher, loops};
 use crate::tokenizer::Tokenizer;
 use crate::tools::{Constraint, Grammar, TokenTable, ToolFormat};
-use crate::turns::Turns;
+use crate::turns::{Job, Turn, Turns};
 use rli_gguf::{Error, Gguf, Result};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -28,6 +28,8 @@ pub struct Engine {
     token_table: OnceLock<TokenTable>,
     draft: Option<Draft>,
     lookup: usize,
+    /// See [`Engine::set_batch`].
+    batch: bool,
     /// See [`Engine::set_stop_loops`].
     stop_loops: bool,
     /// Keeps evaluated prompts on disk, for sessions that start with the same tokens.
@@ -192,6 +194,7 @@ impl Engine {
             token_table: OnceLock::new(),
             draft: None,
             lookup: 0,
+            batch: false,
             stop_loops: false,
             prompt_cache: None,
             turns: Turns::default(),
@@ -234,6 +237,20 @@ impl Engine {
             return Err("this backend can't check guessed tokens in one pass".into());
         }
         self.lookup = tokens;
+        Ok(())
+    }
+
+    /// Replies written at the same time share their passes, a token (and its guesses) of each in one,
+    /// instead of taking turns; prompts still take turns. Such a pass rounds differently from a
+    /// token's own, so a reply may be worded otherwise than alone.
+    pub fn set_batch(&mut self, on: bool) -> std::result::Result<(), String> {
+        if on && !self.model.batches() {
+            return Err("only Qwen4 with every layer on Metal takes several replies a pass".into());
+        }
+        if on && self.draft.is_some() {
+            return Err("a draft model takes one reply at a time".into());
+        }
+        self.batch = on;
         Ok(())
     }
 
@@ -380,6 +397,34 @@ impl Engine {
 
     pub fn is_stop(&self, id: u32) -> bool {
         self.stop.binary_search(&id).is_ok()
+    }
+
+    /// [`Model::forward_rows`] in a pass that other replies may share.
+    fn shared_rows(
+        &self,
+        turn: &mut Turn<'_>,
+        sess: &mut Session,
+        tokens: &[u32],
+        rows: usize,
+    ) -> Vec<f32> {
+        let max_ctx = sess.max_ctx;
+        let job = Job {
+            sess: std::mem::replace(sess, Session::placeholder(max_ctx)),
+            tokens: tokens.to_vec(),
+            rows,
+        };
+        let done = turn.share(job, |jobs| {
+            let lanes = jobs
+                .iter_mut()
+                .map(|j| (&mut j.sess, &j.tokens[..], j.rows));
+            self.model.forward_many(&mut lanes.collect::<Vec<_>>())
+        });
+        let Some((back, logits)) = done else {
+            *sess = self.model.new_session(max_ctx);
+            panic!("the pass this reply shared failed");
+        };
+        *sess = back;
+        logits
     }
 
     /// Generates a continuation of `prompt` (the full token sequence, BOS included).
@@ -594,7 +639,10 @@ impl Engine {
             }
             // And the draft's guesses at what comes next, checked in the same pass.
             let room = room + 1 - batch.len();
-            turn.take();
+            let shared = self.batch && !params.trace;
+            if !shared {
+                turn.take();
+            }
             let drafting = pause == 0;
             pause = pause.saturating_sub(1);
             let (drafts, dists) = match (draft_sess.as_deref_mut(), &mut lookup) {
@@ -620,10 +668,12 @@ impl Engine {
             let base = sess.len();
             let mut seq = batch.clone();
             seq.extend(drafts[..evaluated].iter().map(|d| d.0));
-            let rows = self
-                .model
-                .forward_rows(sess, &seq, 1 + evaluated)
-                .expect("logits requested");
+            let rows = if shared {
+                self.shared_rows(&mut turn, sess, &seq, 1 + evaluated)
+            } else {
+                let rows = self.model.forward_rows(sess, &seq, 1 + evaluated);
+                rows.expect("logits requested")
+            };
             // The others go on while this one picks its next token and its client takes the text.
             if !params.trace {
                 turn.release();
