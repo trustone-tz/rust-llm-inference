@@ -27,9 +27,9 @@ are right when checked against the files:
 
 The times opencode shows for writes include waiting for the approval (2m 17s for `area.py`).
 
-In a separate run of 8 requests, each in a session of its own, 6 were right. Here all 8 shared one
-session, and the text written to `salamu.txt` is the beginning of an earlier reply, so earlier replies
-seem to be copied into later ones, as in the chat page. Not tested apart.
+In a separate run of 8 requests, each in a session of its own, 6 were right. Hiding earlier replies from
+the model, and other examples, didn't make whole sessions better, so the cause is mostly how Novaki fills
+in what it writes (`novaki-tool-training.md`, kind 9).
 
 ## 2026-12-20: Novaki (minigpt-hybrid) in opencode, with fenced code
 

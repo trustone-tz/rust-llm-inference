@@ -161,6 +161,14 @@ Conversations in the format below, with the page's three tools and others mixed 
 8. **Calls that go on from the last exchange**: "And in Dodoma?" after the weather in Arusha, "Add 10 to that." after a
    sum. With the last reply before them Novaki called nothing in 4 of 4; with the last call in its place, 3 of
    4 were right (`--follow` in the script).
+9. **Files, for coding agents**: `write` with exactly the text asked for, `read` before saying what is in a
+   file, and changes as read, then `write` with the whole new text. In 20 opencode sessions of 10 requests
+   (UAT, novaki-p5r7g, 2026-12-27, five versions of `scripts/novaki_opencode_proxy.py`) Novaki nearly always
+   chose a sensible tool, and the text it wrote was the trouble: a list exactly as given 13 times of 20 (else
+   `rice: 1, sugar: 2, tea:`), a word or two 12 of 20, one Swahili word 3 of 20, an item added to a file 0
+   of 20, a copy of a file 0 of 20, a two-line function 4 of 20. Asked what is in a file it had written, it
+   read it 0 times of 20. Neither other examples, nor fewer earlier replies, nor temperature 0 did better than
+   the proxy as it is (18 of 40; the others 12 to 14), so this is left to training.
 
 A first try could be 6,000 to 10,000 conversations, with about one in four of kind 4. These numbers
 are a guess, not a measurement. Results can be computed by code, so every reply can be checked.
