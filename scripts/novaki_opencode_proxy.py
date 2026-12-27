@@ -62,7 +62,9 @@ def with_examples(body: dict) -> dict:
         return body
     messages = body["messages"]
     start = next((i for i, m in enumerate(messages) if m["role"] != "system"), len(messages))
-    return {**body, "tools": offered, "messages": messages[:start] + example_messages() + messages[start:]}
+    # A server with --tool-examples would add them a second time.
+    return {**body, "tools": offered, "tool_examples": False,
+            "messages": messages[:start] + example_messages() + messages[start:]}
 
 
 class Proxy(BaseHTTPRequestHandler):
