@@ -33,6 +33,24 @@ their own attention and recurrent state.
 | 4 | 100.3 ms | 2.19x | 15.3 ms | 2.47x |
 | 8 | 124.9 ms | 3.52x | 16.3 ms | 4.62x |
 
+### Batching, tried and not merged
+
+Replies written at the same time sharing each decode pass (one lane per session; prompts still in turn), to be kept if four
+Qwen4 requests ran 1.5x as fast as in turns. They didn't, so it isn't on main. Qwen4-35B-A3B as above but
+`--parallel 4`, no prompt cache, 120-token replies to different questions at temperature 0, nothing else using the GPU, one run each; tokens a second
+of all replies together, prompts included:
+
+| | in turns | batched | batched, `--lookup 0` |
+|---|---|---|---|
+| one reply (while writing) | 13.4-18.6 | 12.8-19.5 | 13.6-18.4 |
+| two at once | 13.2 | 12.7 | 14.7 |
+| four at once | 12.1 | 15.8 (1.31x) | 17.4 (1.44x) |
+
+Texts were the same as alone; at least 3.7 GB stayed available. A pass of four took about twice the 100 ms of the
+bound above. Not looked into; replies on different subjects need different experts, and those are read from disk.
+Novaki-sw2 (Q8_0, all in memory), `bench --tg 200 --depth 300` with N sessions a pass, two runs: 1 session 101-108 tok/s,
+2 173-180 (1.7x), 4 246-271 (2.5x).
+
 ## 2026-12-22: novaki on a phone: threads, and the Android app (Galaxy A07, CPU)
 
 Samsung SM-A077F: 2 Cortex-A76 at 2.2 GHz (`cpu_capacity` 1024) and 6 Cortex-A55 at 2.0 GHz (348), 3.7 GB.
