@@ -6,16 +6,30 @@ Measurements worth comparing go in `benchmarks.md`.
 ## 2026-12-27: Novaki creates files in opencode
 
 ![opencode showing Novaki creating shopping.txt and test.txt, then asking permission to write area.py with a correct function](progress/2026-12-27-novaki-opencode-creates-files.png)
+![the same session: area.py created, salt said to be added to shopping.txt, salamu.txt created, and a question answered](progress/2026-12-27-novaki-opencode-edit-and-swahili.png)
+![the folder afterwards: shopping.txt 23 bytes, test.txt 5, area.py 55, salamu.txt 53](progress/2026-12-27-novaki-opencode-files.png)
 
 minimal-llm's P5 chat model (novaki-p5r7g) on UAT, 4 vCPUs, used from opencode through
-`scripts/novaki_opencode_proxy.py`. Asked in plain words, it calls opencode's write tool, and
-opencode asks before each write. `test.txt` holds what was asked, and the function proposed for
-`area.py` is correct. The first request took 13.4 s, later ones 1 to 8 s.
+`scripts/novaki_opencode_proxy.py`. It calls opencode's tools for requests in plain words, and
+opencode asks before each write. The screenshots show what Novaki says; three of the eight replies
+are right when checked against the files:
 
-Not visible in the screenshot: `shopping.txt` was asked to say "rice, sugar, tea" and holds
-`rice: 1, sugar: 2, tea:`. Asked what is in it, Novaki answered "rice, sugar, tea" without opening
-the file. So check a file before showing this as a success. In a separate run of 8 requests with
-the same setup, 6 were right: it claimed a bug fix it never wrote, and misnamed a file asked for in Swahili.
+| Request | In the file or reply | Right |
+|---|---|---|
+| Create shopping.txt that says rice, sugar, tea | `rice: 1, sugar: 2, tea:` | no |
+| What is in shopping.txt? | "rice, sugar, tea", without opening the file | no |
+| Create test.txt that says hello | `hello` | yes |
+| Make area.py, the area of a rectangle | `get_area(length, width)`; 3 by 4 gives 12 | yes |
+| Add salt to shopping.txt | read the file, wrote nothing, said "The salt is added" | no |
+| Soma faili shopping.txt (read the file) | the same wrong text, in English, without opening the file | no |
+| Tengeneza faili salamu.txt lenye neno Habari (with the word Habari) | right name, but holds `The text in salamu.txt is: The text in salamu.txt is:` | no |
+| What is a function? | a correct sentence, no tool | yes |
+
+The times opencode shows for writes include waiting for the approval (2m 17s for `area.py`).
+
+In a separate run of 8 requests, each in a session of its own, 6 were right. Here all 8 shared one
+session, and the text written to `salamu.txt` is the beginning of an earlier reply, so earlier replies
+seem to be copied into later ones, as in the chat page. Not tested apart.
 
 ## 2026-12-20: Novaki (minigpt-hybrid) in opencode, with fenced code
 
