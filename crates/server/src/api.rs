@@ -5,6 +5,7 @@
 use crate::http::{self, Request};
 use crate::search::{self, Search};
 use crate::store::{Feedback, Rating, Store, Usage, User};
+use crate::tool_examples;
 use crate::tool_stream::{Delta, ToolStream};
 use crate::weather::Weather;
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
@@ -38,6 +39,9 @@ pub struct App {
     pub search_first: bool,
     /// `--weather-tool`, for `/v1/weather`.
     pub weather: Option<Weather>,
+    /// `--tool-examples`: put examples before a request that offers `read` or `write`, unless it says
+    /// `"tool_examples": false`.
+    pub tool_examples: bool,
     /// Who may read every user's feedback at `/admin`: email addresses in lower case, compared
     /// with a verified Google sign-in's. Empty turns the page off.
     pub admins: Vec<String>,
@@ -405,6 +409,35 @@ pub fn parse_tool_request(req: &Value, engine: &Engine) -> Result<Option<Vec<Too
         return Err("messages with tool calls or tool results are not supported".into());
     }
     Ok(Some(if show { tools } else { Vec::new() }))
+}
+
+/// The request's messages, after `--tool-examples`' examples where it offers tools they show. The
+/// examples go behind the system messages.
+fn messages_with_examples(app: &App, req: &Value, tools: &[Tool]) -> Result<Vec<Message>, String> {
+    let on = match req.get("tool_examples") {
+        None | Some(Value::Null) => app.tool_examples,
+        Some(Value::Bool(b)) if app.tool_examples || !b => *b,
+        Some(Value::Bool(_)) => {
+            return Err(
+                "`tool_examples` is off on this server: start it with --tool-examples".into(),
+            );
+        }
+        Some(_) => return Err("`tool_examples` must be a boolean".into()),
+    };
+    let mut m = parse_messages(req)?;
+    let examples = if on {
+        tool_examples::messages(tools)
+    } else {
+        Vec::new()
+    };
+    if !examples.is_empty() {
+        let start = m.iter().take_while(|m| m.role == "system").count();
+        m.splice(
+            start..start,
+            parse_messages(&json!({"messages": examples}))?,
+        );
+    }
+    Ok(m)
 }
 
 pub fn parse_messages(req: &Value) -> Result<Vec<Message>, String> {
@@ -1120,7 +1153,7 @@ fn complete(
             tools: tool_req.iter().flatten().cloned().collect(),
             no_think: e.chat_defaults.thinking && !think,
         };
-        match parse_messages(&req) {
+        match messages_with_examples(app, &req, tool_req.as_deref().unwrap_or_default()) {
             Ok(mut m) => {
                 if let Some(s) = search {
                     sources = Some(search_first(s, &mut m));
@@ -1438,6 +1471,49 @@ mod tests {
     }
 
     #[test]
+    fn tool_examples_go_before_requests_that_offer_their_tools() {
+        let tool = |name: &str, keys: &[&str]| {
+            let p: serde_json::Map<_, _> = keys
+                .iter()
+                .map(|k| (k.to_string(), json!({"type": "string"})))
+                .collect();
+            json!({"type": "function", "function": {"name": name, "parameters":
+                {"type": "object", "properties": p, "required": keys, "additionalProperties": false}}})
+        };
+        let on = App {
+            tool_examples: true,
+            ..app()
+        };
+        let roles = |app: &App, tools: Value, examples: Value| {
+            let req = json!({"tool_examples": examples, "messages": [
+                {"role": "system", "content": "s"}, {"role": "user", "content": "mine"}]});
+            let tools = tools::parse_tools(&tools).unwrap();
+            messages_with_examples(app, &req, &tools)
+        };
+        let (read, write) = (tool("read", &["path"]), tool("write", &["path", "content"]));
+        let m = roles(&on, json!([read, write]), Value::Null).unwrap();
+        assert_eq!(m.len(), 2 + 7 * 2 + 4 * 2);
+        assert_eq!((m[0].role.as_str(), m[1].role.as_str()), ("system", "user"));
+        assert_eq!(m[2].tool_calls[0].name, "write");
+        assert_eq!(m.last().unwrap().content, "mine");
+        // Only the calls the client can run.
+        let m = roles(&on, json!([read]), Value::Null).unwrap();
+        assert_eq!(m.len(), 2 + 5 * 2 + 2 * 2);
+        assert!(
+            m.iter()
+                .flat_map(|m| &m.tool_calls)
+                .all(|c| c.name == "read")
+        );
+        for other in [tool("read", &["filePath"]), tool("calculator", &["path"])] {
+            assert_eq!(roles(&on, json!([other]), Value::Null).unwrap().len(), 2);
+        }
+        assert_eq!(roles(&on, json!([read]), json!(false)).unwrap().len(), 2);
+        assert_eq!(roles(&app(), json!([read]), Value::Null).unwrap().len(), 2);
+        assert!(roles(&app(), json!([read]), json!(true)).is_err());
+        assert!(roles(&on, json!([read]), json!("no")).is_err());
+    }
+
+    #[test]
     fn tool_reply_carries_calls_and_null_content() {
         let text = "<tool_call>\n{\"name\": \"open_form\", \"arguments\": {\"form_id\": \"loan_application\"}}\n</tool_call>\n\
                     <tool_call>\n{\"name\": \"fill_field\", \"arguments\": {\"value\": \"Asha Juma\"}}\n</tool_call>";
@@ -1599,6 +1675,7 @@ mod tests {
             search: None,
             search_first: false,
             weather: None,
+            tool_examples: false,
             admins: Vec::new(),
         }
     }

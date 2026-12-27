@@ -8,6 +8,7 @@ mod http;
 mod pg;
 mod search;
 mod store;
+mod tool_examples;
 mod tool_stream;
 mod weather;
 
@@ -33,6 +34,7 @@ usage: rli-server migrate
                   [--sessions 1] [--preload]
                   [--search | --news-tool] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
                   [--search-days 7] [--weather-tool] [--weather-city \"Dar es Salaam\"]
+                  [--tool-examples]
 
 --gpu-layers defaults to all layers when built with a GPU backend; 0 = CPU only.
 --expert-cache-gb is the memory for the experts of an MoE model larger than the GPU's memory
@@ -74,6 +76,9 @@ skips it; a request with tools never searches. Replies carry the headlines in a 
 the reader has let it use tools, and Google gets the model's search words, never a message by itself.
 --weather-tool offers the model the weather the same way (needs --features search): Open-Meteo gets the
 town's name, --weather-city where a question names none. Its free API is for non-commercial use.
+--tool-examples puts a few example exchanges before a chat request that offers tools named read or write,
+so that Novaki (minigpt-hybrid) calls them for a coding agent. They count as prompt tokens. A request with
+`\"tool_examples\": false` goes without.
 --search-lang and --search-country choose the Google News edition (Google's hl and gl; sw for
 Swahili), --search-results how many headlines go in, --search-days how recent they must be.
 
@@ -127,6 +132,7 @@ struct Args {
     search: bool,
     news_tool: bool,
     weather_tool: bool,
+    tool_examples: bool,
     weather_city: String,
     weather_urls: [String; 2],
     search_url: String,
@@ -160,6 +166,7 @@ fn parse_args() -> Result<Args, String> {
         search: false,
         news_tool: false,
         weather_tool: false,
+        tool_examples: false,
         weather_city: "Dar es Salaam".into(),
         weather_urls: weather::OPEN_METEO.map(String::from),
         search_url: search::GOOGLE_NEWS.into(),
@@ -225,6 +232,7 @@ fn parse_args() -> Result<Args, String> {
             "--search" => a.search = true,
             "--news-tool" => a.news_tool = true,
             "--weather-tool" => a.weather_tool = true,
+            "--tool-examples" => a.tool_examples = true,
             "--weather-city" => a.weather_city = val()?,
             // As --search-url: one address for both questions.
             "--weather-url" => {
@@ -386,6 +394,9 @@ fn run(a: Args) -> Result<(), String> {
         .then(|| weather::Weather::new(a.weather_urls.clone(), a.weather_city.clone()))
         .transpose()?;
     let mut engine = Engine::load(&a.model).map_err(|e| format!("{}: {e}", a.model))?;
+    if a.tool_examples && engine.template != rli_models::ChatTemplate::Hybrid {
+        return Err("--tool-examples is for Novaki's chat format (minigpt-hybrid)".into());
+    }
     if let Some(w) =
         rli_models::backend::attach_default(&mut engine.model, a.gpu_layers, a.expert_cache_gb)
             .map_err(|e| e.to_string())?
@@ -464,6 +475,7 @@ fn run(a: Args) -> Result<(), String> {
         search,
         search_first: a.search,
         weather,
+        tool_examples: a.tool_examples,
         admins: env("RLI_ADMIN_EMAILS").map_or_else(Vec::new, |l| api::admins(&l)),
     });
     if !app.admins.is_empty() && (app.store.is_none() || app.auth.google.is_none()) {

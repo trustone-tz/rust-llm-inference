@@ -6,7 +6,7 @@ usage: python3 scripts/novaki_opencode_proxy.py <server url> [--port 18990] [--v
 Novaki calls no tool for a short request unless it has seen some calls first
 (docs/novaki-tool-training.md), and opencode has no setting for that. So the proxy puts a few example
 exchanges before the conversation, and offers only the tools they show: read and write. The rest
-passes through unchanged, the API key too, which it neither keeps nor prints. --verbose prints each
+passes through unchanged (rli-server does the same itself with --tool-examples), the API key too, which it neither keeps nor prints. --verbose prints each
 request's tools and the calls in its reply.
 
 Point opencode at http://127.0.0.1:18990/v1. Novaki writes the wrong file or claims work it hasn't
