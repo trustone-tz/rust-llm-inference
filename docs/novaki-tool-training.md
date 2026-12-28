@@ -325,3 +325,24 @@ p5r8 three hours apart differed by one question a row.
 p5r8's 80 facts: 43 without tools, as in the morning, and 42 through the chat page with Wikipedia (temperature 0.3, one
 run; English 24/40, Swahili 18/40). A lookup mends some answers and spoils as many: it finds the wrong article (a book, for
 the end of the Second World War) or searches for its own wrong guess ("Moshi", for the largest city in Tanzania).
+
+### novaki-p5r10m against p5r8 (2026-12-28, live on UAT, both on rli `5400531`)
+
+p5r10m is half round 9, half round 8 (weights merged). Same questions, page and examples for both; one run each.
+
+| | p5r8 | p5r10m |
+|---|---:|---:|
+| Right tool called | 35/38 | 37/38 |
+| And with the right arguments | 31/38 | 33/38 |
+| Uses the result it is given | 33/38 | 31/38 |
+| No tool when none is needed | 28/28 | 27/28 |
+| Follow-ups | 19/20 | 18/20 |
+| 80 facts, no tools: English / Swahili | 26 / 17 | 29 / 19 |
+| 80 facts through the page with Wikipedia (temperature 0.3) | 42 | 45 |
+| Python tasks, temperature 0 | 9/12 | 9/12 |
+| Four opencode sessions of 10 requests | 23/40 | 20/40 |
+| Testers' 81 questions: a reply repeated word for word | 13 | 0 |
+
+Most rows are within a question or two of each other, which is noise. The clear change is that p5r10m no longer gets stuck
+on one reply ("Jibu: Ndiyo" 8 times in one chat, now never). Swahili chat, emails and translations are as poor as before,
+and "Add salt to shopping.txt" still replaces the file's contents.
