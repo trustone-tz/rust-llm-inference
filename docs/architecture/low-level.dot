@@ -1,112 +1,83 @@
 // One page, A3 landscape: dot -Tsvg low-level.dot -o low-level.svg; dot -Tpdf -Gsize="16,11.2!" -Gmargin=0.25 low-level.dot -o low-level.pdf
 digraph low {
-  graph [rankdir=TB, splines=spline, nodesep=0.28, ranksep=0.42, fontname="Helvetica", bgcolor=white, pad=0.25, newrank=true,
-         labelloc=t, fontsize=24, fontcolor="#14213D", label=<<b>rli: low-level architecture</b><br/><font point-size="14" color="#6B7A85">rli main at 19601fc, 28 December 2026 (UAT runs d9a09e3). Numbers follow one chat request. Dashed: optional or outside the process.</font><br/> >];
-  node  [shape=box, style="rounded,filled", fillcolor=white, color="#6B7A85", fontname="Helvetica", fontsize=13, margin="0.13,0.07"];
+  graph [compound=true, rankdir=TB, splines=spline, nodesep=0.4, ranksep=0.5, fontname="Helvetica", bgcolor=white, pad=0.25, newrank=true,
+         labelloc=t, fontsize=26, fontcolor="#14213D", label=<<b>LLM inference engine: low-level architecture</b><br/><font point-size="8"> </font><br/><font point-size="14" color="#6B7A85">Solid arrows: control and data in a request. Teal: weights and stored state. Dashed: outside services.</font><br/> >];
+  node  [shape=box, style="rounded,filled", fillcolor=white, color="#6B7A85", fontname="Helvetica", fontsize=14, margin="0.16,0.09"];
   edge  [color="#14213D", fontname="Helvetica", fontsize=12, arrowsize=0.8];
 
-  subgraph cluster_clients { labeljust=l; label=<<b>Clients</b>>; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=12; fontsize=15;
-    page  [label=<<b>Chat page and /admin</b><br/>chat.html: runs the model's tool<br/>calls itself, sends results back>];
-    agent [label=<<b>Coding agents, scripts</b><br/>opencode, any OpenAI client>];
-    phone [label=<<b>Android app</b><br/>rli-server as a child process>];
-    term  [label=<<b>rli (terminal)</b><br/>one prompt or a chat; rli-quantize>];
+  subgraph cluster_clients { label=<<b>Clients</b>>; labeljust=l; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=16;
+    term  [label=<<b>Terminal</b><br/>engine in the same process>];
+    agent [label=<<b>Coding agents and apps</b><br/>any OpenAI-compatible client>];
+    page  [label=<<b>Web chat, Android app</b><br/>web chat runs the tools the model calls>];
   }
 
-  subgraph cluster_server { labeljust=l; label=<<b>rli-server</b>>; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=12; fontsize=15;
-    tools [label=<<b>Look-ups for tools</b><br/>search.rs /v1/news<br/>weather.rs /v1/weather<br/>wiki.rs /v1/wiki (not on UAT yet)>];
-    http  [label=<<b>http.rs, api.rs, google.rs</b><br/>std-only HTTP/1.1, a thread per connection (at most 64)<br/>/v1/chat/completions, /v1/completions, /v1/models<br/>API key or Google ID token; SSE; usage and timings>];
-    sess  [label=<<b>Sessions and leases</b><br/>picks the session sharing the longest<br/>beginning (--sessions, --parallel)>];
-    tstr  [label=<<b>Tool calls</b><br/>tool_examples.rs before the chat<br/>tool_stream.rs splits calls from text>];
-    store [label=<<b>store.rs, pg.rs</b><br/>chats, ratings, feedback,<br/>usage, visitors (/app/*)>];
+  subgraph cluster_api { label=<<b>API server</b>>; labeljust=l; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=16;
+    sess  [label=<<b>Session manager</b><br/>lends each request the session that<br/>shares most of its prompt>];
+    gate  [label=<<b>HTTP gateway</b><br/>authentication, validation, streaming,<br/>cancel on disconnect, usage counts>];
+    tools [label=<<b>Tool look-ups</b><br/>news, weather, Wikipedia>];
+    hist  [label=<<b>History</b><br/>chats, ratings, feedback, usage>];
   }
 
-  subgraph cluster_models { labeljust=l; label=<<b>rli-models</b>>; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=12; fontsize=15;
-    text   [label=<<b>Text in and out</b><br/>chat.rs: template by fingerprint<br/>tokenizer.rs: SPM, GPT-2 BPE, bbpe.rs<br/>tools.rs: formats, call parsing>];
-    engine [label=<<b>Engine::generate (engine.rs)</b><br/>reuse prefix, prompt in slices of 256 to 2048 tokens,<br/>then decode token by token until a stop>, fillcolor="#14213D", fontcolor=white, color="#14213D"];
-    choose [label=<<b>Choosing and ending</b><br/>sampler.rs: temperature, top-k/p, penalty<br/>tool-call grammar masks logits<br/>stop.rs: stop strings, repeats, counting loops>];
-    pcache [label=<<b>prompt_cache.rs</b><br/>blocks of 1024 tokens by hash:<br/>KV rows + recurrent state>];
-    turns  [label=<<b>turns.rs</b><br/>one pass at a time, least-served reply<br/>next; --batch shares passes>];
-    guess  [label=<<b>Guessing ahead</b><br/>draft model or lookup.rs;<br/>one pass checks all guesses>];
-    model  [label=<<b>Model (model.rs, model/qwen4.rs, config.rs)</b><br/>Llama, Qwen2/3, MoE, DeepSeek MLA, Spark,<br/>Qwen4, MiniGPT, Novaki (minigpt-hybrid)>, fillcolor="#14213D", fontcolor=white, color="#14213D"];
-    state  [label=<<b>Session state</b><br/>KV cache (f16), DeltaNet recurrent<br/>state + checkpoints, tokens>];
-    cpul   [label=<<b>CPU layers (cpu_layers)</b><br/>chunks of 128 tokens, rayon pool;<br/>experts side by side>];
-    metal  [label=<<b>Metal backend</b><br/>metal.rs, metal/qwen4.rs<br/>experts.rs: ExpertCache streams<br/>experts from disk into slots>];
-    cuda   [label=<<b>CUDA backend</b><br/>cuda.rs, cuda/qwen4.rs<br/>launches captured and<br/>replayed as graphs>];
+  subgraph cluster_ext { label=<<b>Outside services</b>>; labeljust=l; style="rounded,filled,dashed"; fillcolor=white; color="#6B7A85"; margin=14; fontsize=16;
+    idp [label=<<b>Google sign-in</b><br/>public keys>];
+    web [label=<<b>Public web APIs</b><br/>news, weather, articles>];
+    pg  [label=<<b>PostgreSQL</b><br/>through a pooler>];
   }
 
-  subgraph cluster_pass { labeljust=l; label=<<b>Inside step 6, one forward pass</b> (the same graph whichever backend runs it; Qwen4 and Novaki mix DeltaNet and attention layers)>; style="rounded,filled"; fillcolor="#E6F2F3"; color="#0E7C86"; margin=12; fontsize=15;
+  subgraph cluster_gen { label=<<b>Generation engine</b>>; labeljust=l; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=16;
+    fmt   [label=<<b>Prompt builder</b><br/>chat template, tool definitions,<br/>tokenizer (text to ids and back)>];
+    loop  [label=<<b>Generation loop</b><br/>1. reuse the cached prefix<br/>2. run the rest of the prompt in passes<br/>3. decode until a stop>, fillcolor="#14213D", fontcolor=white, color="#14213D"];
+    samp  [label=<<b>Token selection</b><br/>repetition penalty, tool-call grammar,<br/>temperature, top-k and top-p,<br/>stop strings and loop detection>];
+    spec  [label=<<b>Speculation</b><br/>draft model or text look-up<br/>guesses several tokens ahead>];
+    sched [label=<<b>Pass scheduler</b><br/>one pass at a time; next turn to the<br/>least-served reply; optional batching>];
+  }
+
+  subgraph cluster_model { label=<<b>Model execution</b>: one forward pass>; labeljust=l; style="rounded,filled"; fillcolor="#E6F2F3"; color="#0E7C86"; margin=14; fontsize=16;
     node [color="#0E7C86"];
-    emb   [label=<<b>Embed</b><br/>token ids<br/>to vectors>];
-    norm1 [label=<<b>RMSNorm</b><br/>Q, K, V>];
-    mix   [label=<<b>Mix tokens</b><br/>RoPE + attention over KV,<br/>MLA, or gated DeltaNet>];
-    add1  [label=<<b>Add</b><br/>to residual>];
-    norm2 [label=<<b>RMSNorm</b><br/>router>];
-    ffn   [label=<<b>Feed forward</b><br/>SwiGLU MLP, or top-k<br/>experts summed by weight>];
-    add2  [label=<<b>Add</b><br/>to residual>];
-    head  [label=<<b>Norm + output head</b><br/>logits of the<br/>last token>];
-    emb -> norm1 -> mix -> add1 -> norm2 -> ffn -> add2 -> head [color="#0E7C86"];
-    loop [label="repeat for every layer", style="rounded,filled,dashed", fontcolor="#0E7C86"];
-    add2 -> loop [color="#0E7C86"]; norm1 -> loop [dir=back, color="#0E7C86"];
+    emb  [label=<<b>Embedding</b><br/>ids to vectors>];
+    mix  [label=<<b>Token mixing</b><br/>norm, then attention (full, latent,<br/>sliding or sparse) or DeltaNet>];
+    ffn  [label=<<b>Feed-forward</b><br/>norm, then a gated MLP, or a router<br/>and its top-k experts>];
+    head [label=<<b>Output head</b><br/>norm, then logits>];
+    rep  [label="repeat for every layer, adding to the residual stream", style="rounded,filled,dashed", fontcolor="#0E7C86"];
+    emb -> mix -> ffn -> head [color="#14213D"];
+    ffn -> rep; rep -> mix [constraint=false];
   }
 
-  subgraph cluster_core { labeljust=l; label=<<b>rli-core and rli-gguf</b>: kernels and weights>; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=12; fontsize=15;
-    gguf  [label=<<b>rli-gguf</b><br/>header, metadata and tensor table<br/>checked; weights zero-copy in the mmap>];
-    cpuk  [label=<<b>CPU kernels (matrix.rs, qdot.rs, ops.rs)</b><br/>int8 activations x Q4/Q5/Q6/Q8 blocks<br/>NEON dotprod/i8mm, AVX2, AVX-512 VNNI, AMX,<br/>portable; chosen at run time>];
-    metk  [label=<<b>Metal kernels (metal.metal, stream.metal)</b><br/>one command buffer a pass; fused decode<br/>matvecs; simdgroup_matrix prompt tiles;<br/>GPU routing of experts>];
-    cudk  [label=<<b>CUDA kernels (cuda.cu, NVRTC)</b><br/>int8 matvecs; tensor-core and lean<br/>matmuls; flash attention;<br/>GPU routing of experts>];
+  subgraph cluster_back { label=<<b>Compute backends</b>>; labeljust=l; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=16;
+    cpu   [label=<<b>CPU backend</b><br/>thread pool; int8 activations by quantized<br/>weights; ARM and x86 vector kernels<br/>chosen at run time>];
+    metal [label=<<b>Metal backend</b><br/>one command buffer a pass; fused decode<br/>kernels, matrix-unit prompt tiles;<br/>experts streamed from disk if too large>];
+    cuda  [label=<<b>CUDA backend</b><br/>kernels compiled at start; int8 and<br/>tensor-core matmuls; passes captured<br/>and replayed as graphs>];
   }
 
-  subgraph cluster_hw { labeljust=l; label=<<b>Machine</b>>; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=12; fontsize=15;
-    disk [label=<<b>GGUF file(s)</b><br/>memory-mapped>];
-    cpu  [label=<<b>CPU</b><br/>ARM or x86-64>];
-    agpu [label=<<b>Apple GPU</b><br/>unified memory: no-copy buffers>];
-    ngpu [label=<<b>NVIDIA GPU</b><br/>offloaded layers copied to VRAM>];
+  subgraph cluster_mem { label=<<b>Memory and storage</b>>; labeljust=l; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=14; fontsize=16;
+    file  [label=<<b>Model file (GGUF)</b><br/>quantized weights, memory-mapped,<br/>checked at load>, shape=cylinder, style=filled];
+    ram   [label=<<b>System memory</b><br/>CPU: weights read in place<br/>Apple GPU: same pages, no copy>];
+    vram  [label=<<b>GPU memory (NVIDIA)</b><br/>offloaded layers' weights<br/>copied from the file at load>];
+    state [label=<<b>Session state</b><br/>16-bit KV cache, recurrent state and<br/>checkpoints, kept beside its layers>];
+    pcache [label=<<b>Prompt cache</b><br/>evaluated prompts on disk, in blocks<br/>of 1024 tokens (CPU and Metal)>, shape=cylinder, style=filled];
   }
 
-  subgraph cluster_uat { labeljust=l; label=<<b>Novaki on UAT</b> (Cloud Run, europe-west3)>; style="rounded,filled,dashed"; fillcolor="#FFFFFF"; color="#0E7C86"; margin=12; fontsize=15;
-    ci   [label=<<b>Deploy</b><br/>rli CI builds the server image;<br/>minigpt-serve adds the model and<br/>pins both by digest>, color="#0E7C86"];
-    run  [label=<<b>minigpt service</b><br/>novaki-p5r8, Q8_0, 1.57 GB<br/>CPU only: 4 vCPU, 2 GiB, 0 to 4<br/>instances, 2 requests each>, color="#0E7C86"];
-    neon [label=<<b>Neon Postgres</b><br/>through its pooler>, color="#0E7C86"];
-    web  [label=<<b>Google News, Open-Meteo</b><br/>and, off UAT, Wikipedia>, color="#0E7C86"];
-  }
-  cdir [label=<<b>Prompt cache folder</b><br/>--prompt-cache>, style="rounded,filled,dashed"];
+  agent -> gate [label=" HTTP request"]; page -> gate [label=" HTTP request"]; page -> tools [label=" tool call"];
+  gate -> sess; gate -> hist;
+  gate -> idp [style=dashed, constraint=false]; tools -> web [style=dashed]; hist -> pg [style=dashed];
+  term -> loop; sess -> loop [label=" messages + session"];
+  fmt -> loop [label="token ids", dir=both]; loop -> samp [label="logits / token", dir=both];
+  loop -> sched [label=" tokens in, logits out", dir=both]; loop -> spec [dir=both];
+  sched -> mix [label="  one pass", dir=both, lhead=cluster_model];
+  rep -> cpu [ltail=cluster_model, label=" layers not on a GPU"]; rep -> metal [ltail=cluster_model, label="on an Apple GPU  "]; rep -> cuda [ltail=cluster_model, label="   on an NVIDIA GPU"];
+  cpu -> state [dir=both, color="#0E7C86"]; cuda -> state [dir=both, color="#0E7C86"];
+  cpu -> ram [dir=back, color="#0E7C86", label=" weights", fontcolor="#0E7C86"];
+  metal -> ram [dir=back, color="#0E7C86"];
+  cuda -> vram [dir=back, color="#0E7C86", label=" weights", fontcolor="#0E7C86"];
+  metal -> state [dir=both, color="#0E7C86", label=" read / append", fontcolor="#0E7C86"];
+  file -> ram [color="#0E7C86", label="map", fontcolor="#0E7C86"];
+  state -> pcache [dir=both, color="#0E7C86", label="save / load", fontcolor="#0E7C86"];
 
-  // request path
-  page -> http  [label=" 1 HTTP"];
-  agent -> http; phone -> http;
-  http -> sess  [label=" 2 session"];
-  http -> tstr; http -> store; page -> tools;
-  sess -> engine [label=" 3 generate"];
-  tstr -> text [weight=3];
-  term -> engine;
-  engine -> text [label="4 tokens", dir=both];
-  choose -> engine [label="7 logits", dir=both];
-  engine -> turns [label=" 5 turn"];
-  engine -> pcache; engine -> guess;
-  turns -> model [label=" 6 pass"];
-  guess -> model;
-  model -> state [dir=both, constraint=false];
-  model -> cpul  [label=" layers not offloaded"];
-  model -> metal [label=" Accelerator trait"];
-  model -> cuda;
-  cdir -> pcache [style=dashed, dir=back];
-  disk -> norm1 [style=invis]; cpu -> mix [style=invis]; agpu -> ffn [style=invis]; ngpu -> add2 [style=invis];
-  cpul -> cpuk; metal -> metk; cuda -> cudk;
-  gguf -> disk [dir=back]; cpuk -> cpu; metk -> agpu; cudk -> ngpu;
-  cpuk -> gguf [constraint=false, label="reads"];
-  store -> neon [style=dashed]; tools -> web [style=dashed];
-  ci -> run; run -> neon [style=invis]; run -> web [style=invis];
-
-  {rank=same; page; agent; phone; term;}
-  {rank=same; tools; tstr; sess; store;}
-  {rank=same; text; engine; choose;}
-  {rank=same; cdir; pcache; turns; guess;}
-  {rank=same; ci; page;}
-  {rank=same; run; http;}
-  {rank=same; neon; web; engine;}
-  {rank=same; state; model;}
-  {rank=same; cpul; metal; cuda;}
-  {rank=same; emb; norm1; mix; add1; norm2; ffn; add2; head;}
-  {rank=same; gguf; cpuk; metk; cudk;}
-  {rank=same; disk; cpu; agpu; ngpu;}
+  {rank=same; term; agent; page; idp;}
+  {rank=same; sess; tools; hist;}
+  {rank=same; fmt; loop; samp; web; pg;}
+  {rank=same; sched; spec;}
+  {rank=same; emb; mix; ffn; head;}
+  {rank=same; cpu; metal; cuda;}
+  {rank=same; file; ram; state; pcache; vram;}
 }
