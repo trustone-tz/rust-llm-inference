@@ -571,6 +571,24 @@ fn generate_ends_a_looping_reply_only_when_asked_to() {
 }
 
 #[test]
+fn generate_ends_a_reply_that_only_counts_on_when_asked_to() {
+    // Tokens decode to "t12 ", so any reply of this model repeats one word with other numbers.
+    let mut e = engine(0);
+    let run = |e: &Engine, s: &mut rli_models::Session| {
+        e.generate(s, &[1, 2, 3], &greedy(400), || false, |_| true)
+    };
+    let full = run(&e, &mut e.new_session(512));
+    assert_eq!(full.finish, Finish::Length);
+
+    e.set_stop_loops(true);
+    let mut s = e.new_session(512);
+    let out = run(&e, &mut s);
+    assert_eq!(out.finish, Finish::Stop);
+    assert!(full.text.starts_with(&out.text));
+    assert_eq!(s.len(), 3 + out.completion_tokens);
+}
+
+#[test]
 fn generate_session_stays_usable_after_a_stop() {
     let e = engine(0);
     let (full, _) = generate_with_stop(&e, &mut e.new_session(64), &[], 12, || false);

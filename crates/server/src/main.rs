@@ -50,7 +50,8 @@ as llama.cpp does: faster over long prompts, much less accurate than the int8 de
 token among the last 64 has its logit divided by it (a negative logit multiplied). 1, the default, is
 none, as OpenAI's API has; a small model that loops can be given a little, such as 1.05.
 --stop-loops ends a reply that repeats one piece (up to 64 tokens) at least 4 times and over 96 tokens or
-more, token for token. For small models; it would also cut such a repetition that was asked for.
+more, token for token, or a piece with letters in it at least 24 times with only its numbers changing
+(line 1, line 2, ...). For small models; it would also cut such a repetition that was asked for.
 --draft speculates with a smaller model of the same vocabulary (Qwen3-0.6B for a larger Qwen3):
 it guesses --draft-tokens tokens a pass, which the model checks in one pass. Replies stay the
 model's own (at temperature 0 the same text, above it the same distribution); only their speed

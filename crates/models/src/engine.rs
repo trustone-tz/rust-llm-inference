@@ -6,7 +6,7 @@ use crate::model::qwen4::MAX_MARKS;
 use crate::model::{Model, Routing, Session};
 use crate::prompt_cache::PromptCache;
 use crate::sampler::{Dist, Sampler, SamplerConfig};
-use crate::stop::{StopMatcher, loops};
+use crate::stop::{StopMatcher, counts_on, loops};
 use crate::tokenizer::Tokenizer;
 use crate::tools::{Constraint, Grammar, TokenTable, ToolFormat};
 use crate::turns::{Job, Turn, Turns};
@@ -254,8 +254,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Ends a reply that has begun to repeat one piece over and over, as with an end-of-turn token. For
-    /// small models: it would also cut a long repetition that was asked for.
+    /// Ends a reply that has begun to repeat one piece over and over, also one with only its numbers
+    /// changing, as with an end-of-turn token. For small models: it would also cut a long repetition
+    /// that was asked for.
     pub fn set_stop_loops(&mut self, on: bool) {
         self.stop_loops = on;
     }
@@ -761,7 +762,7 @@ impl Engine {
                     break 'tokens;
                 }
             }
-            if self.stop_loops && loops(&sess.tokens[prompt.len()..]) {
+            if self.stop_loops && (loops(&sess.tokens[prompt.len()..]) || counts_on(&out.text)) {
                 out.finish = Finish::Stop;
                 break;
             }

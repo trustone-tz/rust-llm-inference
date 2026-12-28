@@ -75,6 +75,38 @@ pub(crate) fn loops(reply: &[u32]) -> bool {
     })
 }
 
+/// The same for a piece whose numbers change, in bytes with every number as one digit. Stricter, since
+/// tables and numbered lists look like that too: a times table has 10 to 20 lines.
+const COUNT_PIECE: usize = 256;
+const COUNT_BYTES: usize = 512;
+const COUNT_TIMES: usize = 24;
+
+/// Whether `reply` ends in one piece repeated over and over with only its numbers changing ("lines 1-1",
+/// "lines 2-1", ...). Never for a piece without a letter: data may be long lists of numbers.
+pub(crate) fn counts_on(reply: &str) -> bool {
+    let most = COUNT_BYTES.max(COUNT_TIMES * COUNT_PIECE);
+    // Backwards, so that only the reply's end is read, each time a token comes.
+    let mut tail = Vec::with_capacity(most);
+    for b in reply.bytes().rev() {
+        let digit = b.is_ascii_digit();
+        if digit && tail.last() == Some(&b'0') {
+            continue;
+        }
+        tail.push(if digit { b'0' } else { b });
+        if tail.len() == most {
+            break;
+        }
+    }
+    (1..=COUNT_PIECE).any(|piece| {
+        let need = COUNT_BYTES.max(COUNT_TIMES * piece);
+        tail.len() >= need
+            && tail[piece..need] == tail[..need - piece]
+            && tail[..piece]
+                .iter()
+                .any(|b| b.is_ascii_alphabetic() || !b.is_ascii())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +141,45 @@ mod tests {
             100 + n,
             4
         ]))));
+    }
+
+    fn lines(n: usize, line: impl Fn(usize) -> String) -> String {
+        "The file has these lines:".to_owned() + &(1..=n).map(line).collect::<String>()
+    }
+
+    #[test]
+    fn counts_on_finds_a_line_repeated_with_other_numbers() {
+        // Novaki after reading a file of one line, until the token limit.
+        let reply = |n| {
+            lines(n, |i| {
+                format!("\n{i}. Read file shopping, lines {}-1", i / 2)
+            })
+        };
+        assert!(counts_on(&reply(30)));
+        // Cut anywhere in the line, a number included.
+        let text = reply(130);
+        assert!((text.len() - 40..=text.len()).all(|end| counts_on(&text[..end])));
+        assert!(counts_on(&lines(30, |i| format!(
+            "\nMstari wa {i}: habari—njema"
+        ))));
+    }
+
+    #[test]
+    fn counts_on_lets_tables_and_lists_be() {
+        assert!(!counts_on(""));
+        assert!(!counts_on(&lines(20, |i| format!(
+            "\n7 multiplied by {i} equals {}",
+            7 * i
+        ))));
+        assert!(!counts_on(&lines(50, |i| format!("\nItem {i}"))));
+        // Numbers alone, however many.
+        assert!(!counts_on(&lines(400, |i| format!("{i}, "))));
+        assert!(!counts_on(&lines(400, |i| format!("\n{i};{}.5", i * 3))));
+        // The words change.
+        let words = ["rice", "sugar", "tea", "salt", "milk", "oil", "flour"];
+        assert!(!counts_on(&lines(100, |i| {
+            format!("\n{i}. Buy {} and {}", words[i % 7], words[i * i % 5])
+        })));
     }
 
     /// Pushes `chunks`, returning the emitted text after each and whether a match was completed.
