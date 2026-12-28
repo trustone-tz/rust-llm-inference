@@ -87,6 +87,51 @@ still passed. The page now ignores a calculation that has no result, which leave
 date in Python?" calls `get_date`). Four coding examples left 1, but two Swahili percentages went wrong
 (`15 / 60000`), so they were not kept.
 
+## Round 8: novaki-p5r8 (2026-12-28, on UAT, temperature 0; opencode at 0.3)
+
+The same rli as for round 7's last results (`8c78a43`), so only the model differs. Round 7's numbers are the recorded ones.
+
+| | novaki-p5r7g | novaki-p5r8 |
+|---|---:|---:|
+| 1. Right tool called | 37/38 | 37/38 |
+| 2. And with the right arguments | 35/38 | 34/38 |
+| 3. Uses the result it is given | 30/38 | 32/38 |
+| 4. No tool when none is needed | 24/26 | 23/26 |
+| Follow-ups (`--follow`): right choice | not recorded | 18/20 |
+| Python tasks that pass their test, temperature 0 / 0.3 | 10/12, 10/12 | 9/12, 10/12 |
+| Coding tools with 6 examples: right tool / right call | 6/10, 5/10 | 7/10, 7/10 |
+| The page's tools called on 16 coding questions (before the page ignores useless sums) | 12 | 9 |
+| opencode sessions of 10 requests | 18/40 | 44/80 |
+
+The tool questions are level. Still wrong: the sodas (`600 / 7`), "Kumi na tano ongeza saba" (`7 + 5`), 6 of 10 Swahili
+sums answered in English, "Jumatatu" when given Saturday, a date check for "Hello, how are you?", and `10 + 12` for "Add 10
+to that." after 108. `total_price` still fails (it adds 10%), as do FizzBuzz and the Swahili task (it defines `orodha()`).
+
+**Files.** Round 7's sessions went through the proxy and these straight to UAT with `--tool-examples`, the same examples.
+Right, of 8 (round 7 of 4):
+
+| Request | p5r7g | p5r8 |
+|---|---:|---:|
+| Create a list exactly as given | 2 | **8** |
+| Say what is in it, having read it | 0 | 5 |
+| Create a file of a word or two | 4 | 7 |
+| A two-line function | 2 | 4 |
+| Add an item to the list | 0 | 3 |
+| Read it again, asked in Swahili | 3 | 3 |
+| A file with one Swahili word | 0 | 0 |
+| Answer a question, no tool | 4 | 7 |
+| Say which file came first | 3 | 7 |
+| Copy a file | 0 | 0 |
+
+"Add salt to shopping.txt" replaced the list with `salt` 2 times of 3, and the function was right for the larger of two
+numbers (4 of 4) but took one argument for a rectangle's area (0 of 3).
+
+**Counting loops.** In one session "What is in shopping.txt?" was answered rightly and then went on with "2. Read file
+shopping, lines 1-1", "3. Read file shopping, lines 2-1" and so on to the limit of 1024 tokens. opencode asked it to
+go on, it did the same again, and the other 8 requests failed on the full context (they count as wrong above). `--stop-loops`
+missed it, as the numbers change; since 2026-12-28 it ends such replies too. Teach: the reply to a `read` ends with the
+file's last line, and leaves out the result's own heading ("Read file ..., lines 1-1").
+
 ## Replies that go beyond the result (2026-12-26, novaki-p5r6g on UAT)
 
 **News.** Novaki gets each headline's title, outlet and date, never the article, and writes as if it had
