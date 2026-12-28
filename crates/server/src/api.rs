@@ -8,6 +8,7 @@ use crate::store::{Feedback, Rating, Store, Usage, User};
 use crate::tool_examples;
 use crate::tool_stream::{Delta, ToolStream};
 use crate::weather::Weather;
+use crate::wiki::{self, Wiki};
 use rli_models::tools::{self, Grammar, Tool, ToolFormat};
 use rli_models::{
     ChatTemplate, Engine, Finish, GenOutput, GenParams, Message, PastCall, RenderOpts, Routing,
@@ -38,6 +39,11 @@ pub struct App {
     pub search_first: bool,
     /// `--weather-tool`, for `/v1/weather`.
     pub weather: Option<Weather>,
+    /// Wikipedia lookup, for `/v1/wiki` and, with `wiki_first`, before each chat reply.
+    pub wiki: Option<Wiki>,
+    /// `--wiki`: look the user's last message up before each chat reply, as `search_first` does
+    /// for the news (never both); `"search": false` in a request skips it too.
+    pub wiki_first: bool,
     /// `--tool-examples`: put examples before a request that offers `read` or `write`, unless it says
     /// `"tool_examples": false`.
     pub tool_examples: bool,
@@ -677,8 +683,8 @@ pub fn handle(
         ("GET", "/auth/config") => {
             let id = app.auth.google.as_ref().map(|(id, _)| id);
             let body = json!({"google_client_id": id, "api_key": app.auth.api_key.is_some(),
-                "history": app.store.is_some(), "search": app.search_first, "news": app.search.is_some(),
-                "weather": app.weather.is_some()});
+                "history": app.store.is_some(), "search": app.search_first || app.wiki_first, "news": app.search.is_some(),
+                "weather": app.weather.is_some(), "wiki": app.wiki.is_some(), "wiki_first": app.wiki_first});
             http::respond(w, 200, json_ct, body.to_string().as_bytes())
         }
         ("GET", "/v1/models") => {
@@ -703,6 +709,7 @@ pub fn handle(
         }
         ("POST", "/v1/news") => news(app, &req.body, w),
         ("POST", "/v1/weather") => weather(app, &req.body, w),
+        ("POST", "/v1/wiki") => wiki_lookup(app, &req.body, w),
         ("POST", "/v1/chat/completions") => complete(app, &user, &req.body, true, w, gone),
         ("POST", "/v1/completions") => complete(app, &user, &req.body, false, w, gone),
         ("GET", "/admin") if app.reports() => {
@@ -741,6 +748,7 @@ pub fn handle(
             | "/v1/models"
             | "/v1/news"
             | "/v1/weather"
+            | "/v1/wiki"
             | "/v1/chat/completions"
             | "/v1/completions",
         ) => http::respond(w, 405, json_ct, &error_body("method not allowed")),
@@ -1104,6 +1112,69 @@ fn news(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
     }
 }
 
+/// The look-up a chat reply waits for (`--search` or `--wiki`).
+#[derive(Clone, Copy)]
+enum Lookup<'a> {
+    News(&'a Search),
+    Wiki(&'a Wiki),
+}
+
+/// Looks the conversation's last message up on Wikipedia, if it is the user's, and puts the
+/// articles' openings into it; the articles, as JSON for the response's `sources`. A failed or
+/// empty lookup leaves the message as it was.
+fn wiki_first(wk: &Wiki, messages: &mut [Message]) -> Value {
+    let Some(last) = messages
+        .last_mut()
+        .filter(|m| m.role == "user" && !m.content.trim().is_empty())
+    else {
+        return json!([]);
+    };
+    let started = Instant::now();
+    let found = wk.find(&last.content);
+    let ms = started.elapsed().as_millis();
+    // Never the user's words; an error can hold the address asked for, so not that either.
+    let line = match &found {
+        Ok(p) => json!({"severity": "INFO", "message": "wiki", "results": p.len(), "ms": ms}),
+        Err(_) => json!({"severity": "WARNING", "message": "wiki lookup failed", "ms": ms}),
+    };
+    let _ = writeln!(std::io::stderr(), "{line}");
+    let pages = found.unwrap_or_default();
+    if !pages.is_empty() {
+        last.content = wiki::prompt(&last.content, &pages);
+    }
+    Value::Array(pages.iter().map(wiki::Page::to_json).collect())
+}
+
+/// `/v1/wiki`: the Wikipedia articles for `query`, for the chat page's `search_wikipedia` tool
+/// (`--wiki` or `--wiki-tool`).
+fn wiki_lookup(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
+    let respond =
+        |w: &mut _, status, msg| http::respond(w, status, "application/json", &error_body(msg));
+    let Some(wk) = &app.wiki else {
+        return respond(w, 404, "Wikipedia lookup is off on this server");
+    };
+    let body: Value = serde_json::from_slice(body).unwrap_or_default();
+    let Some(query) = body["query"].as_str().filter(|q| !q.trim().is_empty()) else {
+        return respond(w, 400, "`query` must be a non-empty string");
+    };
+    let start = Instant::now();
+    let found = wk.find(query);
+    let ms = start.elapsed().as_millis();
+    let line = match &found {
+        Ok(p) => json!({"severity": "INFO", "message": "wiki", "results": p.len(), "ms": ms}),
+        Err(_) => json!({"severity": "WARNING", "message": "wiki lookup failed", "ms": ms}),
+    };
+    let _ = writeln!(std::io::stderr(), "{line}");
+    match found {
+        Ok(found) => {
+            let found: Vec<Value> = found.iter().map(wiki::Page::to_json).collect();
+            let body = json!({"articles": found}).to_string();
+            http::respond(w, 200, "application/json", body.as_bytes())
+        }
+        Err(_) => respond(w, 502, "the Wikipedia lookup failed; try again"),
+    }
+}
+
 /// `/v1/weather`: the weather in `city`, or in the server's default town without one, for the chat
 /// page's `get_weather` tool (`--weather-tool`).
 fn weather(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
@@ -1172,12 +1243,21 @@ fn complete(
     };
     // Off for tools requests unless asked for: it costs a reply's worth of tokens.
     let think = thinking.unwrap_or(tool_req.is_none());
-    let first = app.search.as_ref().filter(|_| app.search_first);
+    let first = match (&app.search, &app.wiki) {
+        (Some(s), _) if app.search_first => Some(Lookup::News(s)),
+        (_, Some(wk)) if app.wiki_first => Some(Lookup::Wiki(wk)),
+        _ => None,
+    };
     let search = match req.get("search") {
         None | Some(Value::Null) => first.filter(|_| chat && tool_req.is_none()),
         Some(Value::Bool(false)) => None,
         Some(Value::Bool(true)) => match first {
-            None => return bad(w, "`search` is off on this server: start it with --search"),
+            None => {
+                return bad(
+                    w,
+                    "`search` is off on this server: start it with --search or --wiki",
+                );
+            }
             Some(_) if !chat => return bad(w, "`search` needs /v1/chat/completions"),
             Some(_) if tool_req.is_some() => return bad(w, "`search` can't be used with `tools`"),
             s => s,
@@ -1192,9 +1272,10 @@ fn complete(
         };
         match messages_with_examples(app, &req, tool_req.as_deref().unwrap_or_default()) {
             Ok(mut m) => {
-                if let Some(s) = search {
-                    sources = Some(search_first(s, &mut m));
-                }
+                sources = search.map(|l| match l {
+                    Lookup::News(s) => search_first(s, &mut m),
+                    Lookup::Wiki(wk) => wiki_first(wk, &mut m),
+                });
                 e.chat_tokens_with(&m, &opts)
             }
             Err(msg) => return bad(w, &msg),
@@ -1716,6 +1797,8 @@ mod tests {
             search: None,
             search_first: false,
             weather: None,
+            wiki: None,
+            wiki_first: false,
             tool_examples: false,
             admins: Vec::new(),
         }
@@ -1811,7 +1894,7 @@ mod tests {
         let body: Value = serde_json::from_str(out.split("\r\n\r\n").nth(1).unwrap()).unwrap();
         assert_eq!(
             body,
-            json!({"google_client_id": "cid", "api_key": false, "history": false, "search": false, "news": false, "weather": false})
+            json!({"google_client_id": "cid", "api_key": false, "history": false, "search": false, "news": false, "weather": false, "wiki": false, "wiki_first": false})
         );
     }
 

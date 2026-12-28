@@ -416,7 +416,7 @@
     </label>
     <label class="check" id="search-setting" hidden><input id="search" type="checkbox">Search the news before answering</label>
     <label class="check" id="tools-setting" hidden><input id="tools" type="checkbox">Let the model use tools (experimental)</label>
-    <small id="tools-note" hidden>It can call a calculator, today's date and, where the server has them, news search and the weather. It may pick the wrong tool or ignore the result. Each reply shows the tools used.<span id="news-note" hidden> When it searches the news, its search words go to Google.</span><span id="weather-note" hidden> When it checks the weather, the town's name goes to Open-Meteo.</span></small>
+    <small id="tools-note" hidden>It can call a calculator, today's date and, where the server has them, news search, Wikipedia and the weather. It may pick the wrong tool or ignore the result. Each reply shows the tools used.<span id="news-note" hidden> When it searches the news, its search words go to Google.</span><span id="weather-note" hidden> When it checks the weather, the town's name goes to Open-Meteo.</span><span id="wiki-note" hidden> When it looks something up, its search words go to Wikipedia.</span></small>
     <details id="advanced"><summary>Advanced</summary><div>
     <label>Max tokens
       <input id="max-tokens" type="number" min="1" step="1">
@@ -479,9 +479,11 @@
     "calculator": "For any sum, price or percentage, call calculator.",
     "get_date": "For today's date, day, month, year or the time now, call get_date.",
     "search_news": "For recent news, call search_news.",
-    "get_weather": "For the weather, rain or temperature in a town, call get_weather."
+    "get_weather": "For the weather, rain or temperature in a town, call get_weather.",
+    "search_wikipedia": "For facts about a named person, place, country, organisation or event, call search_wikipedia."
   },
   "end": "For greetings, facts, lists, explanations and writing, reply only: No function needed.",
+  "end_with_wikipedia": "For greetings, general knowledge, lists, explanations and writing, reply only: No function needed.",
   "none": "No function needed.",
   "examples": [
     {"user": "Habari yako?"},
@@ -495,6 +497,7 @@
     {"user": "Taja wanyama wawili."},
     {"user": "Will it rain in Kampala?", "tool": "get_weather", "arguments": {"city": "Kampala"}},
     {"user": "What is new in Uganda?", "tool": "search_news", "arguments": {"query": "Uganda"}},
+    {"user": "Who was Kwame Nkrumah?", "tool": "search_wikipedia", "arguments": {"query": "Kwame Nkrumah"}},
     {"user": "Write a thank-you note to a neighbour."},
     {"user": "Asilimia 5 ya 4000 ni ngapi?", "tool": "calculator", "arguments": {"expression": "4000 * 5 / 100"}},
     {"user": "Dunia ina mabara mangapi?"},
@@ -504,15 +507,18 @@
     {"user": "Name five countries in Africa."},
     {"user": "Habari mpya za Rwanda ni zipi?", "tool": "search_news", "arguments": {"query": "Rwanda"}},
     {"user": "Nieleze kuhusu simba."},
+    {"user": "Mlima Kilimanjaro una urefu gani?", "tool": "search_wikipedia", "arguments": {"query": "Mlima Kilimanjaro"}},
     {"user": "Hali ya hewa ya Mombasa ikoje?", "tool": "get_weather", "arguments": {"city": "Mombasa"}},
     {"user": "Toa 300 kutoka 900.", "tool": "calculator", "arguments": {"expression": "900 - 300"}},
     {"user": "Mwaka una miezi mingapi?"},
     {"user": "How is the weather now?", "tool": "get_weather", "arguments": {}},
     {"user": "What is a thunderstorm?"},
+    {"user": "When was the University of Dar es Salaam founded?", "tool": "search_wikipedia", "arguments": {"query": "University of Dar es Salaam"}},
     {"user": "Je, kuna baridi leo?", "tool": "get_weather", "arguments": {}},
     {"user": "Mawingu ni nini?"},
     {"user": "Saa ngapi sasa?", "tool": "get_date", "arguments": {}},
     {"user": "How many weeks are in a month?"},
+    {"user": "Ziwa Victoria liko wapi?", "tool": "search_wikipedia", "arguments": {"query": "Ziwa Victoria"}},
     {"user": "Andika barua fupi kwa rafiki."},
     {"user": "Asante sana!"}
   ]
@@ -557,6 +563,8 @@ let serverHistory = false;
 let serverSearch = false; // Searches the news before each reply.
 let serverNews = false; // Has news search for the model to call.
 let serverWeather = false; // Has the weather for the model to ask for.
+let serverWiki = false; // Has Wikipedia lookup for the model to call.
+let serverWikiFirst = false; // Looks up Wikipedia before each reply.
 // The model's chat format takes tool results, so the page can run the calls it makes.
 let modelTools = false;
 let modelToolExamples = false;
@@ -1148,7 +1156,10 @@ function addAssistantFooter(turn) {
   }
   turn.footer.append(turn.stats);
   if (turn.sources?.length) {
-    turn.node.append(el("p", "news-note", "@@NAME@@ only saw the headlines and may have made up details. Check the links."));
+    const note = isWikipedia(turn.sources)
+      ? "@@NAME@@ only saw the openings of these articles and may have made up details. Check the links."
+      : "@@NAME@@ only saw the headlines and may have made up details. Check the links.";
+    turn.node.append(el("p", "news-note", note));
     turn.node.append(sourcesList(turn.sources));
   }
   if (turn.steps?.some((s) => s.startsWith("Checked the weather") && s.includes("Open-Meteo"))) {
@@ -1176,6 +1187,10 @@ function toolList() {
   if (serverNews && (!serverSearch || $("search").checked)) {
     list.push(tool("search_news", "Search recent news for a query.", { query: { type: "string" } }));
   }
+  // Not offered to a reader who has turned the lookup off: the search words go to Wikipedia.
+  if (serverWiki && (!serverWikiFirst || $("search").checked)) {
+    list.push(tool("search_wikipedia", "Look up a person, place, organisation or event on Wikipedia.", { query: { type: "string" } }));
+  }
   if (serverWeather) {
     list.push(tool("get_weather", "Get the weather in a town now, today and tomorrow.", { city: { type: "string" } }, []));
   }
@@ -1187,9 +1202,11 @@ function toolList() {
 // The reply is a request of its own without the examples: with them in it, replies took over their
 // phrases and languages. scripts/novaki_tools_eval.py reads the same examples.
 function decisionBody(tools) {
-  const { start, rules, end, none, examples } = JSON.parse($("tool-examples").textContent);
+  const { start, rules, end, end_with_wikipedia, none, examples } = JSON.parse($("tool-examples").textContent);
   const offered = tools.map((t) => t.function.name);
-  const messages = [{ role: "system", content: [start, ...offered.map((n) => rules[n]), end].join(" ") }];
+  // With Wikipedia on offer, facts about named things go to it: "facts" alone would say otherwise.
+  const last = offered.includes("search_wikipedia") ? end_with_wikipedia : end;
+  const messages = [{ role: "system", content: [start, ...offered.map((n) => rules[n]), last].join(" ") }];
   examples.forEach((x, i) => {
     if (x.tool && !offered.includes(x.tool)) return;
     messages.push({ role: "user", content: x.user });
@@ -1356,6 +1373,15 @@ async function runTool({ name, arguments: json }, turn, signal) {
       const read = modelToolExamples ? headlines.slice(0, 4) : headlines;
       return { content: JSON.stringify({ headlines: read }), shown: `${shown} → ${headlines.length} found` };
     }
+    if (name === "search_wikipedia") {
+      shown = `Looked up Wikipedia: ${args.query}`;
+      const response = await fetch("v1/wiki", { method: "POST", headers: authHeaders(), body: JSON.stringify({ query: args.query }), signal });
+      const v = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(v?.error?.message ?? `the server answered ${response.status}`);
+      turn.sources = v.articles;
+      const articles = v.articles.map((a) => ({ title: a.title, text: a.text }));
+      return { content: JSON.stringify({ articles }), shown: `${shown} → ${articles.length} found` };
+    }
     if (name === "get_weather") {
       const { city } = args;
       shown = city ? `Checked the weather: ${city}` : "Checked the weather";
@@ -1381,11 +1407,14 @@ function renderSteps(turn) {
   turn.node.insertBefore(turn.stepList, turn.body);
 }
 
-// The headlines the server searched for and put before the question (`--search`). Their links are
-// the news feed's, not the model's.
+// Sources from Wikipedia (`--wiki`, the search_wikipedia tool) rather than the news.
+const isWikipedia = (sources) => sources.every((s) => s.source?.startsWith("Wikipedia"));
+
+// The headlines or articles the server looked up and put before the question (`--search`, `--wiki`).
+// Their links are the feed's or Wikipedia's, not the model's.
 function sourcesList(sources) {
   const details = el("details", "sources");
-  details.append(el("summary", "", `News found (${sources.length})`));
+  details.append(el("summary", "", `${isWikipedia(sources) ? "Wikipedia articles" : "News found"} (${sources.length})`));
   const list = el("ol");
   for (const s of sources) {
     const item = el("li");
@@ -2640,6 +2669,10 @@ fetch("auth/config")
     $("news-note").hidden = !serverNews;
     serverWeather = c.weather === true;
     $("weather-note").hidden = !serverWeather;
+    serverWiki = c.wiki === true;
+    serverWikiFirst = c.wiki_first === true;
+    $("wiki-note").hidden = !serverWiki;
+    if (serverWikiFirst) $("search-setting").lastChild.textContent = "Look up Wikipedia before answering";
     $("search-setting").hidden = !serverSearch;
     countEvent("page");
     $("side-feedback").hidden = !serverHistory;

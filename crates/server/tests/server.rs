@@ -914,6 +914,8 @@ fn search_requests_are_refused_where_the_server_has_no_search() {
     );
     let news = request(&srv.addr, "POST", "/v1/news", Some(&json!({"query": "hi"})));
     assert_eq!(news.0, 404, "{}", news.1);
+    let wiki = request(&srv.addr, "POST", "/v1/wiki", Some(&json!({"query": "hi"})));
+    assert_eq!(wiki.0, 404, "{}", wiki.1);
 }
 
 #[cfg(not(feature = "search"))]
@@ -925,6 +927,19 @@ fn search_needs_the_search_feature() {
         .unwrap();
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--features search"));
+}
+
+#[cfg(not(feature = "search"))]
+#[test]
+fn wiki_needs_the_search_feature() {
+    for flag in ["--wiki", "--wiki-tool"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_rli-server"))
+            .args(["-m", "unused.gguf", flag])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--features search"));
+    }
 }
 
 /// A news feed on a local port: answers every request with `feed` and sends each request line
@@ -1223,4 +1238,101 @@ fn requests_answered_at_once_get_the_replies_they_get_alone() {
         threads.into_iter().map(|t| t.join().unwrap()).collect()
     });
     assert_eq!(alone, together);
+}
+
+/// One short article, as Wikipedia's API gives it (formatversion 2).
+#[cfg(feature = "search")]
+const WIKI: &str = r#"{"query":{"pages":[{"title":"Meru","index":1,"extract":"Meru 4566 m.","fullurl":"https://sw.wikipedia.org/wiki/Mlima_Meru"}]}}"#;
+
+/// The local server's address as `--wiki-url` takes it: `{lang}` stays for the server to fill in.
+#[cfg(feature = "search")]
+fn wiki_url(feed_url: &str) -> String {
+    feed_url.replace("/rss/search", "/{lang}/w/api.php")
+}
+
+#[cfg(feature = "search")]
+#[test]
+fn wiki_puts_the_articles_before_the_question_and_returns_them() {
+    let (url, requests) = serve_feed(WIKI);
+    let srv = start_args(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../models/tests/fixtures/tiny_mixtral.gguf"
+        ),
+        256,
+        &["--wiki", "--wiki-url", &wiki_url(&url)],
+    );
+    let a = srv.addr.as_str();
+    let ask = |extra: Value| {
+        let mut body =
+            json!({"messages": [{"role": "user", "content": "Meru ni nini?"}], "max_tokens": 1});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (st, body) = request(a, "POST", "/v1/chat/completions", Some(&body));
+        assert_eq!(st, 200, "{body}");
+        body
+    };
+
+    let v: Value = serde_json::from_str(&ask(json!({}))).unwrap();
+    assert_eq!(v["sources"][0]["title"], "Meru");
+    assert_eq!(v["sources"][0]["source"], "Wikipedia (sw)");
+    // A Swahili question goes to Swahili Wikipedia, without its question words.
+    let line = requests.recv().unwrap();
+    assert!(line.starts_with("GET /sw/w/api.php?"), "{line}");
+    assert!(line.contains("gsrsearch=Meru&"), "{line}");
+    let with = v["usage"]["prompt_tokens"].as_u64().unwrap();
+
+    let v: Value = serde_json::from_str(&ask(json!({"search": false}))).unwrap();
+    assert!(v.get("sources").is_none());
+    assert!(
+        v["usage"]["prompt_tokens"].as_u64().unwrap() < with,
+        "the article went in"
+    );
+    assert!(requests.try_recv().is_err(), "search: false looked up");
+
+    let first = last_data_chunks(&ask(json!({"stream": true})))[0].clone();
+    assert_eq!(first["sources"][0]["title"], "Meru");
+
+    let (_, config) = request(a, "GET", "/auth/config", None);
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(
+        (&config["search"], &config["wiki"], &config["wiki_first"]),
+        (&json!(true), &json!(true), &json!(true))
+    );
+}
+
+#[cfg(feature = "search")]
+#[test]
+fn wiki_tool_never_looks_up_a_message_only_when_asked() {
+    let (url, requests) = serve_feed(WIKI);
+    let srv = start_args(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../models/tests/fixtures/tiny_mixtral.gguf"
+        ),
+        256,
+        &["--wiki-tool", "--wiki-url", &wiki_url(&url)],
+    );
+    let a = srv.addr.as_str();
+    let body = json!({"messages": [{"role": "user", "content": "Meru?"}], "max_tokens": 1});
+    let (st, body) = request(a, "POST", "/v1/chat/completions", Some(&body));
+    assert_eq!(st, 200, "{body}");
+    assert!(!body.contains("sources"), "{body}");
+    assert!(requests.try_recv().is_err(), "a message was looked up");
+
+    let wiki = |body: Value| request(a, "POST", "/v1/wiki", Some(&body));
+    let (st, body) = wiki(json!({"query": "Mount Meru"}));
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["articles"][0]["text"], "Meru 4566 m.");
+    assert!(requests.recv().unwrap().starts_with("GET /en/w/api.php?"));
+    assert_eq!(wiki(json!({"query": " "})).0, 400);
+
+    let (_, config) = request(a, "GET", "/auth/config", None);
+    let config: Value = serde_json::from_str(&config).unwrap();
+    assert_eq!(
+        (&config["search"], &config["wiki"], &config["wiki_first"]),
+        (&json!(false), &json!(true), &json!(false))
+    );
 }

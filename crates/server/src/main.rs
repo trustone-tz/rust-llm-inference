@@ -11,6 +11,7 @@ mod store;
 mod tool_examples;
 mod tool_stream;
 mod weather;
+mod wiki;
 
 use api::{App, Auth, IdTokenCheck, Sessions};
 use rli_models::Engine;
@@ -34,6 +35,7 @@ usage: rli-server migrate
                   [--sessions 1] [--parallel 1] [--batch] [--preload]
                   [--search | --news-tool] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
                   [--search-days 7] [--weather-tool] [--weather-city \"Dar es Salaam\"]
+                  [--wiki | --wiki-tool] [--wiki-results 3] [--wiki-chars 800]
                   [--tool-examples]
 
 --gpu-layers defaults to all layers when built with a GPU backend; 0 = CPU only.
@@ -84,6 +86,11 @@ skips it; a request with tools never searches. Replies carry the headlines in a 
 the reader has let it use tools, and Google gets the model's search words, never a message by itself.
 --weather-tool offers the model the weather the same way (needs --features search): Open-Meteo gets the
 town's name, --weather-city where a question names none. Its free API is for non-commercial use.
+--wiki looks the user's last message up on Wikipedia before each chat reply (Swahili Wikipedia first
+for a Swahili question, then English) and puts the openings of the articles found ahead of it, as
+--search does with headlines; every question then goes to Wikipedia. --wiki-tool looks up only when
+the model asks, through the chat page's search_wikipedia tool: Wikipedia gets the model's search
+words. Both need --features search. --wiki-results articles go in, each cut to about --wiki-chars.
 --tool-examples puts a few example exchanges before a chat request that offers tools named read or write,
 so that Novaki (minigpt-hybrid) calls them for a coding agent. They count as prompt tokens. A request with
 `\"tool_examples\": false` goes without.
@@ -142,6 +149,11 @@ struct Args {
     search: bool,
     news_tool: bool,
     weather_tool: bool,
+    wiki: bool,
+    wiki_tool: bool,
+    wiki_url: String,
+    wiki_results: usize,
+    wiki_chars: usize,
     tool_examples: bool,
     weather_city: String,
     weather_urls: [String; 2],
@@ -178,6 +190,11 @@ fn parse_args() -> Result<Args, String> {
         search: false,
         news_tool: false,
         weather_tool: false,
+        wiki: false,
+        wiki_tool: false,
+        wiki_url: wiki::WIKIPEDIA.into(),
+        wiki_results: 3,
+        wiki_chars: 800,
         tool_examples: false,
         weather_city: "Dar es Salaam".into(),
         weather_urls: weather::OPEN_METEO.map(String::from),
@@ -252,6 +269,24 @@ fn parse_args() -> Result<Args, String> {
             "--search" => a.search = true,
             "--news-tool" => a.news_tool = true,
             "--weather-tool" => a.weather_tool = true,
+            "--wiki" => a.wiki = true,
+            "--wiki-tool" => a.wiki_tool = true,
+            // Not in the usage: for the tests; `{lang}` becomes en or sw.
+            "--wiki-url" => a.wiki_url = val()?,
+            "--wiki-results" => {
+                a.wiki_results = val()?
+                    .parse()
+                    .ok()
+                    .filter(|&n| (1..=10).contains(&n))
+                    .ok_or("--wiki-results: 1 to 10")?
+            }
+            "--wiki-chars" => {
+                a.wiki_chars = val()?
+                    .parse()
+                    .ok()
+                    .filter(|&n| (100..=4000).contains(&n))
+                    .ok_or("--wiki-chars: 100 to 4000")?
+            }
             "--tool-examples" => a.tool_examples = true,
             "--weather-city" => a.weather_city = val()?,
             // As --search-url: one address for both questions.
@@ -398,6 +433,15 @@ fn run(a: Args) -> Result<(), String> {
                 .into(),
         );
     }
+    if a.wiki && a.wiki_tool {
+        return Err(
+            "--wiki looks up before every reply, --wiki-tool only when the model asks: give one"
+                .into(),
+        );
+    }
+    if a.wiki && a.search {
+        return Err("--search and --wiki both go before every reply: give one".into());
+    }
     let search = (a.search || a.news_tool)
         .then(|| {
             search::Search::new(
@@ -408,6 +452,9 @@ fn run(a: Args) -> Result<(), String> {
                 a.search_days,
             )
         })
+        .transpose()?;
+    let wiki = (a.wiki || a.wiki_tool)
+        .then(|| wiki::Wiki::new(a.wiki_url.clone(), a.wiki_results, a.wiki_chars))
         .transpose()?;
     let weather = a
         .weather_tool
@@ -501,6 +548,8 @@ fn run(a: Args) -> Result<(), String> {
         search,
         search_first: a.search,
         weather,
+        wiki,
+        wiki_first: a.wiki,
         tool_examples: a.tool_examples,
         admins: env("RLI_ADMIN_EMAILS").map_or_else(Vec::new, |l| api::admins(&l)),
     });

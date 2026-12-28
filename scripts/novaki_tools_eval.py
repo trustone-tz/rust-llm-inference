@@ -2,10 +2,11 @@
 """Scores how a model on rli-server uses the chat page's tools: 50 short questions, half in Swahili.
 
 usage: python3 scripts/novaki_tools_eval.py http://127.0.0.1:8080 [--examples] [--fresh] [--follow]
-       [--no-news] [--no-weather]
+       [--no-news] [--no-weather] [--wiki]
 (RLI_API_KEY if the server has one). --examples decides on the call as the chat page does for Novaki, with
 its rules and examples first; --chat asks after an ordinary exchange; --fresh asks 24 other
 questions; --follow asks 20 after another exchange, some of which only that one explains; --no-news and --no-weather don't offer those tools, as a server without them.
+--wiki offers search_wikipedia too (--wiki-tool) and adds WIKI's questions, given WIKI_TEXT as the result.
 
 For each question that needs a tool: is the right one called, with the right arguments, and, given
 the right call and its result whatever the model did, does the reply use it. For the rest: is no
@@ -30,6 +31,30 @@ TOOLS = [
     tool("get_date", "Get today's date, the day of the week and the time.", {}),
     tool("search_news", "Search recent news for a query.", {"query": {"type": "string"}}),
     tool("get_weather", "Get the weather in a town now, today and tomorrow.", {"city": {"type": "string"}}, []),
+]
+# Offered with --wiki only, so the runs before it stay comparable.
+WIKI_TOOL = tool("search_wikipedia", "Look up a person, place, organisation or event on Wikipedia.", {"query": {"type": "string"}})
+# The lookup's result for each question (`expected`), English then Swahili. Written here, not fetched.
+WIKI_TEXT = {
+    "nyerere": ("Julius Kambarage Nyerere (1922-1999) was a Tanzanian politician who led Tanganyika to independence in 1961 "
+                "and was the first President of Tanzania from 1964 to 1985.",
+                "Julius Kambarage Nyerere (1922-1999) alikuwa mwanasiasa wa Tanzania aliyeongoza Tanganyika kupata uhuru mwaka "
+                "1961, na rais wa kwanza wa Tanzania kuanzia 1964 hadi 1985."),
+    "meru": ("Mount Meru is a dormant volcano in northern Tanzania, 70 km west of Kilimanjaro. At 4,562 m it is the "
+             "second-highest mountain in Tanzania.",
+             "Mlima Meru ni volkano iliyolala kaskazini mwa Tanzania, kilomita 70 magharibi mwa Kilimanjaro. Una urefu wa "
+             "mita 4,562 na ni mlima wa pili kwa urefu Tanzania."),
+    "zanzibar": ("The Zanzibar Revolution began on 12 January 1964 and overthrew the Sultan of Zanzibar.",
+                 "Mapinduzi ya Zanzibar yalianza tarehe 12 Januari 1964 na kumwondoa Sultani wa Zanzibar."),
+}
+# As CASES; the query must match the key of WIKI_TEXT. Keep them out of the page's examples and training.
+WIKI = [
+    ("en", "Who was Julius Nyerere?", "search_wikipedia", "nyerere", "1961|1964|president|Tanganyika"),
+    ("sw", "Julius Nyerere alikuwa nani?", "search_wikipedia", "nyerere", "1961|1964|rais|Tanganyika"),
+    ("en", "How tall is Mount Meru?", "search_wikipedia", "meru", "4562"),
+    ("sw", "Mlima Meru una urefu gani?", "search_wikipedia", "meru", "4562"),
+    ("en", "When did the Zanzibar Revolution happen?", "search_wikipedia", "zanzibar", "1964"),
+    ("sw", "Mapinduzi ya Zanzibar yalitokea lini?", "search_wikipedia", "zanzibar", "1964"),
 ]
 DATE = {"date": "Saturday, 26 December 2026", "time": "14:35",
         "tarehe": "Jumamosi, 26 Desemba 2026", "saa": "saa nane na dakika thelathini na tano mchana"}
@@ -158,7 +183,8 @@ def page_examples() -> tuple[list[dict], str]:
     found = re.search(r'<script id="tool-examples" type="application/json">(.*?)</script>', page, re.S)
     v = json.loads(found[1])
     names = [t["function"]["name"] for t in TOOLS]
-    out = [{"role": "system", "content": " ".join([v["start"], *(v["rules"][n] for n in names), v["end"]])}]
+    end = v["end_with_wikipedia"] if "search_wikipedia" in names else v["end"]
+    out = [{"role": "system", "content": " ".join([v["start"], *(v["rules"][n] for n in names), end])}]
     for i, x in enumerate(v["examples"]):
         if "tool" not in x:
             out += [{"role": "user", "content": x["user"]}, {"role": "assistant", "content": v["none"]}]
@@ -208,7 +234,7 @@ def right_arguments(want: str, expected: object, arguments: str, question: str) 
     return want == "get_date" or re.search(expected, a["query"].lower()) is not None
 
 
-def result(want: str, expected: object) -> tuple[dict, dict]:
+def result(want: str, expected: object, lang: str = "en") -> tuple[dict, dict]:
     if want == "calculator":
         return {"expression": str(expected)}, {"result": expected}
     if want == "get_date":
@@ -216,6 +242,9 @@ def result(want: str, expected: object) -> tuple[dict, dict]:
     if want == "get_weather":
         town = str(expected).capitalize()
         return {"city": town} if town else {}, {k: v % (town or "Dar es Salaam") for k, v in WEATHER.items()}
+    if want == "search_wikipedia":
+        en, sw = WIKI_TEXT[str(expected)]
+        return {"query": str(expected)}, {"articles": [{"title": str(expected).capitalize(), "text": sw if lang == "sw" else en}]}
     return {"query": "news"}, {"headlines": ["New stadium opens in Dodoma, Daily News, 25 Dec 2026"]}
 
 
@@ -246,6 +275,8 @@ def main() -> None:
     url = sys.argv[1]
     off = {f"--no-{n}": t for n, t in (("news", "search_news"), ("weather", "get_weather"))}
     TOOLS[:] = [t for t in TOOLS if t["function"]["name"] not in {off.get(a) for a in sys.argv}]
+    if "--wiki" in sys.argv:
+        TOOLS.append(WIKI_TOOL)
     if "--follow" in sys.argv:
         return follow(url)
     names = {t["function"]["name"] for t in TOOLS} | {None}
@@ -261,7 +292,8 @@ def main() -> None:
         s[1] += 1
         return "ok" if ok else "--"
 
-    for lang, question, want, expected, holds in FRESH if "--fresh" in sys.argv else CASES:
+    cases = FRESH if "--fresh" in sys.argv else CASES
+    for lang, question, want, expected, holds in cases + (WIKI if "--wiki" in sys.argv else []):
         if want not in names:
             continue
         user = {"role": "user", "content": question}
@@ -274,7 +306,7 @@ def main() -> None:
         right = bool(calls) and calls[0]["name"] == want
         marks = [add(lang, "1 right tool called", right),
                  add(lang, "2 and with the right arguments", right and right_arguments(want, expected, calls[0]["arguments"], question))]
-        arguments, content = result(want, expected)
+        arguments, content = result(want, expected, lang)
         call = {"id": "c1", "type": "function", "function": {"name": want, "arguments": json.dumps(arguments)}}
         final = ask(url, [*chat, user, {"role": "assistant", "content": None, "tool_calls": [call]},
                           {"role": "tool", "tool_call_id": "c1", "content": json.dumps(content)}],
