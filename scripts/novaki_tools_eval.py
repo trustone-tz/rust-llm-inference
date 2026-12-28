@@ -46,6 +46,17 @@ WIKI_TEXT = {
              "mita 4,562 na ni mlima wa pili kwa urefu Tanzania."),
     "zanzibar": ("The Zanzibar Revolution began on 12 January 1964 and overthrew the Sultan of Zanzibar.",
                  "Mapinduzi ya Zanzibar yalianza tarehe 12 Januari 1964 na kumwondoa Sultani wa Zanzibar."),
+    "dodoma": ("Dodoma is the capital city of Tanzania and of the Dodoma Region.",
+               "Dodoma ni mji mkuu wa Tanzania na wa Mkoa wa Dodoma."),
+}
+# The top article's Wikidata facts, as the server gives them (wikidata.rs), English and Swahili.
+WIKI_FACTS = {
+    "nyerere": (["Born: 13 April 1922", "Place of birth: Butiama", "Died: 14 October 1999"],
+                ["Alizaliwa: 13 Aprili 1922", "Mahali alipozaliwa: Butiama", "Alifariki: 14 Oktoba 1999"]),
+    "meru": (["Country: Tanzania", "Elevation: 4,562.13 m"], ["Nchi: Tanzania", "Mwinuko: mita 4,562.13"]),
+    "zanzibar": (["Date: 12 January 1964"], ["Tarehe: 12 Januari 1964"]),
+    "dodoma": (["Country: Tanzania", "Elevation: 1,120 m", "Population: 213,636"],
+               ["Nchi: Tanzania", "Mwinuko: mita 1,120", "Idadi ya watu: 213,636"]),
 }
 # As CASES; the query must match the key of WIKI_TEXT. Keep them out of the page's examples and training.
 WIKI = [
@@ -55,6 +66,11 @@ WIKI = [
     ("sw", "Mlima Meru una urefu gani?", "search_wikipedia", "meru", "4562"),
     ("en", "When did the Zanzibar Revolution happen?", "search_wikipedia", "zanzibar", "1964"),
     ("sw", "Mapinduzi ya Zanzibar yalitokea lini?", "search_wikipedia", "zanzibar", "1964"),
+    # Only the facts say these.
+    ("en", "Where was Julius Nyerere born?", "search_wikipedia", "nyerere", "Butiama"),
+    ("sw", "Julius Nyerere alizaliwa wapi?", "search_wikipedia", "nyerere", "Butiama"),
+    ("en", "What is the population of Dodoma?", "search_wikipedia", "dodoma", "213"),
+    ("sw", "Dodoma ina watu wangapi?", "search_wikipedia", "dodoma", "213"),
 ]
 DATE = {"date": "Saturday, 26 December 2026", "time": "14:35",
         "tarehe": "Jumamosi, 26 Desemba 2026", "saa": "saa nane na dakika thelathini na tano mchana"}
@@ -244,7 +260,10 @@ def result(want: str, expected: object, lang: str = "en") -> tuple[dict, dict]:
         return {"city": town} if town else {}, {k: v % (town or "Dar es Salaam") for k, v in WEATHER.items()}
     if want == "search_wikipedia":
         en, sw = WIKI_TEXT[str(expected)]
-        return {"query": str(expected)}, {"articles": [{"title": str(expected).capitalize(), "text": sw if lang == "sw" else en}]}
+        article = {"title": str(expected).capitalize(), "text": sw if lang == "sw" else en}
+        if str(expected) in WIKI_FACTS:
+            article["facts"] = WIKI_FACTS[str(expected)][lang == "sw"]
+        return {"query": str(expected)}, {"articles": [article]}
     return {"query": "news"}, {"headlines": ["New stadium opens in Dodoma, Daily News, 25 Dec 2026"]}
 
 

@@ -506,6 +506,7 @@
     {"user": "What is 10% of 700?", "tool": "calculator", "arguments": {"expression": "700 * 10 / 100"}},
     {"user": "Name five countries in Africa."},
     {"user": "When did the Maji Maji rebellion start?", "tool": "search_wikipedia", "arguments": {"query": "Maji Maji rebellion"}},
+    {"user": "How many people live in Kigoma?", "tool": "search_wikipedia", "arguments": {"query": "Kigoma"}},
     {"user": "Habari mpya za Rwanda ni zipi?", "tool": "search_news", "arguments": {"query": "Rwanda"}},
     {"user": "Nieleze kuhusu simba."},
     {"user": "Mlima Kilimanjaro una urefu gani?", "tool": "search_wikipedia", "arguments": {"query": "Mlima Kilimanjaro"}},
@@ -513,6 +514,7 @@
     {"user": "Toa 300 kutoka 900.", "tool": "calculator", "arguments": {"expression": "900 - 300"}},
     {"user": "Mwaka una miezi mingapi?"},
     {"user": "Vita vya Maji Maji vilianza lini?", "tool": "search_wikipedia", "arguments": {"query": "Vita vya Maji Maji"}},
+    {"user": "Iringa ina watu wangapi?", "tool": "search_wikipedia", "arguments": {"query": "Iringa"}},
     {"user": "How is the weather now?", "tool": "get_weather", "arguments": {}},
     {"user": "What is a thunderstorm?"},
     {"user": "When was the University of Dar es Salaam founded?", "tool": "search_wikipedia", "arguments": {"query": "University of Dar es Salaam"}},
@@ -1382,8 +1384,9 @@ async function runTool({ name, arguments: json }, turn, signal) {
       const response = await fetch("v1/wiki", { method: "POST", headers: authHeaders(), body: JSON.stringify({ query: args.query, question }), signal });
       const v = await response.json().catch(() => null);
       if (!response.ok) throw new Error(v?.error?.message ?? `the server answered ${response.status}`);
-      turn.sources = v.articles;
-      const articles = v.articles.map((a) => ({ title: a.title, text: a.text }));
+      // The top article's exact facts (Wikidata) go to Novaki with it, and into the sources.
+      turn.sources = v.articles.flatMap((a) => a.facts ? [a, { title: a.title, source: "Wikidata", link: a.facts_link }] : [a]);
+      const articles = v.articles.map((a) => (a.facts ? { title: a.title, text: a.text, facts: a.facts } : { title: a.title, text: a.text }));
       return { content: JSON.stringify({ articles }), shown: `${shown} → ${articles.length} found` };
     }
     if (name === "get_weather") {

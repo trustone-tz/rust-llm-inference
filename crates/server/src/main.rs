@@ -12,6 +12,7 @@ mod tool_examples;
 mod tool_stream;
 mod weather;
 mod wiki;
+mod wikidata;
 
 use api::{App, Auth, IdTokenCheck, Sessions};
 use rli_models::Engine;
@@ -152,6 +153,7 @@ struct Args {
     wiki: bool,
     wiki_tool: bool,
     wiki_url: String,
+    wikidata_url: String,
     wiki_results: usize,
     wiki_chars: usize,
     tool_examples: bool,
@@ -193,6 +195,7 @@ fn parse_args() -> Result<Args, String> {
         wiki: false,
         wiki_tool: false,
         wiki_url: wiki::WIKIPEDIA.into(),
+        wikidata_url: wikidata::WIKIDATA.into(),
         wiki_results: 3,
         wiki_chars: 800,
         tool_examples: false,
@@ -273,6 +276,7 @@ fn parse_args() -> Result<Args, String> {
             "--wiki-tool" => a.wiki_tool = true,
             // Not in the usage: for the tests; `{lang}` becomes en or sw.
             "--wiki-url" => a.wiki_url = val()?,
+            "--wikidata-url" => a.wikidata_url = val()?,
             "--wiki-results" => {
                 a.wiki_results = val()?
                     .parse()
@@ -454,7 +458,14 @@ fn run(a: Args) -> Result<(), String> {
         })
         .transpose()?;
     let wiki = (a.wiki || a.wiki_tool)
-        .then(|| wiki::Wiki::new(a.wiki_url.clone(), a.wiki_results, a.wiki_chars))
+        .then(|| {
+            wiki::Wiki::new(
+                a.wiki_url.clone(),
+                a.wikidata_url.clone(),
+                a.wiki_results,
+                a.wiki_chars,
+            )
+        })
         .transpose()?;
     let weather = a
         .weather_tool

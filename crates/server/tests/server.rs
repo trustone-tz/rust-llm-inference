@@ -1302,6 +1302,49 @@ fn wiki_puts_the_articles_before_the_question_and_returns_them() {
     );
 }
 
+/// A search reply and a Wikidata entity in one body, as the local server gives one for every request.
+#[cfg(feature = "search")]
+const WIKI_WITH_DATA: &str = r#"{"query":{"pages":[{"title":"Mlima Meru","index":1,"extract":"Mlima Meru ni mlima.","fullurl":"https://sw.wikipedia.org/wiki/Mlima_Meru","pageprops":{"wikibase_item":"Q309098"}}]},"entities":{"Q309098":{"claims":{"P2044":[{"rank":"normal","mainsnak":{"datatype":"quantity","datavalue":{"value":{"amount":"+4562.13","unit":"http://www.wikidata.org/entity/Q11573"}}}}]}}}}"#;
+
+#[cfg(feature = "search")]
+#[test]
+fn wiki_gives_the_top_article_its_wikidata_facts_in_its_language() {
+    let (url, requests) = serve_feed(WIKI_WITH_DATA);
+    let data_url = url.replace("/rss/search", "/wikidata/w/api.php");
+    let srv = start_args(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../models/tests/fixtures/tiny_mixtral.gguf"
+        ),
+        256,
+        &[
+            "--wiki-tool",
+            "--wiki-url",
+            &wiki_url(&url),
+            "--wikidata-url",
+            &data_url,
+        ],
+    );
+    let body = json!({"query": "Mlima Meru"});
+    let (st, body) = request(srv.addr.as_str(), "POST", "/v1/wiki", Some(&body));
+    assert_eq!(st, 200, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["articles"][0]["facts"], json!(["Mwinuko: mita 4,562.13"]));
+    assert_eq!(
+        v["articles"][0]["facts_link"],
+        "https://www.wikidata.org/wiki/Q309098"
+    );
+    assert!(requests.recv().unwrap().starts_with("GET /sw/w/api.php?"));
+    // Wikidata gets the article's item, never the search words; no names were needed.
+    let line = requests.recv().unwrap();
+    assert!(line.starts_with("GET /wikidata/w/api.php?"), "{line}");
+    assert!(
+        line.contains("ids=Q309098") && !line.contains("Meru"),
+        "{line}"
+    );
+    assert!(requests.try_recv().is_err());
+}
+
 #[cfg(feature = "search")]
 #[test]
 fn wiki_tool_never_looks_up_a_message_only_when_asked() {

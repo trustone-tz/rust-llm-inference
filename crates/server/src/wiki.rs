@@ -3,7 +3,9 @@
 //! `search_wikipedia` tool (`/v1/wiki`), so only the model's search words leave the server; `--wiki`
 //! looks up the user's last message before each chat reply, as `--search` does for the news.
 //! A question that reads as Swahili is looked up on Swahili Wikipedia first, then on English.
+//! The top article also gets exact facts from Wikidata (heights, dates, places: see `wikidata`).
 
+use crate::wikidata;
 use serde_json::{Value, json};
 #[cfg(feature = "search")]
 use std::time::Duration;
@@ -32,6 +34,8 @@ pub struct Wiki {
     pub results: usize,
     /// How much of each article's opening, in characters.
     pub chars: usize,
+    /// [`wikidata::WIKIDATA`], or a local server in the tests (`--wikidata-url`).
+    pub data_url: String,
     #[cfg(feature = "search")]
     agent: ureq::Agent,
 }
@@ -44,19 +48,33 @@ pub struct Page {
     pub link: String,
     /// `en` or `sw`.
     pub lang: String,
+    /// Its Wikidata item, such as Q309098; empty if it has none.
+    pub item: String,
+    /// "Name: value" lines from Wikidata, in the article's language: the top article only.
+    pub facts: Vec<String>,
 }
 
 impl Page {
     /// As the news's articles, so the chat page lists both the same way.
     pub fn to_json(&self) -> Value {
-        json!({"title": self.title, "source": format!("Wikipedia ({})", self.lang), "date": "",
-            "link": self.link, "text": self.text})
+        let mut v = json!({"title": self.title, "source": format!("Wikipedia ({})", self.lang),
+            "date": "", "link": self.link, "text": self.text});
+        if !self.facts.is_empty() {
+            v["facts"] = json!(self.facts);
+            v["facts_link"] = json!(format!("https://www.wikidata.org/wiki/{}", self.item));
+        }
+        v
     }
 }
 
 impl Wiki {
     #[cfg(feature = "search")]
-    pub fn new(url: String, results: usize, chars: usize) -> Result<Self, String> {
+    pub fn new(
+        url: String,
+        data_url: String,
+        results: usize,
+        chars: usize,
+    ) -> Result<Self, String> {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(TIMEOUT))
             .timeout_resolve(Some(CONNECT_TIMEOUT))
@@ -67,12 +85,13 @@ impl Wiki {
             url,
             results,
             chars,
+            data_url,
             agent: config.into(),
         })
     }
 
     #[cfg(not(feature = "search"))]
-    pub fn new(_: String, _: usize, _: usize) -> Result<Self, String> {
+    pub fn new(_: String, _: String, _: usize, _: usize) -> Result<Self, String> {
         Err("--wiki and --wiki-tool need rli-server built with --features search".into())
     }
 
@@ -90,13 +109,49 @@ impl Wiki {
         };
         for lang in langs {
             for terms in &tries {
-                let found = self.find_in(lang, terms)?;
-                if !found.is_empty() {
+                let mut found = self.find_in(lang, terms)?;
+                if let Some(top) = found.first_mut() {
+                    // Facts are an extra: without them (Wikidata slow or down) the article still answers.
+                    top.facts = self.facts(&top.item, top.lang == "sw").unwrap_or_default();
                     return Ok(found);
                 }
             }
         }
         Ok(Vec::new())
+    }
+
+    /// The Wikidata facts for `item`: its statements, then the names of the things they point to.
+    fn facts(&self, item: &str, sw: bool) -> Result<Vec<String>, String> {
+        if !item.starts_with('Q') || !item[1..].chars().all(|c| c.is_ascii_digit()) {
+            return Ok(Vec::new());
+        }
+        let claims = [
+            ("action", "wbgetentities"),
+            ("format", "json"),
+            ("ids", item),
+            ("props", "claims"),
+        ];
+        let entity = serde_json::from_str::<Value>(&self.get(&self.data_url, &claims)?)
+            .map_err(|e| e.to_string())?["entities"][item]
+            .take();
+        let ids = wikidata::value_items(&entity);
+        let names = if ids.is_empty() {
+            Default::default()
+        } else {
+            // The API takes at most 50 ids a request; MAX_FACTS × MAX_VALUES stays under that.
+            let ids = ids.join("|");
+            let labels = [
+                ("action", "wbgetentities"),
+                ("format", "json"),
+                ("ids", &ids),
+                ("props", "labels"),
+                ("languages", if sw { "sw|en" } else { "en" }),
+            ];
+            let v: Value = serde_json::from_str(&self.get(&self.data_url, &labels)?)
+                .map_err(|e| e.to_string())?;
+            wikidata::labels(&v, sw)
+        };
+        Ok(wikidata::facts(&entity, &names, sw))
     }
 
     /// One language's search; a failed request is tried once more.
@@ -110,7 +165,8 @@ impl Wiki {
             ("generator", "search"),
             ("gsrsearch", query),
             ("gsrlimit", &n),
-            ("prop", "extracts|info"),
+            ("prop", "extracts|info|pageprops"),
+            ("ppprop", "wikibase_item"),
             ("exintro", "1"),
             ("explaintext", "1"),
             ("exlimit", &n),
@@ -160,6 +216,11 @@ pub fn parse(v: &Value, lang: &str, chars: usize) -> Vec<Page> {
                 text,
                 link: p["fullurl"].as_str().unwrap_or_default().to_string(),
                 lang: lang.to_string(),
+                item: p["pageprops"]["wikibase_item"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+                facts: Vec::new(),
             })
         })
         .collect()
@@ -315,6 +376,9 @@ pub fn prompt(question: &str, pages: &[Page]) -> String {
     });
     for (i, p) in pages.iter().enumerate() {
         s += &format!("{}. {}: {}\n", i + 1, p.title, p.text);
+        for f in &p.facts {
+            s += &format!("   {f}\n");
+        }
     }
     s += if sw {
         "\nJibu kwa kutumia makala hizi. Kama hazisemi, jibu kwamba hujui.\nSwali: "
