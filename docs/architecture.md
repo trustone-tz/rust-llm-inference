@@ -8,6 +8,9 @@ Where this document says a choice "was faster", the run is recorded there.
 
 ![The stack, from clients to hardware](architecture/stack.svg)
 
+The same in more detail, with the path of one request and what a forward pass does, on one page:
+[low-level.svg](architecture/low-level.svg), or [as a PDF](architecture/low-level.pdf) to print on A3.
+
 The diagrams are Graphviz sources in `docs/architecture/` (`*.dot`). To redraw one after you edit
 it, run `dot -Tsvg stack.dot -o stack.svg`.
 
