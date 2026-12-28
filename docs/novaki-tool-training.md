@@ -132,6 +132,40 @@ go on, it did the same again, and the other 8 requests failed on the full contex
 missed it, as the numbers change; since 2026-12-28 it ends such replies too. Teach: the reply to a `read` ends with the
 file's last line, and leaves out the result's own heading ("Read file ..., lines 1-1").
 
+## The five P5 releases compared (2026-12-28, on UAT)
+
+Each release on the revision it was deployed with, so with the rli of its day, through a tagged address without traffic.
+Facts: 20 about Tanzania and East Africa and 20 global ones, each asked in English and in Swahili, no system prompt,
+temperature 0, marked by the answer's words and then read by Claude. The Swahili wording needs a speaker's check.
+
+| | p5 | p5r6 | p5r6g | p5r7g | p5r8 |
+|---|---:|---:|---:|---:|---:|
+| Tanzania and East Africa, English | 14/20 | **15/20** | 7/20 | 10/20 | 10/20 |
+| Tanzania and East Africa, Swahili | 9/20 | 7/20 | 7/20 | 5/20 | **10/20** |
+| Global, English | **20/20** | 15/20 | 13/20 | 18/20 | 16/20 |
+| Global, Swahili | 7/20 | 4/20 | 3/20 | **9/20** | 7/20 |
+| All facts | **50/80** | 41/80 | 30/80 | 42/80 | 43/80 |
+| "The text does not say." in place of an answer (facts and chat) | **0** | 10 | 21 | 5 | 7 |
+| Knowledge probe at release (rli, Q8_0) | 287/338 | 284 | 279 | 282 | **290** |
+| Python tasks, temperature 0 / 0.3 | 10, 9 of 12 | 10, 9 | 10, 10 | 10, 10 | 9, 10 |
+| Right tool called | - | - | 37/38 | **38/38** | 37/38 |
+| And with the right arguments | - | - | 32/38 | **37/38** | 34/38 |
+| Uses the result it is given | - | - | 31/38 | 30/38 | **32/38** |
+| No tool when none is needed (with 2 about rain) | - | - | 23/28 | 23/28 | **25/28** |
+| Follow-ups | - | - | - | 16/20 | **18/20** |
+| opencode sessions, with 2026-12-27's for p5r7g | - | - | 20/40 | 33/80 | **44/80** |
+
+"-": that rli refuses the requests. p5r6g's sessions went through a relay that simplified opencode's tools.
+
+- **"The text does not say."** came with round 6, whose mix added SQuAD 2.0 and other sets of questions without an answer,
+  and is most of what p5r6g lost. A question without a passage should not be answered so: keep such refusals to
+  requests that give a text, and add plain questions answered from memory.
+- **Swahili is far behind English on the same facts** (global: 7 against 16 to 20). "Nani" (who) is often taken for a
+  person's name ("Nani alizaliwa mnamo mwaka 1904."), and "Mombasa" is Kenya's capital in Swahili for four of the five.
+- **Chat.** English is usable in all five. In Swahili none can hold an ordinary conversation: "Ninapikaje wali?" is mostly
+  repeated back, "Habari, hujambo?" gets "Jibu: Ndiyo", and requests for a message drift into speeches in parliament
+  ("Mheshimiwa Spika"). None says that it is Novaki; p5r6, p5r6g and p5r7g claim to be a software engineer.
+
 ## Replies that go beyond the result (2026-12-26, novaki-p5r6g on UAT)
 
 **News.** Novaki gets each headline's title, outlet and date, never the article, and writes as if it had
