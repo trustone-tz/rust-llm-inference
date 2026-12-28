@@ -304,3 +304,24 @@ examples without a call were added to the chat page. Decisions only, temperature
 
 The examples were chosen after seeing the testers' messages, so the new questions are the fair test. A longer
 instruction, and more date and sum examples beside these eight, gained nothing over them.
+
+### The releases again with these examples (2026-12-28, on UAT, temperature 0)
+
+This script's questions (the original and `--fresh` together, as in the table of five releases), morning -> with the
+eight examples. p5 and p5r6 can't run them.
+
+| | p5r6g | p5r7g | p5r8 |
+|---|---:|---:|---:|
+| Right tool called | 37 -> 34/38 | 38 -> 37/38 | 37 -> 35/38 |
+| And with the right arguments | 32 -> 30/38 | 37 -> 34/38 | 34 -> 31/38 |
+| Uses the result it is given | 31 -> 31/38 | 30 -> 30/38 | 32 -> 33/38 |
+| No tool when none is needed | 23 -> 25/28 | 23 -> 25/28 | 25 -> 28/28 |
+| Follow-ups | - | 16 -> 16/20 | 18 -> 19/20 |
+
+The examples do cost calls, which the decisions-only totals above hid: all three releases lost two or three, mostly date
+questions ("Tuko mwaka gani?", "Could you check the date for me?", "Is today a weekday?") and Swahili sums. Runs of
+p5r8 three hours apart differed by one question a row.
+
+p5r8's 80 facts: 43 without tools, as in the morning, and 42 through the chat page with Wikipedia (temperature 0.3, one
+run; English 24/40, Swahili 18/40). A lookup mends some answers and spoils as many: it finds the wrong article (a book, for
+the end of the Second World War) or searches for its own wrong guess ("Moshi", for the largest city in Tanzania).
