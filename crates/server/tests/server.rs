@@ -1327,6 +1327,11 @@ fn wiki_tool_never_looks_up_a_message_only_when_asked() {
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["articles"][0]["text"], "Meru 4566 m.");
     assert!(requests.recv().unwrap().starts_with("GET /en/w/api.php?"));
+    // A name alone, for a question in Swahili: Swahili Wikipedia first.
+    let (st, body) =
+        wiki(json!({"query": "Julius Nyerere", "question": "Julius Nyerere alikuwa nani?"}));
+    assert_eq!(st, 200, "{body}");
+    assert!(requests.recv().unwrap().starts_with("GET /sw/w/api.php?"));
     assert_eq!(wiki(json!({"query": " "})).0, 400);
 
     let (_, config) = request(a, "GET", "/auth/config", None);

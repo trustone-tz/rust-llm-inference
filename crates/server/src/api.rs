@@ -1130,7 +1130,7 @@ fn wiki_first(wk: &Wiki, messages: &mut [Message]) -> Value {
         return json!([]);
     };
     let started = Instant::now();
-    let found = wk.find(&last.content);
+    let found = wk.find(&last.content, &last.content);
     let ms = started.elapsed().as_millis();
     // Never the user's words; an error can hold the address asked for, so not that either.
     let line = match &found {
@@ -1146,7 +1146,7 @@ fn wiki_first(wk: &Wiki, messages: &mut [Message]) -> Value {
 }
 
 /// `/v1/wiki`: the Wikipedia articles for `query`, for the chat page's `search_wikipedia` tool
-/// (`--wiki` or `--wiki-tool`).
+/// (`--wiki` or `--wiki-tool`). `question`, the user's message, may choose Swahili Wikipedia first.
 fn wiki_lookup(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()> {
     let respond =
         |w: &mut _, status, msg| http::respond(w, status, "application/json", &error_body(msg));
@@ -1157,8 +1157,10 @@ fn wiki_lookup(app: &App, body: &[u8], w: &mut impl Write) -> std::io::Result<()
     let Some(query) = body["query"].as_str().filter(|q| !q.trim().is_empty()) else {
         return respond(w, 400, "`query` must be a non-empty string");
     };
+    // The user's message the model searched for, if the page sends it: only its language is used.
+    let question = body["question"].as_str().unwrap_or_default();
     let start = Instant::now();
-    let found = wk.find(query);
+    let found = wk.find(query, question);
     let ms = start.elapsed().as_millis();
     let line = match &found {
         Ok(p) => json!({"severity": "INFO", "message": "wiki", "results": p.len(), "ms": ms}),

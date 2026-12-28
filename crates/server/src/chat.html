@@ -1377,7 +1377,9 @@ async function runTool({ name, arguments: json }, turn, signal) {
     }
     if (name === "search_wikipedia") {
       shown = `Looked up Wikipedia: ${args.query}`;
-      const response = await fetch("v1/wiki", { method: "POST", headers: authHeaders(), body: JSON.stringify({ query: args.query }), signal });
+      // The question too, for its language: Novaki's search words for a Swahili one may be a name alone.
+      const question = turns.findLast((t) => t.role === "user")?.text ?? "";
+      const response = await fetch("v1/wiki", { method: "POST", headers: authHeaders(), body: JSON.stringify({ query: args.query, question }), signal });
       const v = await response.json().catch(() => null);
       if (!response.ok) throw new Error(v?.error?.message ?? `the server answered ${response.status}`);
       turn.sources = v.articles;

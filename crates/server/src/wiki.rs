@@ -76,13 +76,14 @@ impl Wiki {
         Err("--wiki and --wiki-tool need rli-server built with --features search".into())
     }
 
-    /// The articles for `query`: on Swahili Wikipedia first when it reads as Swahili, then on English.
-    /// Wikipedia's search wants every word to match, so a question goes without its question words
-    /// ("ni upi", "how tall is"), and failing that as its names alone.
-    pub fn find(&self, query: &str) -> Result<Vec<Page>, String> {
+    /// The articles for `query`: on Swahili Wikipedia first when it or `question` (the user's message,
+    /// which a model's few search words may not show) reads as Swahili, then on English. Wikipedia's
+    /// search wants every word to match, so a question goes without its question words ("ni upi",
+    /// "how tall is"), and failing that as its names alone.
+    pub fn find(&self, query: &str, question: &str) -> Result<Vec<Page>, String> {
         let query: String = query.chars().take(MAX_QUERY_CHARS).collect();
         let tries = search_terms(&query);
-        let langs: &[&str] = if swahili(&query) {
+        let langs: &[&str] = if swahili(&query) || swahili(question) {
             &["sw", "en"]
         } else {
             &["en"]
@@ -248,6 +249,48 @@ pub fn search_terms(query: &str) -> Vec<String> {
     tries
 }
 
+/// Words that start the names of Swahili Wikipedia's articles on places and things ("Mlima Meru",
+/// "Ziwa Victoria"): a search of a name alone has no function words to tell its language by.
+const SW_NAME_WORDS: &[&str] = &[
+    "mlima",
+    "milima",
+    "ziwa",
+    "maziwa",
+    "mto",
+    "mito",
+    "bahari",
+    "kisiwa",
+    "visiwa",
+    "mkoa",
+    "wilaya",
+    "jiji",
+    "hifadhi",
+    "mbuga",
+    "vita",
+    "mapinduzi",
+    "uhuru",
+    "jamhuri",
+    "chuo",
+    "benki",
+    "shule",
+    "hospitali",
+    "kanisa",
+    "msikiti",
+    "chama",
+    "historia",
+    "lugha",
+    "mfalme",
+    "malkia",
+    "waziri",
+    "serikali",
+    "bunge",
+    "kabila",
+    "ufalme",
+    "dola",
+    "rasi",
+    "pwani",
+];
+
 /// Reads as Swahili: more of its words are common Swahili ones than common English ones.
 pub fn swahili(text: &str) -> bool {
     let (mut sw, mut en) = (0, 0);
@@ -256,7 +299,7 @@ pub fn swahili(text: &str) -> bool {
         .filter(|w| !w.is_empty())
     {
         let w = w.to_lowercase();
-        sw += SW_WORDS.contains(&w.as_str()) as usize;
+        sw += (SW_WORDS.contains(&w.as_str()) || SW_NAME_WORDS.contains(&w.as_str())) as usize;
         en += EN_WORDS.contains(&w.as_str()) as usize;
     }
     sw > en
@@ -353,6 +396,10 @@ mod tests {
         assert!(swahili("Nieleze kuhusu Julius Nyerere"));
         assert!(!swahili("What is the capital of Tanzania?"));
         assert!(!swahili("Julius Nyerere"));
+        assert!(swahili("Mlima Meru"));
+        assert!(swahili("Vita vya Maji Maji"));
+        assert!(!swahili("Mount Meru"));
+        assert!(!swahili("Lake Victoria"));
     }
 
     #[test]
