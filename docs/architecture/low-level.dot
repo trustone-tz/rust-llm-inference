@@ -1,7 +1,7 @@
 // One page, A3 landscape: dot -Tsvg low-level.dot -o low-level.svg; dot -Tpdf -Gsize="16,11.2!" -Gmargin=0.25 low-level.dot -o low-level.pdf
 digraph low {
   graph [rankdir=TB, splines=spline, nodesep=0.28, ranksep=0.42, fontname="Helvetica", bgcolor=white, pad=0.25, newrank=true,
-         labelloc=t, fontsize=24, fontcolor="#14213D", label=<<b>rli: low-level architecture</b><br/><font point-size="14" color="#6B7A85">rli d9a09e3, 28 December 2026. Numbers follow one chat request. Dashed: optional or outside the process.</font><br/> >];
+         labelloc=t, fontsize=24, fontcolor="#14213D", label=<<b>rli: low-level architecture</b><br/><font point-size="14" color="#6B7A85">rli main at 19601fc, 28 December 2026 (UAT runs d9a09e3). Numbers follow one chat request. Dashed: optional or outside the process.</font><br/> >];
   node  [shape=box, style="rounded,filled", fillcolor=white, color="#6B7A85", fontname="Helvetica", fontsize=13, margin="0.13,0.07"];
   edge  [color="#14213D", fontname="Helvetica", fontsize=12, arrowsize=0.8];
 
@@ -13,7 +13,7 @@ digraph low {
   }
 
   subgraph cluster_server { labeljust=l; label=<<b>rli-server</b>>; style="rounded,filled"; fillcolor="#F2F6F8"; color="#6B7A85"; margin=12; fontsize=15;
-    tools [label=<<b>Look-ups for tools</b><br/>search.rs /v1/news<br/>weather.rs /v1/weather<br/>wiki.rs, wikidata.rs /v1/wiki>];
+    tools [label=<<b>Look-ups for tools</b><br/>search.rs /v1/news<br/>weather.rs /v1/weather<br/>wiki.rs /v1/wiki (not on UAT yet)>];
     http  [label=<<b>http.rs, api.rs, google.rs</b><br/>std-only HTTP/1.1, a thread per connection (at most 64)<br/>/v1/chat/completions, /v1/completions, /v1/models<br/>API key or Google ID token; SSE; usage and timings>];
     sess  [label=<<b>Sessions and leases</b><br/>picks the session sharing the longest<br/>beginning (--sessions, --parallel)>];
     tstr  [label=<<b>Tool calls</b><br/>tool_examples.rs before the chat<br/>tool_stream.rs splits calls from text>];
@@ -67,7 +67,7 @@ digraph low {
     ci   [label=<<b>Deploy</b><br/>rli CI builds the server image;<br/>minigpt-serve adds the model and<br/>pins both by digest>, color="#0E7C86"];
     run  [label=<<b>minigpt service</b><br/>novaki-p5r8, Q8_0, 1.57 GB<br/>CPU only: 4 vCPU, 2 GiB, 0 to 4<br/>instances, 2 requests each>, color="#0E7C86"];
     neon [label=<<b>Neon Postgres</b><br/>through its pooler>, color="#0E7C86"];
-    web  [label=<<b>Google News, Open-Meteo</b><br/>only the search words or town>, color="#0E7C86"];
+    web  [label=<<b>Google News, Open-Meteo</b><br/>and, off UAT, Wikipedia>, color="#0E7C86"];
   }
   cdir [label=<<b>Prompt cache folder</b><br/>--prompt-cache>, style="rounded,filled,dashed"];
 
