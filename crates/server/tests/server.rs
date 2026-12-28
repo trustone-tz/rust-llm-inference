@@ -1302,6 +1302,25 @@ fn wiki_puts_the_articles_before_the_question_and_returns_them() {
     );
 }
 
+/// Wikipedia sends some failures with status 200: read as no articles, Novaki told the reader there were none.
+#[cfg(feature = "search")]
+#[test]
+fn wiki_reports_an_error_wikipedia_sends_with_status_200() {
+    let (url, requests) = serve_feed(r#"{"error":{"code":"cirrussearch-too-busy-error"}}"#);
+    let srv = start_args(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../models/tests/fixtures/tiny_mixtral.gguf"
+        ),
+        256,
+        &["--wiki-tool", "--wiki-url", &wiki_url(&url)],
+    );
+    let body = json!({"query": "meru"});
+    let (st, body) = request(srv.addr.as_str(), "POST", "/v1/wiki", Some(&body));
+    assert_eq!(st, 502, "{body}");
+    assert_eq!(requests.try_iter().count(), 2, "tried once more");
+}
+
 /// A search reply and a Wikidata entity in one body, as the local server gives one for every request.
 #[cfg(feature = "search")]
 const WIKI_WITH_DATA: &str = r#"{"query":{"pages":[{"title":"Mlima Meru","index":1,"extract":"Mlima Meru ni mlima.","fullurl":"https://sw.wikipedia.org/wiki/Mlima_Meru","pageprops":{"wikibase_item":"Q309098"}}]},"entities":{"Q309098":{"claims":{"P2044":[{"rank":"normal","mainsnak":{"datatype":"quantity","datavalue":{"value":{"amount":"+4562.13","unit":"http://www.wikidata.org/entity/Q11573"}}}}]}}}}"#;

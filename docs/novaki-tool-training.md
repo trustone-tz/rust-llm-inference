@@ -286,3 +286,21 @@ rewordings, out of the training data. One question moves a row by 8 to 13 points
 as noise. Keep the coding prompts out too: `add`, `is_even`, `reverse_string`, `largest`, `factorial`, `count_vowels`,
 `is_palindrome`, `fizzbuzz`, `is_prime`, `word_count`, `jumla(orodha)`, `average` of an empty list, and
 `total_price`. The Swahili questions were drafted by Claude and still need a speaker's check.
+
+## Examples for messages that need no tool (2026-12-28)
+
+Replaying testers' saved chats on `novaki-p5r8`, 10 of the 18 replies that used a tool should not have:
+an email, a translation, "yes" or a word of small talk checked the date or worked out a sum. Eight more
+examples without a call were added to the chat page. Decisions only, temperature 0, on UAT, with Wikipedia offered:
+
+| Right decision | Before | After |
+|---|---:|---:|
+| Testers' messages, no tool needed | 40/52 | 50/52 |
+| New questions, no tool needed | 20/24 | 24/24 |
+| This script's questions, no tool needed | 29/36 | 31/36 |
+| This script's questions, a tool needed | 62/68 | 62/68 |
+| New questions, a tool needed | 15/17 | 15/17 |
+| Testers' messages, a tool needed | 6/6 | 5/6 |
+
+The examples were chosen after seeing the testers' messages, so the new questions are the fair test. A longer
+instruction, and more date and sum examples beside these eight, gained nothing over them.

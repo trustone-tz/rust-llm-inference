@@ -173,11 +173,17 @@ impl Wiki {
             ("inprop", "url"),
             ("redirects", "1"),
         ];
-        let body = self.get(&url, &params).or_else(|first| {
-            self.get(&url, &params)
-                .map_err(|second| format!("{first}, then {second}"))
-        })?;
-        let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let search = || {
+            let v: Value =
+                serde_json::from_str(&self.get(&url, &params)?).map_err(|e| e.to_string())?;
+            // Such as a search that is too busy, sent with status 200.
+            match v["error"]["code"].as_str() {
+                Some(code) => Err(code.to_string()),
+                None => Ok(v),
+            }
+        };
+        let v = search()
+            .or_else(|first| search().map_err(|second| format!("{first}, then {second}")))?;
         Ok(parse(&v, lang, self.chars))
     }
 

@@ -489,33 +489,41 @@
     {"user": "Habari yako?"},
     {"user": "Tell me about lions."},
     {"user": "What is 12 times 4?", "tool": "calculator", "arguments": {"expression": "12 * 4"}},
+    {"user": "Write an email to my teacher: I will be late on Tuesday."},
     {"user": "Mambo vipi?"},
     {"user": "What is the date?", "tool": "get_date", "arguments": {}},
     {"user": "How many centimetres are in a metre?"},
+    {"user": "How was your night?"},
     {"user": "Eleza kazi ya mwalimu."},
     {"user": "Nina machungwa 20, nimekula 6. Yamebaki mangapi?", "tool": "calculator", "arguments": {"expression": "20 - 6"}},
     {"user": "Taja wanyama wawili."},
+    {"user": "Translate into Swahili: The shop opens at eight."},
     {"user": "Will it rain in Kampala?", "tool": "get_weather", "arguments": {"city": "Kampala"}},
     {"user": "What is new in Uganda?", "tool": "search_news", "arguments": {"query": "Uganda"}},
     {"user": "Who was Kwame Nkrumah?", "tool": "search_wikipedia", "arguments": {"query": "Kwame Nkrumah"}},
     {"user": "Write a thank-you note to a neighbour."},
+    {"user": "Yes please."},
     {"user": "Asilimia 5 ya 4000 ni ngapi?", "tool": "calculator", "arguments": {"expression": "4000 * 5 / 100"}},
     {"user": "Dunia ina mabara mangapi?"},
     {"user": "Leo tarehe ngapi?", "tool": "get_date", "arguments": {}},
     {"user": "Write a line to greet a friend."},
+    {"user": "Okay, that is nice."},
     {"user": "What is 10% of 700?", "tool": "calculator", "arguments": {"expression": "700 * 10 / 100"}},
     {"user": "Name five countries in Africa."},
     {"user": "When did the Maji Maji rebellion start?", "tool": "search_wikipedia", "arguments": {"query": "Maji Maji rebellion"}},
     {"user": "How many people live in Kigoma?", "tool": "search_wikipedia", "arguments": {"query": "Kigoma"}},
+    {"user": "Andika ujumbe kwa bosi: sitakuja kazini Jumatano."},
     {"user": "Habari mpya za Rwanda ni zipi?", "tool": "search_news", "arguments": {"query": "Rwanda"}},
     {"user": "Nieleze kuhusu simba."},
     {"user": "Mlima Kilimanjaro una urefu gani?", "tool": "search_wikipedia", "arguments": {"query": "Mlima Kilimanjaro"}},
     {"user": "Hali ya hewa ya Mombasa ikoje?", "tool": "get_weather", "arguments": {"city": "Mombasa"}},
     {"user": "Toa 300 kutoka 900.", "tool": "calculator", "arguments": {"expression": "900 - 300"}},
+    {"user": "Tafsiri kwa Kiingereza: Tutaonana kesho asubuhi."},
     {"user": "Mwaka una miezi mingapi?"},
     {"user": "Vita vya Maji Maji vilianza lini?", "tool": "search_wikipedia", "arguments": {"query": "Vita vya Maji Maji"}},
     {"user": "Iringa ina watu wangapi?", "tool": "search_wikipedia", "arguments": {"query": "Iringa"}},
     {"user": "How is the weather now?", "tool": "get_weather", "arguments": {}},
+    {"user": "Nipe mpango mzuri wa siku."},
     {"user": "What is a thunderstorm?"},
     {"user": "When was the University of Dar es Salaam founded?", "tool": "search_wikipedia", "arguments": {"query": "University of Dar es Salaam"}},
     {"user": "Je, kuna baridi leo?", "tool": "get_weather", "arguments": {}},
@@ -1289,6 +1297,12 @@ function corrected(call) {
     city = townNamed(JSON.parse(call.function.arguments).city);
   } catch { /* Not JSON: the usual town. */ }
   return { ...call, function: { name: "get_weather", arguments: JSON.stringify({ city }) } };
+}
+
+// Whether `call` is among the calls already made in this reply (`called`, as messages).
+function alreadyMade(call, called) {
+  const same = ({ function: f }) => f.name === call.function.name && f.arguments === call.function.arguments;
+  return called.some((m) => m.tool_calls?.some(same));
 }
 
 // The weather as a sentence in English and one in Swahili, for the model to answer from. `code` is the
@@ -2117,6 +2131,13 @@ async function generate(fit = true) {
       });
       if (!done) throw new Error("The connection ended before the reply finished.");
       if (run !== runId || !calls.length) break;
+      // Novaki can answer and then make the call it has just had the result of: the answer stands, or is
+      // asked for without calls if there is none yet.
+      if (calls.every((c) => alreadyMade(corrected(c), called))) {
+        if (turn.text.trim() || round >= MAX_TOOL_ROUNDS) break;
+        round = MAX_TOOL_ROUNDS - 1;
+        continue;
+      }
       await runCalls(calls, turn.text.slice(before));
       if (run !== runId) return;
     }
