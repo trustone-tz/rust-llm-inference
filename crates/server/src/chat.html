@@ -604,7 +604,7 @@ const brand = (() => {
 })();
 if (Array.isArray(brand.tasks)) {
   const note = el("p", "tasks-note", "Tasks to try. Rate each reply, and tell us what went wrong.");
-  $("starters").replaceChildren(note, ...brand.tasks.map((t) => {
+  $("starters").replaceChildren(...(brand.tasks.length ? [note] : []), ...brand.tasks.map((t) => {
     const b = el("button");
     b.type = "button";
     b.dataset.prompt = t.prompt;

@@ -205,7 +205,7 @@ const CHAT_PAGE: &str = include_str!("chat.html");
 /// The chat page under its own name, or under the brand in `dir`: `name.txt`, `logo.svg` and
 /// `icon.svg`, and optionally `preview.txt` (a notice that makes the page a preview, which also
 /// asks for a short survey) and `tasks.json` (`[{"title", "prompt"}]`, tasks for testers in place
-/// of the starters). The operator's files are trusted: the logo is inlined as markup. The notice
+/// of the starters; `[]` for no suggestions at all). The operator's files are trusted: the logo is inlined as markup. The notice
 /// and tasks reach the page as JSON and are shown as text.
 pub fn chat_page(dir: Option<&str>) -> Result<String, String> {
     let Some(dir) = dir else {
@@ -244,13 +244,13 @@ pub fn chat_page(dir: Option<&str>) -> Result<String, String> {
     if let Some(text) = optional("tasks.json")? {
         let tasks: Value = serde_json::from_str(&text).map_err(|e| format!("tasks.json: {e}"))?;
         let valid = tasks.as_array().is_some_and(|a| {
-            (1..=MAX_TASKS).contains(&a.len())
+            a.len() <= MAX_TASKS
                 && a.iter()
                     .all(|t| t["title"].is_string() && t["prompt"].is_string())
         });
         if !valid {
             return Err(format!(
-                "tasks.json: 1 to {MAX_TASKS} tasks, each with a `title` and a `prompt`"
+                "tasks.json: at most {MAX_TASKS} tasks, each with a `title` and a `prompt`"
             ));
         }
         brand["tasks"] = tasks;

@@ -11,7 +11,7 @@ from pathlib import Path
 CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 PAGE = (Path(__file__).parent.parent / "crates/server/src/chat.html").read_text()
 PAGE = PAGE.replace("https://accounts.google.com/gsi/client", "gsi.js")
-for key, value in {"NAME": "Novaki", "LOGO": "", "ICON": "", "BRAND": '{"preview": "Early."}'}.items():
+for key, value in {"NAME": "Novaki", "LOGO": "", "ICON": "", "BRAND": '{"preview": "Early.", "tasks": []}'}.items():
     PAGE = PAGE.replace(f"@@{key}@@", value)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -105,7 +105,7 @@ GSI = """window.google = { accounts: { id: { initialize(o) { window.signIn = asy
 SIGN_IN_CASES = {
     "signed out, then in": """
         eq(seen(), ["login"]); eq($("login-button").textContent, "Google"); eq($("preview-dialog").open, false);
-        await signIn(); eq(seen(), ["composer"]); eq($("preview-dialog").open, true); eq($("input").disabled, false);""",
+        await signIn(); eq(seen(), ["composer"]); eq($("starters").textContent, ""); eq($("preview-dialog").open, true); eq($("input").disabled, false);""",
     "notice read before signing in": """
         $("login-about").click(); eq($("preview-dialog").open, true); $("preview-dialog").close(); await settled();
         await signIn(); eq($("preview-dialog").open, false);""",

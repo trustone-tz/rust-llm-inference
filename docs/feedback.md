@@ -31,7 +31,7 @@ Two more record who comes:
   which anyone can call: treat them as approximate.
 
 A brand folder (`RLI_CHAT_BRAND`) with a `preview.txt` turns on the preview notice and the survey,
-which asks once per browser after 10 replies. A `tasks.json` there (`[{"title", "prompt"}]`, at
+which asks once per browser after 10 replies. A `tasks.json` there (`[{"title", "prompt"}]`, `[]` for no suggestions, at
 most 12) replaces the starters with tasks for testers.
 
 ## Queries

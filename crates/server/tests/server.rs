@@ -348,6 +348,25 @@ fn chat_page_takes_a_preview_notice_and_tasks_as_text() {
 }
 
 #[test]
+fn chat_page_takes_an_empty_task_list() {
+    let dir = std::env::temp_dir().join(format!("rli-brand-no-tasks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, text) in [
+        ("name.txt", "N"),
+        ("logo.svg", "<svg/>"),
+        ("icon.svg", "<svg/>"),
+        ("tasks.json", "[]"),
+    ] {
+        std::fs::write(dir.join(file), text).unwrap();
+    }
+    let srv = start_env(&[("RLI_CHAT_BRAND", dir.to_str().unwrap())]);
+    let (st, body) = request(&srv.addr, "GET", "/", None);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(st, 200);
+    assert!(body.contains(r#"{"tasks":[]}"#));
+}
+
+#[test]
 fn root_rejects_other_methods() {
     let srv = start();
     let (st, _) = request(&srv.addr, "POST", "/", None);
