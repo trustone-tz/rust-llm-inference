@@ -77,6 +77,29 @@
   .logo { font-size: 17px; font-weight: 700; line-height: 24px; }
   .logo svg { display: block; width: auto; height: 24px; }
 
+  /* The sign-in screen, in place of the whole page. .starting hides the page until it is known whether to show it. */
+  .starting > *, .signed-out > :not(#login, dialog) { visibility: hidden; }
+  #login { position: fixed; inset: 0; z-index: 3; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    background: var(--bg); overflow-y: auto; }
+  #login-form { display: flex; flex-direction: column; justify-content: center; gap: 12px; width: min(400px, 100%); margin: 0 auto;
+    padding: 32px 24px; }
+  #login .logo svg { height: 46px; }
+  #login h2 { margin: 28px 0 0; font-size: 28px; line-height: 1.2; font-weight: 600; letter-spacing: -.01em; }
+  #login p { margin: 0; color: var(--muted); }
+  #login .google { min-height: 44px; margin: 12px 0; }
+  #login small { color: var(--muted); font-size: 13px; }
+  #login .error { color: var(--error); }
+  #login-about { align-self: flex-start; padding: 0; border: 0; background: none; color: var(--accent); font-size: 13px;
+    min-height: var(--target); text-decoration: underline; text-underline-offset: 3px; }
+  #login-art { position: relative; overflow: hidden; background: #141836; }
+  #login-art svg { position: absolute; width: 150%; aspect-ratio: 1; top: 50%; left: 14%; transform: translateY(-50%); fill: #e9a23b; }
+  @media (max-width: 760px) {
+    #login { grid-template-columns: minmax(0, 1fr); grid-template-rows: 30dvh 1fr; }
+    #login-art { order: -1; }
+    #login-art svg { width: 110%; top: 12%; left: 30%; transform: none; }
+    #login-form { justify-content: flex-start; }
+  }
+
   /* Header */
   header { padding: 8px; }
   #signin-card { display: flex; flex-direction: column; align-items: center; gap: 12px; max-width: var(--column);
@@ -84,7 +107,7 @@
     background: var(--surface); text-align: center; }
   #signin-card[hidden] { display: none; }
   /* Google's button is a light-only frame; on a page in another scheme it gets a white backdrop. */
-  #signin-button { color-scheme: light; }
+  .google { color-scheme: light; }
   #signin-card p { margin: 0; }
   .bar .logo { margin-left: 4px; }
   .bar { display: flex; align-items: center; gap: 6px; min-height: var(--target); }
@@ -281,7 +304,7 @@
   @media (min-width: 860px) and (max-width: 1179px) { body:not(.side-hidden) #experts { left: 264px; } }
 </style>
 </head>
-<body>
+<body class="starting">
 <svg hidden aria-hidden="true">
   <symbol id="star" viewBox="513 -66 58 58"><path d="M542 -66Q546.64 -41.64 571 -37Q546.64 -32.36 542 -8Q537.36 -32.36 513 -37Q537.36 -41.64 542 -66Z"/></symbol>
   <symbol id="i-menu" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M9 5v14"/></symbol>
@@ -306,6 +329,19 @@
 </svg>
 
 <h1 class="visually-hidden">@@NAME@@</h1>
+
+<section id="login" aria-labelledby="login-title" hidden>
+  <div id="login-form">
+    <span class="logo" aria-hidden="true">@@LOGO@@</span>
+    <h2 id="login-title">Sign in to start chatting</h2>
+    <p>Any Google account works.</p>
+    <div id="login-button" class="google"></div>
+    <p id="login-error" class="error" role="alert" hidden>Google sign-in didn't load. Check your connection or ad blocker, then reload the page.</p>
+    <small id="login-saved" hidden>Your chats are saved with your Google account, including your email address.</small>
+    <button id="login-about" type="button" hidden>About this preview</button>
+  </div>
+  <div id="login-art" aria-hidden="true"><svg><use href="#star"/></svg></div>
+</section>
 
 <aside id="sidebar" aria-label="Chats">
   <div class="side-head">
@@ -354,8 +390,8 @@
     <button id="reconnect" type="button">Try again</button>
   </div>
   <div id="signin-card" hidden>
-    <p><strong>Sign in with Google to start chatting.</strong> Any Google account works.</p>
-    <div id="signin-button"></div>
+    <p><strong>Your sign-in has expired.</strong> Sign in again to go on. This chat is still here.</p>
+    <div id="signin-button" class="google"></div>
   </div>
   <form id="survey" class="form" aria-labelledby="survey-title" hidden>
     <div class="card-head">
@@ -2554,16 +2590,22 @@ function countEvent(event) {
   }).catch(() => { /* a lost count is no loss */ });
 }
 
-// Until the visitor signs in, the card says so and nothing can be sent.
+// Until the visitor signs in, nothing can be sent. The sign-in screen takes the page's place, but a
+// sign-in that runs out during a chat, or with a message half written, only puts a card below it.
 function setSignInNeeded(on) {
   if (on && !signInCounted) {
     signInCounted = true;
     countEvent("signin_shown");
   }
   signInNeeded = on;
-  $("signin-card").hidden = !on;
+  const midChat = turns.length > 0 || input.value.trim() !== "" || attached.length > 0;
+  $("signin-card").hidden = !on || !midChat;
+  $("login").hidden = !on || midChat;
+  document.body.classList.toggle("signed-out", on && !midChat);
+  if (!on) showPreview();
   input.disabled = on;
-  input.placeholder = on ? "Sign in to start chatting" : `Message ${document.title}`;
+  if (on) input.placeholder = "Sign in to go on";
+  else renderAttached();
   updateStarters();
   updateAction();
   if (!on) input.focus();
@@ -2606,6 +2648,9 @@ function tokenEmail(jwt) {
 function signOut() {
   window.google?.accounts.id.disableAutoSelect();
   newChat();
+  input.value = "";
+  attached = [];
+  renderAttached();
   if (serverHistory) {
     chats.clear();
     renderHistory();
@@ -2618,6 +2663,7 @@ function signOut() {
 
 function setUpGoogle(clientId) {
   googleSignIn = true;
+  $("login-saved").hidden = !serverHistory;
   const saved = localStorage.getItem(TOKEN_KEY);
   // A minute's margin, as the server allows for clock skew the other way.
   setIdToken(saved && secondsLeft(saved) > 60 ? saved : null);
@@ -2625,6 +2671,7 @@ function setUpGoogle(clientId) {
   const script = document.createElement("script");
   script.src = "https://accounts.google.com/gsi/client";
   script.async = true;
+  script.onerror = () => { $("login-error").hidden = false; };
   script.onload = () => {
     google.accounts.id.initialize({
       client_id: clientId,
@@ -2637,9 +2684,9 @@ function setUpGoogle(clientId) {
         if (serverHistory) serverCall("POST", "app/signin", {}).catch(() => {});
       },
     });
-    google.accounts.id.renderButton($("signin-button"), {
-      type: "standard", size: "large", text: "signin_with", shape: "pill",
-    });
+    for (const id of ["login-button", "signin-button"]) {
+      google.accounts.id.renderButton($(id), { type: "standard", size: "large", text: "continue_with", shape: "pill", width: 300 });
+    }
     if (!idToken) google.accounts.id.prompt();
   };
   document.head.append(script);
@@ -2775,8 +2822,10 @@ function setUpPreview() {
   text.replaceChildren(...brand.preview.split(/\n\s*\n/).map((para) => el("p", "", para.trim())));
   const badge = $("preview-badge");
   badge.hidden = false;
-  badge.addEventListener("click", () => $("preview-dialog").showModal());
+  $("login-about").hidden = false;
+  for (const b of [badge, $("login-about")]) b.addEventListener("click", () => $("preview-dialog").showModal());
   $("preview-dialog").addEventListener("close", () => {
+    previewDue = false;
     try {
       localStorage.setItem(PREVIEW_KEY, brand.preview);
     } catch { /* unavailable: shown again next time */ }
@@ -2785,7 +2834,15 @@ function setUpPreview() {
   try {
     seen = localStorage.getItem(PREVIEW_KEY);
   } catch { /* unavailable: show it */ }
-  if (seen !== brand.preview) $("preview-dialog").showModal();
+  previewDue = seen !== brand.preview;
+}
+
+// Not over the sign-in screen, which links to it.
+let previewDue = false;
+function showPreview() {
+  if (!previewDue || $("preview-dialog").open) return;
+  previewDue = false;
+  $("preview-dialog").showModal();
 }
 
 $("composer").addEventListener("submit", (e) => {
@@ -2929,7 +2986,11 @@ fetch("auth/config")
   })
   // Unreachable config only means no sign-in button or server chats; the API key path still works.
   .catch(loadLocalChats)
-  .finally(connect);
+  .finally(() => {
+    document.body.classList.remove("starting");
+    if (!signInNeeded) showPreview();
+    connect();
+  });
 input.focus();
 </script>
 </body>

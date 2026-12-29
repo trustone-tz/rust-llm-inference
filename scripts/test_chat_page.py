@@ -1,6 +1,6 @@
-"""Files attached in the chat page, in headless Chrome against a stand-in server.
+"""The chat page's attached files and sign-in, in headless Chrome against a stand-in server.
 
-usage: python3 scripts/test_chat_files.py [--shot out.png]   (Python 3.10 or newer)
+usage: python3 scripts/test_chat_page.py [--shot out.png]   (Python 3.10 or newer)
 CHROME is the browser to run, if not the usual one on a Mac.
 """
 import base64, io, json, os, subprocess, sys, tempfile, threading, zipfile
@@ -10,7 +10,8 @@ from pathlib import Path
 
 CHROME = os.environ.get("CHROME", "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
 PAGE = (Path(__file__).parent.parent / "crates/server/src/chat.html").read_text()
-for key, value in {"NAME": "Novaki", "LOGO": "", "ICON": "", "BRAND": "{}"}.items():
+PAGE = PAGE.replace("https://accounts.google.com/gsi/client", "gsi.js")
+for key, value in {"NAME": "Novaki", "LOGO": "", "ICON": "", "BRAND": '{"preview": "Early."}'}.items():
     PAGE = PAGE.replace(f"@@{key}@@", value)
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -97,6 +98,27 @@ CASES = {
         eq(document.querySelector(".turn.user .name").textContent, "<b>x</b>.txt"); eq(document.querySelector("#log img, .name b"), null);""",
 }
 
+# With Google sign-in; the page starts signed out.
+TOKEN = "x." + base64.urlsafe_b64encode(b'{"exp": 4102444800, "email": "a@b.c"}').decode().rstrip("=") + ".x"
+GSI = """window.google = { accounts: { id: { initialize(o) { window.signIn = async () => { o.callback({ credential: "%s" }); await new Promise((r) => setTimeout(r, 100)); }; },
+  renderButton(node) { node.textContent = "Google"; }, prompt() {}, disableAutoSelect() {} } } };""" % TOKEN
+SIGN_IN_CASES = {
+    "signed out, then in": """
+        eq(seen(), ["login"]); eq($("login-button").textContent, "Google"); eq($("preview-dialog").open, false);
+        await signIn(); eq(seen(), ["composer"]); eq($("preview-dialog").open, true); eq($("input").disabled, false);""",
+    "notice read before signing in": """
+        $("login-about").click(); eq($("preview-dialog").open, true); $("preview-dialog").close(); await settled();
+        await signIn(); eq($("preview-dialog").open, false);""",
+    "sign-in runs out during a chat": """
+        await signIn(); $("preview-dialog").close(); addUserTurn("Habari"); $("input").value = "half"; signInAgain();
+        eq(seen(), ["signin-card", "composer"]); eq($("input").value, "half"); eq(turns.length, 1); eq($("action").disabled, true);
+        await signIn(); eq(seen(), ["composer"]); eq($("input").value, "half");""",
+    "signing out leaves nothing": """
+        await signIn(); $("preview-dialog").close(); await pick("note.txt"); $("input").value = "private"; signOut(); await settled();
+        eq(seen(), ["login"]); eq([$("input").value, attached.length, turns.length], ["", 0, 0]); eq(localStorage.getItem("rli-google-id-token"), null);""",
+}
+BLOCKED_CASES = {"Google's script blocked": """await settled(); eq(seen(), ["login"]); eq($("login-error").hidden, false);"""}
+
 DRIVER = """<script>(async () => {
   const requests = [], files = FILES;
   const real = window.fetch;
@@ -111,13 +133,14 @@ DRIVER = """<script>(async () => {
   const chips = () => [...$("attached").children].map((c) => c.textContent);
   const ask = async (text) => { input.value = text; input.dispatchEvent(new Event("input")); const n = turns.length; $("composer").requestSubmit(); await until(() => !controller && turns.length === n + 2); };
   const sent = (n) => requests[n].messages.at(-1).content;
+  const seen = () => ["login", "signin-card", "composer"].filter((id) => !$(id).hidden && getComputedStyle($(id)).visibility === "visible");
   let result = "ok";
-  try { await until(() => ready); CASE } catch (e) { result = String(e.stack ?? e).slice(0, 400); }
+  try { await until(() => ready && (!signInNeeded || window.google || !$("login-error").hidden)); CASE } catch (e) { result = String(e.stack ?? e).slice(0, 400); }
   await real("result", { method: "POST", body: result });
 })();</script>"""
 
 
-def run(case, shot=None):
+def run(case, shot=None, google=False, blocked=False):
     encoded = {n: [t, base64.b64encode(b).decode()] for n, (t, b) in FILES.items()}
     page = PAGE.replace("</body>", DRIVER.replace("FILES", json.dumps(encoded), 1).replace("CASE", case, 1) + "</body>").encode()
     done, result = threading.Event(), []
@@ -137,10 +160,16 @@ def run(case, shot=None):
         def do_GET(self):
             if self.path == "/":
                 self.reply(page, "text/html; charset=utf-8")
+            elif self.path == "/gsi.js" and not blocked:
+                self.reply(GSI.encode(), "text/javascript")
+            elif self.path == "/gsi.js" or (google and "models" in self.path and TOKEN not in self.headers.get("Authorization", "")):
+                self.send_response(404 if "gsi" in self.path else 401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
             elif "models" in self.path:
                 self.reply({"data": [{"id": "novaki", "max_model_len": 4096, "tools": True, "tool_examples": True}]})
             else:
-                self.reply({"google_client_id": None, "api_key": False, "history": False, "wiki": True})
+                self.reply({"google_client_id": "id" if google else None, "api_key": False, "history": False, "wiki": True})
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
@@ -179,7 +208,10 @@ if __name__ == "__main__":
         run("""await pick("note.txt"); await ask("Kikao ni lini?"); await pick("long.txt", "letter.docx", "photo.png");""", sys.argv[2])
         sys.exit()
     with ThreadPoolExecutor(3) as pool:
-        results = dict(zip(CASES, pool.map(run, CASES.values())))
+        jobs = {name: pool.submit(run, case) for name, case in CASES.items()}
+        jobs |= {name: pool.submit(run, case, google=True) for name, case in SIGN_IN_CASES.items()}
+        jobs |= {name: pool.submit(run, case, google=True, blocked=True) for name, case in BLOCKED_CASES.items()}
+        results = {name: job.result() for name, job in jobs.items()}
     for name, result in results.items():
         print(f"{'ok  ' if result == 'ok' else 'FAIL'} {name}{'' if result == 'ok' else ': ' + result}")
     sys.exit(any(r != "ok" for r in results.values()))
