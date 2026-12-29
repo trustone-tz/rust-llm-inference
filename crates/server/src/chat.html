@@ -83,20 +83,21 @@
     background: var(--bg); overflow-y: auto; }
   #login-form { display: flex; flex-direction: column; justify-content: center; gap: 12px; width: min(400px, 100%); margin: 0 auto;
     padding: 32px 24px; }
-  #login .logo svg { height: 46px; }
-  #login h2 { margin: 28px 0 0; font-size: 28px; line-height: 1.2; font-weight: 600; letter-spacing: -.01em; }
+  #login h2 { margin: 0; font-size: 28px; line-height: 1.2; font-weight: 600; letter-spacing: -.01em; }
   #login p { margin: 0; color: var(--muted); }
   #login .google { min-height: 44px; margin: 12px 0; }
   #login small { color: var(--muted); font-size: 13px; }
   #login .error { color: var(--error); }
   #login-about { align-self: flex-start; padding: 0; border: 0; background: none; color: var(--accent); font-size: 13px;
     min-height: var(--target); text-decoration: underline; text-underline-offset: 3px; }
-  #login-art { position: relative; overflow: hidden; background: #141836; }
-  #login-art svg { position: absolute; width: 150%; aspect-ratio: 1; top: 50%; left: 14%; transform: translateY(-50%); fill: #e9a23b; }
+  /* Navy in both themes, so the logo takes its dark-theme colors. */
+  #login-art { display: grid; place-items: center; padding: 32px; background: #141836; color: #f5f1e8;
+    --ink: #f5f1e8; --gold: #f2b544; }
+  #login-art .logo { font-size: 56px; line-height: 1.2; width: min(380px, 80%); text-align: center; }
+  #login-art .logo svg { width: 100%; height: auto; }
   @media (max-width: 760px) {
     #login { grid-template-columns: minmax(0, 1fr); grid-template-rows: 30dvh 1fr; }
-    #login-art { order: -1; }
-    #login-art svg { width: 110%; top: 12%; left: 30%; transform: none; }
+    #login-art .logo { width: min(220px, 60%); }
     #login-form { justify-content: flex-start; }
   }
 
@@ -331,8 +332,8 @@
 <h1 class="visually-hidden">@@NAME@@</h1>
 
 <section id="login" aria-labelledby="login-title" hidden>
+  <div id="login-art" aria-hidden="true"><span class="logo">@@LOGO@@</span></div>
   <div id="login-form">
-    <span class="logo" aria-hidden="true">@@LOGO@@</span>
     <h2 id="login-title">Sign in to start chatting</h2>
     <p>Any Google account works.</p>
     <div id="login-button" class="google"></div>
@@ -340,7 +341,6 @@
     <small id="login-saved" hidden>Your chats are saved with your Google account, including your email address.</small>
     <button id="login-about" type="button" hidden>About this preview</button>
   </div>
-  <div id="login-art" aria-hidden="true"><svg><use href="#star"/></svg></div>
 </section>
 
 <aside id="sidebar" aria-label="Chats">
