@@ -49,6 +49,7 @@ FILES = {
 # Each runs in its own page; `requests` holds the chat requests the page made.
 CASES = {
     "text file and its question": """
+        $("tools").checked = true;
         await pick("note.txt"); eq(chips(), ["note.txt"]); eq($("input").placeholder, "Ask about the file");
         eq($("action").disabled, true);
         await ask("Lini?");
@@ -60,6 +61,12 @@ CASES = {
         await ask("Asante"); // The file goes along with the next question, still without tools.
         eq(requests.length, 2); eq(requests[1].messages[0].content.includes("Ijumaa"), true); eq(sent(1), "Asante");
         newChat(); await ask("Mambo"); eq(requests.length, 4); eq(requests[2].tools.length > 0, true);""",
+    "tools are off until chosen": """
+        const stored = (v) => { localStorage.setItem("rli-chat-settings", JSON.stringify(v)); loadSettings(); return $("tools").checked; };
+        eq($("tools").checked, false); await ask("Mambo"); eq(requests.length, 1); eq(requests[0].tools, undefined);
+        eq(stored({ tools: true }), false); eq(stored({ changed: 2, tools: false }), false);
+        $("tools").checked = true; saveSettings(); loadSettings(); eq($("tools").checked, true);
+        await ask("Leo ni lini?"); eq(requests.length, 3); eq(requests[1].tools.length > 0, true);""",
     "saved, reopened, edited": """
         await pick("note.txt"); await ask("Lini?");
         const id = chatId; newChat(); eq(turns.length, 0); await openChat(id);

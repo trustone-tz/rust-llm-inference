@@ -126,7 +126,7 @@ Workspace crates (dependencies flow downward only):
   chat page has a switch and shows them. Only counts and times are logged, never the query.
   `"experts": true` (admins only, `App::is_admin`) streams which experts each token of the reply ran
   (`GenParams::trace`, `Model::set_trace`; CPU layers only), which the chat page draws: `docs/expert-map.md`.
-  The chat page can offer the model tools (`toolList`, `runTool` in `chat.html`; on by default, only where
+  The chat page can offer the model tools (`toolList`, `runTool` in `chat.html`; off by default since 2026-12-29, only where
   `/v1/models` says `tools`): it runs the calls itself and sends the results back, news through `/v1/news`
   (a reply after a call is capped at 320 tokens, `MAX_AFTER_TOOL`, or 640 after news, of which Novaki gets the first 4 headlines; `--news-tool` has news for these calls only, where `--search` also searches before every reply), the weather through `/v1/weather` with `--weather-tool` (`weather.rs`, Open-Meteo, whose free API is for non-commercial use).
   Files attached to a message (button, paste, drop; text and `.docx`) are read in the browser and kept in the turn's `files`, apart from its `text`;

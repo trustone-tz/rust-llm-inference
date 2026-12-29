@@ -672,7 +672,7 @@ function noticeButton(label, onClick) {
 
 // Settings: this viewer's preferences, so a blocked or empty store just means the defaults.
 const DEFAULTS = { theme: "system", system: "", temperature: "0.3", "top-p": "0.9", "max-tokens": "2048", seed: "", stop: "", "api-key": "" };
-const FLAGS = { "raw-output": false, details: false, search: true, tools: true };
+const FLAGS = { "raw-output": false, details: false, search: true, tools: false };
 const STORE_KEY = "rli-chat-settings";
 
 function loadSettings() {
@@ -683,7 +683,7 @@ function loadSettings() {
   // Before 2026-12-26 every setting was saved whenever one changed, so 0.7, the default then, is
   // seldom a choice.
   if (!saved.changed && saved.temperature === "0.7") delete saved.temperature;
-  // Every switch was too, until tools were on by default (`changed` is 2 since).
+  // Every switch was too, until `changed` became 2: tools saved as on since then were chosen.
   if (saved.changed !== 2) delete saved.tools;
   for (const [id, value] of Object.entries(DEFAULTS)) $(id).value = saved[id] ?? value;
   // "raw" is what the raw-output switch was saved as when it sat in the header.
