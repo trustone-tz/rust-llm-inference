@@ -122,7 +122,9 @@
   .turn.user { align-items: flex-end; }
   .body { overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
   .turn.user .body, .raw { white-space: pre-wrap; }
-  .turn.user .body { background: var(--bubble); padding: 8px 14px; border-radius: 16px; max-width: 85%; }
+  .said { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; min-width: 0; max-width: 85%; }
+  .said .files { justify-content: flex-end; max-width: 100%; }
+  .turn.user .body { background: var(--bubble); padding: 8px 14px; border-radius: 16px; }
   .body > :first-child { margin-top: 0; }
   .body > :last-child { margin-bottom: 0; }
   .body p { margin: 0 0 10px; white-space: pre-wrap; }
@@ -182,7 +184,16 @@
   /* Composer */
   #composer-wrap { padding: 8px 16px calc(8px + env(safe-area-inset-bottom)); }
   #composer { display: flex; align-items: flex-end; gap: 6px; max-width: var(--column); margin: 0 auto;
-    background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 6px 6px 6px 14px; }
+    background: var(--surface); border: 1px solid var(--line); border-radius: 18px; padding: 6px; }
+  .dropping #composer { border: 1px dashed var(--accent); }
+  .files { display: flex; flex-wrap: wrap; gap: 6px; }
+  .files[hidden] { display: none; }
+  #attached, #attach-note { max-width: var(--column); margin: 0 auto 6px; }
+  .file { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; min-height: var(--target); padding: 0 12px;
+    border: 1px solid var(--line); border-radius: 10px; font-size: 13px; }
+  .file .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file small { flex: none; color: var(--muted); }
+  .file:has(.tool) { padding-right: 0; }
   #composer:focus-within { border-color: var(--accent); }
   #input { flex: 1; min-width: 0; max-height: 40dvh; resize: none; overflow-y: auto; background: none;
     border: 0; outline: 0; padding: 6px 0; }
@@ -277,6 +288,7 @@
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path d="m20 11-8.5 8.5a5 5 0 0 1-7-7L13 4a3.3 3.3 0 0 1 4.7 4.7l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4l7.7-7.7"/></symbol>
   <symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
   <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
@@ -357,7 +369,11 @@
     </label>
     <div class="actions"><button class="btn primary" type="submit">Send</button><span id="survey-status" class="form-status" role="status"></span></div>
   </form>
+  <div id="attached" class="files" hidden></div>
+  <p id="attach-note" class="notice" role="alert" hidden></p>
   <form id="composer">
+    <button id="attach" class="tool" type="button" aria-label="Attach a file" title="Attach a text or Word file"><svg class="icon" aria-hidden="true"><use href="#i-clip"/></svg></button>
+    <input id="attach-input" type="file" multiple hidden>
     <textarea id="input" rows="1" aria-label="Message" placeholder="Message @@NAME@@"></textarea>
     <button id="action" type="submit" aria-label="Send" title="Send" disabled><svg class="icon" aria-hidden="true"><use id="action-icon" href="#i-send"/></svg></button>
   </form>
@@ -1127,16 +1143,181 @@ function updateEmpty() {
   $("export").hidden = !turns.length;
 }
 
-function addUserTurn(text) {
+function addUserTurn(text, files) {
   const turn = { role: "user", text, node: el("div", "turn user") };
+  if (files?.length) {
+    turn.files = files;
+  }
   turn.body = el("div", "body", text);
   turn.footer = el("div", "footer");
   turn.edit = toolButton("edit", "Edit and resend", () => editLast());
   turn.footer.append(copyButton(() => turn.text, "Copy message"), turn.edit);
-  turn.node.append(turn.body, turn.footer);
+  const said = el("div", "said");
+  if (turn.files) {
+    const row = el("div", "files");
+    row.append(...files.map(fileChip));
+    said.append(row);
+  }
+  said.append(turn.body);
+  turn.node.append(said, turn.footer);
   log.append(turn.node);
   turns.push(turn);
   updateEmpty();
+}
+
+// Attached files: their text is taken out here, in the browser, and goes to the model before the
+// question. A turn keeps it (`files`) apart from what the user typed (`text`).
+const MAX_FILE_BYTES = 20 << 20;
+const MAX_TEXT_BYTES = 4 << 20; // Of a file's text, far more than any context takes.
+let attached = []; // { name, text, part }; part: the share of the file that fits, in percent, if not all.
+let reading = 0; // Files being read: the message waits for them.
+
+function sentText(turn) {
+  if (!turn.files) return turn.text;
+  return [...turn.files.map((f) => `${f.name}:\n"""\n${f.text}\n"""`), turn.text].join("\n\n");
+}
+
+// How much of `text` is about `limit` tokens: a word's letters go four to a token, but digits, signs
+// and other scripts may take one each.
+const tokensAt = (c) => (/[A-Za-z ]/.test(c) ? 0.25 : 1);
+function fitting(text, limit) {
+  let tokens = 0;
+  let i = 0;
+  while (i < text.length && (tokens += tokensAt(text[i])) <= limit) i += 1;
+  return i;
+}
+
+async function readUpTo(stream, limit) {
+  const parts = [];
+  let size = 0;
+  for (const reader = stream.getReader(); size < limit;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    size += value.length;
+    if (size >= limit) reader.cancel().catch(() => {});
+  }
+  return new Uint8Array(await new Blob(parts).arrayBuffer()).subarray(0, limit);
+}
+
+function plainText(bytes) {
+  const utf16 = bytes[0] === 0xff && bytes[1] === 0xfe ? "utf-16le" : bytes[0] === 0xfe && bytes[1] === 0xff ? "utf-16be" : null;
+  if (utf16) return new TextDecoder(utf16).decode(bytes);
+  if (bytes.some((b) => b < 32 && b !== 9 && b !== 10 && b !== 12 && b !== 13)) return null;
+  try {
+    // `stream`: the end may be cut within a character.
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: true });
+  } catch {
+    return new TextDecoder("windows-1252").decode(bytes);
+  }
+}
+
+// One file out of a zip archive, or null if it isn't there.
+async function unzip(bytes, wanted) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.length);
+  let end = bytes.length - 22;
+  while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end -= 1;
+  if (end < 0) return null;
+  let at = view.getUint32(end + 16, true);
+  for (let n = view.getUint16(end + 10, true); n > 0; n -= 1) {
+    const nameLength = view.getUint16(at + 28, true);
+    if (new TextDecoder().decode(bytes.subarray(at + 46, at + 46 + nameLength)) === wanted) {
+      const method = view.getUint16(at + 10, true);
+      const local = view.getUint32(at + 42, true);
+      const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+      const packed = bytes.subarray(start, start + view.getUint32(at + 20, true));
+      if (method === 0) return packed;
+      if (method !== 8) return null;
+      return readUpTo(new Blob([packed]).stream().pipeThrough(new DecompressionStream("deflate-raw")), MAX_FILE_BYTES);
+    }
+    at += 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
+  }
+  return null;
+}
+
+// A Word file's text: a line per paragraph and per table row.
+async function wordText(bytes) {
+  const xml = await unzip(bytes, "word/document.xml");
+  if (!xml) return null;
+  const doc = new DOMParser().parseFromString(new TextDecoder().decode(xml), "application/xml");
+  if (doc.querySelector("parsererror")) return null;
+  const read = (node) => {
+    switch (node.localName) {
+      case "t": return node.textContent;
+      case "tab": return node.parentNode.localName === "tabs" ? "" : "\t";
+      case "br": case "cr": return "\n";
+      case "Fallback": return ""; // A text box again, for old versions of Word.
+      case "tr": return `${[...node.children].filter((c) => c.localName === "tc").map((c) => read(c).trim().replace(/\s*\n\s*/g, " ")).join(" | ")}\n`;
+      case "p": return `${[...node.children].map(read).join("")}\n`;
+      default: return [...node.children].map(read).join("");
+    }
+  };
+  return read(doc.documentElement);
+}
+
+// The file's text; throws what to tell the user when it has none to give.
+async function fileText(file) {
+  if (file.type.startsWith("image/")) throw new Error(`${document.title} can't see pictures yet, so ${file.name} wasn't attached.`);
+  if (file.size > MAX_FILE_BYTES) throw new Error(`${file.name} is too large: the limit is ${MAX_FILE_BYTES >> 20} MB.`);
+  const start = new TextDecoder("latin1").decode(await file.slice(0, 5).arrayBuffer());
+  if (start === "%PDF-") throw new Error(`PDF files aren't supported yet. Copy the text out of ${file.name} and paste it here.`);
+  const unknown = `${file.name} isn't a text or Word (.docx) file, so it can't be read.`;
+  if (start === "{\\rtf") throw new Error(unknown);
+  const text = start.startsWith("PK\u0003\u0004")
+    ? await wordText(new Uint8Array(await file.arrayBuffer())).catch(() => null)
+    : plainText(new Uint8Array(await file.slice(0, MAX_TEXT_BYTES).arrayBuffer()));
+  if (text === null) throw new Error(unknown);
+  const tidy = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!tidy) throw new Error(`${file.name} has no text in it.`);
+  return tidy;
+}
+
+async function attach(files) {
+  const problems = [];
+  reading += 1;
+  updateAction();
+  for (const file of files) {
+    try {
+      const text = await fileText(file);
+      // The files of a message get half the context, so that the question, the reply and some of the chat fit.
+      const room = (maxCtx || 4096) / 2 - attached.reduce((n, f) => n + f.tokens, 0);
+      const length = fitting(text, room);
+      if (length < Math.min(text.length, 200)) throw new Error(`There is no room left for ${file.name} in this message.`);
+      const whole = length === text.length;
+      const share = Math.max(1, Math.floor((100 * length) / text.length));
+      attached.push({ name: file.name, text: text.slice(0, length), ...(whole ? {} : { part: share }), tokens: whole ? [...text].reduce((n, c) => n + tokensAt(c), 0) : room });
+    } catch (e) {
+      problems.push(e.message);
+    }
+  }
+  reading -= 1;
+  $("attach-note").textContent = problems.join(" ");
+  $("attach-note").hidden = !problems.length;
+  renderAttached();
+  updateAction();
+  input.focus();
+}
+
+function fileChip(file) {
+  const chip = el("span", "file");
+  chip.title = file.part ? `${file.name}: only the first ${file.part}% fits` : file.name;
+  chip.append(icon("clip"), el("span", "name", file.name));
+  if (file.part) chip.append(el("small", "", `first ${file.part}% only`));
+  return chip;
+}
+
+function renderAttached() {
+  $("attached").replaceChildren(...attached.map((file) => {
+    const chip = fileChip(file);
+    chip.append(toolButton("close", `Remove ${file.name}`, () => {
+      attached = attached.filter((f) => f !== file);
+      renderAttached();
+      input.focus();
+    }));
+    return chip;
+  }));
+  $("attached").hidden = !attached.length;
+  input.placeholder = attached.length ? "Ask about the file" : `Message ${document.title}`;
 }
 
 function newAssistantTurn() {
@@ -1462,7 +1643,7 @@ function renderRating(turn) {
 function ratingBody(turn, rating) {
   const index = turns.indexOf(turn);
   if (index < 0 || !chatId) return null;
-  const messages = turns.slice(0, index + 1).map((t) => ({ role: t.role, content: t.text }));
+  const messages = turns.slice(0, index + 1).map((t) => ({ role: t.role, content: sentText(t) }));
   const system = $("system").value;
   if (system.trim()) messages.unshift({ role: "system", content: system });
   return { chat_id: chatId, turn: index, rating, messages };
@@ -1678,7 +1859,7 @@ function saveConversation() {
   chats.set(chatId, {
     title: turns[0].text.trim().replace(/\s+/g, " ").slice(0, 80),
     updated: Date.now(),
-    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback, steps: t.steps, calls: t.calls })),
+    turns: turns.map((t) => ({ role: t.role, text: t.text, meta: t.meta, ctx: t.ctx, rating: t.rating, feedback: t.feedback, steps: t.steps, calls: t.calls, files: t.files })),
     session: { ...session },
     skip,
   });
@@ -1785,7 +1966,7 @@ function restore(data) {
   log.replaceChildren();
   for (const t of data.turns) {
     if (t.role === "user") {
-      addUserTurn(t.text);
+      addUserTurn(t.text, t.files);
       turns.at(-1).ctx = t.ctx;
       continue;
     }
@@ -1883,13 +2064,13 @@ function renderSkip() {
 function fitContext() {
   const known = turns.findLast((t) => t.ctx && !t.ctx.max);
   if (!maxCtx || !known) return;
-  const pending = turns.slice(turns.indexOf(known) + 1).reduce((n, t) => n + Math.ceil(t.text.length / 4), 0);
+  const pending = turns.slice(turns.indexOf(known) + 1).reduce((n, t) => n + Math.ceil(sentText(t).length / 4), 0);
   if (known.ctx.n + pending > maxCtx * 0.75 && skip + 2 <= turns.length - 1) setSkip(skip + 2);
 }
 
 function exportChat() {
   const lines = [`# ${document.title}: ${turns[0]?.text.trim().replace(/\s+/g, " ").slice(0, 80) ?? ""}`, ""];
-  for (const t of turns) lines.push(t.role === "user" ? "**You:**" : `**${document.title}:**`, "", t.text.trim(), "");
+  for (const t of turns) lines.push(t.role === "user" ? "**You:**" : `**${document.title}:**`, "", ...(t.files ?? []).map((f) => `Attached: ${f.name}\n`), t.text.trim(), "");
   const blob = new Blob([lines.join("\n")], { type: "text/markdown" });
   const link = el("a");
   link.href = URL.createObjectURL(blob);
@@ -1918,7 +2099,7 @@ function setBusy(busy, currentController = null) {
 }
 
 function updateAction() {
-  $("action").disabled = controller === null && (!ready || signInNeeded || !input.value.trim());
+  $("action").disabled = controller === null && (!ready || signInNeeded || reading > 0 || !input.value.trim());
 }
 
 // `called`: the calls made so far in this reply and their results, as messages. `tools`: those the
@@ -1930,13 +2111,14 @@ const MAX_AFTER_NEWS = 640;
 function sentTurns() {
   const sent = turns.slice(skip);
   if (!modelToolExamples) return sent;
-  const again = (t, i) => t?.role === "assistant" && sent.some((u, j) => j > i && u.role === t.role && u.text.trim() === t.text.trim());
+  // An exchange about a file stays: without it the file is gone.
+  const again = (t, i) => t?.role === "assistant" && !sent[i - 1]?.files && sent.some((u, j) => j > i && u.role === t.role && u.text.trim() === t.text.trim());
   return sent.filter((t, i) => !again(t, i) && !(t.role === "user" && again(sent[i + 1], i + 1)));
 }
 function requestBody(called, tools, round) {
   // After a call Novaki gets the question and the result alone: beside earlier replies it repeats those.
   const sent = called.length && modelToolExamples ? turns.slice(-1) : sentTurns();
-  const messages = sent.map((t) => ({ role: t.role, content: t.text }));
+  const messages = sent.map((t) => ({ role: t.role, content: sentText(t) }));
   const system = $("system").value;
   if (system.trim()) messages.unshift({ role: "system", content: system });
   messages.push(...called);
@@ -1947,7 +2129,8 @@ function requestBody(called, tools, round) {
     temperature: numberSetting("temperature"),
     top_p: numberSetting("top-p"),
   };
-  if (serverSearch && !$("search").checked) body.search = false;
+  // The server searches the news for the whole last message, which must not be a user's file.
+  if (serverSearch && (!$("search").checked || turns.at(-1)?.files)) body.search = false;
   if (tools) {
     body.tools = tools;
     if (round >= MAX_TOOL_ROUNDS) body.tool_choice = "none";
@@ -2027,7 +2210,7 @@ function recordStopped(turn, ms) {
   session.estimated = true;
   turn.meta = { out: turn.chunks, outRate: turn.chunks > 1 && ms ? speed(turn.chunks - 1, ms) : "", estimated: true, stopped: true };
   const before = turns.findLast((t) => t.ctx);
-  const asked = Math.ceil((turns.at(-1)?.text.length ?? 0) / 4);
+  const asked = Math.ceil((turns.length ? sentText(turns.at(-1)).length : 0) / 4);
   turn.ctx = { n: (before?.ctx.n ?? 0) + asked + turn.chunks, approx: true };
 }
 
@@ -2078,7 +2261,9 @@ async function generate(fit = true) {
     }
   };
   try {
-    let tools = toolsOn() ? toolList() : null;
+    // Novaki gets no tools while a file is part of what it is sent: asked for the budget in one, it
+    // made up a sum, and for the next meeting, it told today's date.
+    let tools = toolsOn() && !(modelToolExamples && turns.slice(skip).some((t) => t.files)) ? toolList() : null;
     if (tools && modelToolExamples) {
       const calls = await decideCalls(tools, measured, abort.signal);
       if (run !== runId) return;
@@ -2212,7 +2397,7 @@ async function generate(fit = true) {
   input.focus();
 }
 
-function send(text) {
+function send(text, files) {
   if (signInNeeded) return;
   // A failed exchange is replaced by the new message, so two user turns never run together.
   if (failed) {
@@ -2221,7 +2406,7 @@ function send(text) {
     last.node.remove();
   }
   $("history-undo").hidden = true;
-  addUserTurn(text);
+  addUserTurn(text, files);
   saveConversation();
   generate();
 }
@@ -2238,6 +2423,8 @@ function editLast() {
   const user = turns.pop();
   user.node.remove();
   input.value = user.text;
+  attached = user.files ?? [];
+  renderAttached();
   autoGrow();
   updateAction();
   refreshActions();
@@ -2298,11 +2485,14 @@ function submit() {
     return;
   }
   const text = input.value;
-  if (!ready || signInNeeded || !text.trim()) return;
+  if (!ready || signInNeeded || reading || !text.trim()) return;
+  const files = attached;
   input.value = "";
+  attached = [];
+  renderAttached();
   autoGrow();
   updateAction();
-  send(text);
+  send(text, files);
 }
 
 // The server: until it answers, nothing can be sent, and the page says why.
@@ -2612,6 +2802,35 @@ input.addEventListener("keydown", (e) => {
     // Enter never stops a reply: someone typing the next message shouldn't cancel this one.
     if (!controller) submit();
   }
+});
+$("attach").addEventListener("click", () => $("attach-input").click());
+$("attach-input").addEventListener("change", (e) => {
+  attach([...e.target.files]);
+  e.target.value = ""; // So that the same file can be chosen again.
+});
+input.addEventListener("paste", (e) => {
+  const files = [...e.clipboardData.files];
+  const text = e.clipboardData.getData("text/plain").trim();
+  // Word and Excel put a picture beside the text they copy, which is what the paste is for; a file
+  // manager puts the file's name.
+  if (!files.length || (text && files.every((f) => f.type.startsWith("image/") && f.name !== text))) return;
+  e.preventDefault();
+  attach(files);
+});
+const dragsFiles = (e) => e.dataTransfer?.types.includes("Files");
+addEventListener("dragover", (e) => {
+  if (!dragsFiles(e)) return;
+  e.preventDefault();
+  $("app").classList.add("dropping");
+});
+addEventListener("dragleave", (e) => {
+  if (!e.relatedTarget) $("app").classList.remove("dropping");
+});
+addEventListener("drop", (e) => {
+  if (!dragsFiles(e)) return;
+  e.preventDefault();
+  $("app").classList.remove("dropping");
+  attach([...e.dataTransfer.files]);
 });
 for (const b of starters) {
   b.addEventListener("click", () => send(b.dataset.prompt));

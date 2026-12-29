@@ -129,6 +129,8 @@ Workspace crates (dependencies flow downward only):
   The chat page can offer the model tools (`toolList`, `runTool` in `chat.html`; on by default, only where
   `/v1/models` says `tools`): it runs the calls itself and sends the results back, news through `/v1/news`
   (a reply after a call is capped at 320 tokens, `MAX_AFTER_TOOL`, or 640 after news, of which Novaki gets the first 4 headlines; `--news-tool` has news for these calls only, where `--search` also searches before every reply), the weather through `/v1/weather` with `--weather-tool` (`weather.rs`, Open-Meteo, whose free API is for non-commercial use).
+  Files attached to a message (button, paste, drop; text and `.docx`) are read in the browser and kept in the turn's `files`, apart from its `text`;
+  `sentText` puts them before the question, up to half the context, and Novaki gets no tools while one is in the chat. `scripts/test_chat_files.py` tests this in Chrome, by hand: CI doesn't.
   For Novaki it first asks whether a tool is needed, with examples the reply's own request leaves out (`decisionBody`). The
   server never answers in the model's place. `--tool-examples` (`tool_examples.rs`, Hybrid only) puts example calls before
   requests that offer `read` or `write`, for coding agents, as `scripts/novaki_opencode_proxy.py` does for a server without it. Scores: `scripts/novaki_tools_eval.py`, `docs/novaki-tool-training.md`.
