@@ -346,3 +346,16 @@ p5r10m is half round 9, half round 8 (weights merged). Same questions, page and 
 Most rows are within a question or two of each other, which is noise. The clear change is that p5r10m no longer gets stuck
 on one reply ("Jibu: Ndiyo" 8 times in one chat, now never). Swahili chat, emails and translations are as poor as before,
 and "Add salt to shopping.txt" still replaces the file's contents.
+
+### Older releases on the 80 facts (2026-12-29, their own servers on UAT, temperature 0, no tools)
+
+| | p4.2 | sw2 | p5 | p5r8 | p5r10m |
+|---|---:|---:|---:|---:|---:|
+| Facts in English | 36/40 | 33/40 | 34/40 | 26/40 | 29/40 |
+| Facts in Swahili | 0/40 | 16/40 | 16/40 | 17/40 | 19/40 |
+| Both | 36/80 | 49/80 | 50/80 | 43/80 | 48/80 |
+
+p4.2 knows the English facts best and no Swahili ones: it mostly repeats the question. English facts fell from p5 to the
+later rounds, and so did English chat: p4.2, sw2 and p5 begin a day-off email properly ("Dear [Boss's Name], ...") and
+answer "I feel sad today" kindly, where p5r8 writes a subject line alone and both p5r8 and p5r10m decline. p4.2 and sw2
+ran on servers of their time, so their tool use wasn't tested.
