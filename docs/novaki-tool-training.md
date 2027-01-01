@@ -347,6 +347,24 @@ Most rows are within a question or two of each other, which is noise. The clear 
 on one reply ("Jibu: Ndiyo" 8 times in one chat, now never). Swahili chat, emails and translations are as poor as before,
 and "Add salt to shopping.txt" still replaces the file's contents.
 
+### novaki-p6r11 against p5r10m (2027-01-01, GitHub runners, rli `de9f0b1`)
+
+p6r11 is round 11 on the P6 base, live on UAT since 2027-01-01. Both models on the same runner type (AMD EPYC 9V45) with
+UAT's settings, `--examples`, then `--fresh` and `--follow`; one run each, the weather tool offered (so more questions
+than the tables above).
+
+| | p5r10m | p6r11 |
+|---|---:|---:|
+| Right tool called | 45/46 | 44/46 |
+| And with the right arguments | 42/46 | 39/46 |
+| Uses the result it is given | 39/46 | 40/46 |
+| No tool when none is needed | 26/28 | 22/28 |
+| Follow-ups | 18/20 | 17/20 |
+
+No gain in tool use; p6r11 calls a tool four times more where none is needed (three of them in Swahili). Lists asked
+for (minigpt-serve's `list-eval` branch, 81 replies): 23 right against p5r10m's 16. English bullets 16/24 (was 4),
+English numbered 7/24 (was 12: numbers asked for now often come as bullets), Swahili 0/24 and nested 0/9 as before.
+
 ### Older releases on the 80 facts (2026-12-29, their own servers on UAT, temperature 0, no tools)
 
 | | p4.2 | sw2 | p5 | p5r8 | p5r10m |
