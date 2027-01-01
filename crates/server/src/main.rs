@@ -32,7 +32,7 @@ usage: rli-server migrate
        rli-server -m <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 4096] [--gpu-layers N]
                   [--threads N] [--repack] [--coarse-acts] [--fp4-acts] [--draft <small.gguf>]
                   [--draft-tokens 4] [--lookup N] [--prompt-cache <dir>] [--prompt-cache-gb 4]
-                  [--expert-cache-gb N] [--repeat-penalty 1.0] [--stop-loops]
+                  [--expert-cache-gb N] [--repeat-penalty 1.0] [--stop-loops] [--linebreak-lists]
                   [--sessions 1] [--parallel 1] [--batch] [--preload]
                   [--search | --news-tool] [--search-lang en-TZ] [--search-country TZ] [--search-results 6]
                   [--search-days 7] [--weather-tool] [--weather-city \"Dar es Salaam\"]
@@ -55,6 +55,8 @@ none, as OpenAI's API has; a small model that loops can be given a little, such 
 --stop-loops ends a reply that repeats one piece (up to 64 tokens) at least 4 times and over 96 tokens or
 more, token for token, or a piece with letters in it at least 24 times with only its numbers changing
 (line 1, line 2, ...). For small models; it would also cut such a repetition that was asked for.
+--linebreak-lists puts each numbered-list item on its own line when the model ran them together on
+one line (\"1. a 2. b 3. c\"). A streaming text filter; bullets already break, so numbered only.
 --draft speculates with a smaller model of the same vocabulary (Qwen3-0.6B for a larger Qwen3):
 it guesses --draft-tokens tokens a pass, which the model checks in one pass. Replies stay the
 model's own (at temperature 0 the same text, above it the same distribution); only their speed
@@ -144,6 +146,7 @@ struct Args {
     batch: bool,
     preload: bool,
     stop_loops: bool,
+    linebreak_lists: bool,
     prompt_cache: Option<String>,
     prompt_cache_gb: u64,
     repeat_penalty: f32,
@@ -186,6 +189,7 @@ fn parse_args() -> Result<Args, String> {
         batch: false,
         preload: false,
         stop_loops: false,
+        linebreak_lists: false,
         prompt_cache: None,
         prompt_cache_gb: 4,
         repeat_penalty: 1.0,
@@ -252,6 +256,7 @@ fn parse_args() -> Result<Args, String> {
             "--batch" => a.batch = true,
             "--preload" => a.preload = true,
             "--stop-loops" => a.stop_loops = true,
+            "--linebreak-lists" => a.linebreak_lists = true,
             "--prompt-cache" => a.prompt_cache = Some(val()?),
             "--prompt-cache-gb" => {
                 a.prompt_cache_gb = val()?
@@ -508,6 +513,7 @@ fn run(a: Args) -> Result<(), String> {
             .map_err(|e| format!("--draft: {e}"))?;
     }
     engine.set_stop_loops(a.stop_loops);
+    engine.set_linebreak_lists(a.linebreak_lists);
     if a.batch && a.parallel < 2 {
         return Err("--batch: needs --parallel 2 or more".into());
     }

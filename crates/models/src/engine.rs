@@ -1,6 +1,7 @@
 //! Model + tokenizer + chat template, and the token generation loop shared by the CLI and server.
 
 use crate::chat::{self, ChatDefaults, ChatTemplate, Message, RenderOpts, Rendered};
+use crate::list_format::ListFormatter;
 use crate::lookup::Lookup;
 use crate::model::qwen4::MAX_MARKS;
 use crate::model::{Model, Routing, Session};
@@ -32,6 +33,8 @@ pub struct Engine {
     batch: bool,
     /// See [`Engine::set_stop_loops`].
     stop_loops: bool,
+    /// See [`Engine::set_linebreak_lists`].
+    linebreak_lists: bool,
     /// Keeps evaluated prompts on disk, for sessions that start with the same tokens.
     pub prompt_cache: Option<PromptCache>,
     /// Whose pass runs next, of the replies [`Engine::generate`] is writing.
@@ -196,6 +199,7 @@ impl Engine {
             lookup: 0,
             batch: false,
             stop_loops: false,
+            linebreak_lists: false,
             prompt_cache: None,
             turns: Turns::default(),
         })
@@ -259,6 +263,13 @@ impl Engine {
     /// that was asked for.
     pub fn set_stop_loops(&mut self, on: bool) {
         self.stop_loops = on;
+    }
+
+    /// Puts each numbered-list item on its own line when the model ran them together inline
+    /// ("1. a 2. b"). A streaming text filter over the reply; bullets already break, so only
+    /// numbered markers are touched. See [`crate::list_format`].
+    pub fn set_linebreak_lists(&mut self, on: bool) {
+        self.linebreak_lists = on;
     }
 
     /// What to give [`Engine::set_lookup`] unless told otherwise: 12 for Qwen4 with every layer on
@@ -578,6 +589,7 @@ impl Engine {
             .map(|g| Constraint::new(g, self.token_table()));
         let mut pending: Vec<u8> = Vec::new();
         let mut stops = StopMatcher::new(&params.stop);
+        let mut lister = self.linebreak_lists.then(ListFormatter::new);
         let mut stopped = false;
         let guess = !params.trace;
         let mut draft_sess = self.draft.as_ref().filter(|_| guess).and(sess.draft.take());
@@ -746,8 +758,15 @@ impl Engine {
                 let chunk = String::from_utf8_lossy(&pending[..valid]).into_owned();
                 pending.drain(..valid);
                 let (ready, hit) = stops.push(&chunk);
-                out.text.push_str(&ready);
-                let wanted = ready.is_empty() || on_text(&ready);
+                let wanted;
+                if let Some(l) = lister.as_mut() {
+                    let shaped = l.push(&ready);
+                    out.text.push_str(&shaped);
+                    wanted = shaped.is_empty() || on_text(&shaped);
+                } else {
+                    out.text.push_str(&ready);
+                    wanted = ready.is_empty() || on_text(&ready);
+                }
                 if hit {
                     out.finish = Finish::Stop;
                     stopped = true;
@@ -779,6 +798,19 @@ impl Engine {
             } else {
                 tail.push_str(&stops.finish());
             }
+            let shaped = match lister.as_mut() {
+                Some(l) => l.push(&tail),
+                None => tail,
+            };
+            if !shaped.is_empty() {
+                on_text(&shaped);
+                out.text.push_str(&shaped);
+            }
+        }
+        // Flush any trailing partial marker the list formatter is still holding (it kept back a
+        // few digits in case they grew into a marker); on a stop, this is the text before the stop.
+        if let Some(mut l) = lister {
+            let tail = l.finish();
             if !tail.is_empty() {
                 on_text(&tail);
                 out.text.push_str(&tail);
